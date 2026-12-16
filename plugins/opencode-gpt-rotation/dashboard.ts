@@ -1,0 +1,1009 @@
+/**
+ * Self-contained Russian dashboard for opencode-gpt-rotation usage.
+ *
+ * Pure presentation: every interpolated value is a validated number formatted
+ * here or a fixed label. No scripts, links, remote resources or user data are
+ * emitted. The page reloads itself locally every 10 seconds via meta refresh.
+ */
+import type { DashboardData } from './usage.ts'
+
+type TokenCounts = {
+  input: number | null
+  output: number | null
+  reasoning: number | null
+  cacheRead: number | null
+  cacheWrite: number | null
+}
+
+type TimeValue =
+  | { state: 'valid'; at: number }
+  | { state: 'empty' }
+  | { state: 'invalid' }
+
+type ProfileView = {
+  number: number
+  requests: number | null
+  errors: number | null
+  withTokens: number | null
+  tokens: TokenCounts
+  lastUsed: TimeValue
+}
+
+type SwitchKind = 'manual' | 'auto' | 'unknown'
+
+type SwitchView = {
+  at: number
+  from: number | null
+  to: number | null
+  kind: SwitchKind
+  order: number
+}
+
+const MAX_TIMESTAMP = 253_402_300_799_999
+
+const SWITCH_LABELS: Readonly<Record<SwitchKind, string>> = {
+  manual: 'Вручную',
+  auto: 'Автоматически — лимит',
+  unknown: 'Источник не определён',
+}
+
+const TOKEN_FIELDS: readonly {
+  key: keyof TokenCounts
+  label: string
+}[] = [
+  { key: 'input', label: 'Вход' },
+  { key: 'output', label: 'Выход' },
+  { key: 'reasoning', label: 'Рассуждения' },
+  { key: 'cacheRead', label: 'Кэш: чтение' },
+  { key: 'cacheWrite', label: 'Кэш: запись' },
+]
+
+const STYLES = `
+:root {
+  color-scheme: light dark;
+  --bg: #f3f6fc;
+  --glow: rgba(37, 99, 235, 0.12);
+  --surface: #ffffff;
+  --surface-2: #f7f9fe;
+  --surface-3: #e9eff9;
+  --text: #172033;
+  --muted: #55617a;
+  --faint: #667085;
+  --line: #dce3f0;
+  --line-strong: #c5d1e8;
+  --accent: #1d4ed8;
+  --accent-strong: #1e3a8a;
+  --accent-soft: #eaf1ff;
+  --accent-line: #a9c2fb;
+  --ok: #0f766e;
+  --ok-soft: #e6f6f3;
+  --warn: #9a4a06;
+  --warn-soft: #fff3df;
+  --warn-line: #f0cf98;
+  --danger: #b42318;
+  --danger-soft: #fdecea;
+  --neutral-soft: #edf1f8;
+  --shadow: 0 1px 2px rgba(23, 32, 51, 0.05), 0 14px 34px -24px rgba(23, 32, 51, 0.28);
+  --radius-lg: 18px;
+  --radius-md: 14px;
+  --radius-sm: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c1220;
+    --glow: rgba(96, 165, 250, 0.14);
+    --surface: #141d31;
+    --surface-2: #19243c;
+    --surface-3: #243250;
+    --text: #edf2fc;
+    --muted: #a7b3ca;
+    --faint: #8491aa;
+    --line: #2a3857;
+    --line-strong: #3a4c74;
+    --accent: #8fb7ff;
+    --accent-strong: #c4d9ff;
+    --accent-soft: #1a2b4f;
+    --accent-line: #47679f;
+    --ok: #6ee7d0;
+    --ok-soft: #12332f;
+    --warn: #f7c46c;
+    --warn-soft: #3a2a12;
+    --warn-line: #6d5327;
+    --danger: #ffaaa1;
+    --danger-soft: #3d1d1c;
+    --neutral-soft: #222f4b;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 18px 40px -26px rgba(0, 0, 0, 0.7);
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--text);
+  background: radial-gradient(1100px 460px at 8% -12%, var(--glow), transparent 62%), var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, h4, p, dl, dd, ol { margin: 0; }
+ol { padding: 0; list-style: none; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.page {
+  width: 100%;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: clamp(18px, 3vw, 36px) clamp(14px, 2.6vw, 28px) 36px;
+}
+.hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px 28px;
+  margin-bottom: 20px;
+}
+.hero__copy { flex: 1 1 420px; min-width: min(100%, 280px); }
+.eyebrow {
+  margin-bottom: 6px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+h1 {
+  font-size: clamp(1.6rem, 2.6vw, 2.25rem);
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+.lede {
+  max-width: 62ch;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 0.95rem;
+  text-wrap: pretty;
+}
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: var(--shadow);
+}
+.live__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 4px var(--ok-soft);
+}
+.summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.stat {
+  min-width: 0;
+  padding: 15px 16px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.stat--active {
+  border-color: var(--accent-line);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 82%);
+}
+.stat__label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+.stat--active .stat__label { color: var(--accent); }
+.stat__value {
+  display: block;
+  margin-top: 4px;
+  color: var(--text);
+  font-size: clamp(1.45rem, 2.2vw, 1.8rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.stat--active .stat__value { color: var(--accent-strong); }
+.stat__value--text {
+  font-size: clamp(1.15rem, 1.8vw, 1.4rem);
+  letter-spacing: -0.01em;
+}
+.stat__hint {
+  display: block;
+  margin-top: 3px;
+  color: var(--faint);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+.timeline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 24px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.timeline__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 7px;
+  min-width: 0;
+}
+.timeline__label { font-weight: 600; color: var(--muted); }
+.timeline__value {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.section { margin-top: 26px; }
+.section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-bottom: 12px;
+}
+.section__title {
+  font-size: 1.12rem;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+.section__note { color: var(--muted); font-size: 0.82rem; }
+.profiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.profile {
+  position: relative;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.profile--active {
+  border-color: var(--accent-line);
+  background: linear-gradient(180deg, var(--accent-soft), var(--surface) 60%);
+  box-shadow: 0 0 0 1px var(--accent-line), var(--shadow);
+}
+.profile--active::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--accent);
+}
+.profile__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.profile__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.profile__title h3 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.profile--active .profile__title h3 { color: var(--accent-strong); }
+.profile__last {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 5px;
+  color: var(--faint);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.profile__last-label { font-weight: 500; }
+.profile__last-value { color: var(--text); font-weight: 600; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.badge--active {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.badge--active::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.badge--manual {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.badge--auto {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+.badge--unknown {
+  color: var(--muted);
+  background: var(--neutral-soft);
+  border-color: var(--line);
+}
+.counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 13px;
+}
+.count {
+  min-width: 0;
+  padding: 9px 11px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.count--danger {
+  border-color: transparent;
+  background: var(--danger-soft);
+}
+.count dt {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.045em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+.count dd {
+  margin-top: 2px;
+  font-size: 1.22rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.count--danger dd { color: var(--danger); }
+.coverage {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.coverage__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+}
+.coverage__label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.045em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+.coverage__value {
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.coverage progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  margin-top: 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--accent);
+  accent-color: var(--accent);
+  overflow: hidden;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.coverage progress::-webkit-progress-bar {
+  border-radius: 999px;
+  background: var(--surface-3);
+}
+.coverage progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+}
+.coverage progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
+}
+.coverage__note {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+.coverage__note--warn { color: var(--warn); }
+.coverage__note--ok { color: var(--ok); }
+.tokens { margin-top: 12px; }
+.tokens__title {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.045em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+.tokens__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.token {
+  min-width: 0;
+  padding: 7px 9px 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+}
+.token dt {
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.token dd {
+  margin-top: 1px;
+  font-size: 0.98rem;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tokens__note {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+.empty {
+  padding: 20px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.empty__title { font-size: 0.98rem; font-weight: 700; }
+.empty__text {
+  max-width: 66ch;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.switch-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.switch:last-child { border-bottom: 0; }
+.switch__time {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.switch__kind { flex: none; display: inline-flex; }
+.switch__route {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.switch__arrow { color: var(--faint); font-weight: 700; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.pill--empty { color: var(--faint); font-weight: 600; }
+.footer {
+  margin-top: 30px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.disclaimer { font-size: 0.86rem; font-weight: 600; color: var(--text); }
+.footer__note {
+  max-width: 80ch;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+@media (max-width: 760px) {
+  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat--active, .stat:last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .hero { margin-bottom: 16px; }
+  .section { margin-top: 22px; }
+  .stat { padding: 13px 13px 12px; }
+  .profile { padding: 14px; }
+  .tokens__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .token:last-child { grid-column: 1 / -1; }
+  .switch { padding: 11px 13px; }
+  .switch__route { flex-basis: 100%; margin-left: 0; }
+}
+`
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function asNonNegativeInteger(value: unknown): number | null {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+    ? value
+    : null
+}
+
+function asPositiveInteger(value: unknown): number | null {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0
+    ? value
+    : null
+}
+
+function asTimestamp(value: unknown): number | null {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_TIMESTAMP
+  ) {
+    return null
+  }
+  return Number.isNaN(new Date(value).getTime()) ? null : value
+}
+
+function readTime(value: unknown): TimeValue {
+  if (value === null || value === undefined) return { state: 'empty' }
+  const at = asTimestamp(value)
+  return at === null ? { state: 'invalid' } : { state: 'valid', at }
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function formatDate(at: number): string {
+  const date = new Date(at)
+  return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${String(
+    date.getFullYear(),
+  ).padStart(4, '0')}, ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(
+    date.getSeconds(),
+  )}`
+}
+
+function timeMarkup(time: TimeValue, emptyLabel: string): string {
+  if (time.state === 'valid') {
+    return `<time datetime="${new Date(time.at).toISOString()}">${formatDate(
+      time.at,
+    )}</time>`
+  }
+  return time.state === 'empty' ? emptyLabel : 'Нет данных'
+}
+
+function formatCount(value: number | null): string {
+  return value === null ? '—' : String(value)
+}
+
+function normalizeProfile(raw: unknown): ProfileView | null {
+  if (!isRecord(raw)) return null
+  const number = asPositiveInteger(raw.number)
+  if (number === null) return null
+  const tokens = isRecord(raw.tokens) ? raw.tokens : {}
+
+  return {
+    number,
+    requests: asNonNegativeInteger(raw.requests),
+    errors: asNonNegativeInteger(raw.errors),
+    withTokens: asNonNegativeInteger(raw.withTokens),
+    tokens: {
+      input: asNonNegativeInteger(tokens.input),
+      output: asNonNegativeInteger(tokens.output),
+      reasoning: asNonNegativeInteger(tokens.reasoning),
+      cacheRead: asNonNegativeInteger(tokens.cacheRead),
+      cacheWrite: asNonNegativeInteger(tokens.cacheWrite),
+    },
+    lastUsed: readTime(raw.lastUsedAt),
+  }
+}
+
+function normalizeSwitch(raw: unknown, order: number): SwitchView | null {
+  if (!isRecord(raw)) return null
+  const at = asTimestamp(raw.at)
+  if (at === null) return null
+
+  const kind: SwitchKind =
+    raw.kind === 'manual' || raw.kind === 'auto' || raw.kind === 'unknown'
+      ? raw.kind
+      : 'unknown'
+
+  return {
+    at,
+    from: asPositiveInteger(raw.from),
+    to: asPositiveInteger(raw.to),
+    kind,
+    order,
+  }
+}
+
+function renderCoverage(profile: ProfileView): string {
+  const { requests, withTokens } = profile
+
+  if (requests === null || withTokens === null) {
+    return `<div class="coverage">
+      <div class="coverage__row">
+        <span class="coverage__label">Покрытие токенов</span>
+        <span class="coverage__value">—</span>
+      </div>
+      <p class="coverage__note">Недостаточно данных для оценки покрытия.</p>
+    </div>`
+  }
+
+  const covered = Math.min(withTokens, requests)
+
+  if (requests === 0) {
+    return `<div class="coverage">
+      <div class="coverage__row">
+        <span class="coverage__label">Покрытие токенов</span>
+        <span class="coverage__value">0 из 0</span>
+      </div>
+      <p class="coverage__note">Запросов пока нет — покрытие токенов не определено.</p>
+    </div>`
+  }
+
+  const missing = requests - covered
+  const percent = Math.round((covered / requests) * 100)
+  const noteClass = missing > 0 ? 'coverage__note--warn' : 'coverage__note--ok'
+  const note =
+    missing > 0
+      ? `Без данных о токенах: ${missing}.`
+      : 'Данные о токенах есть для всех запросов.'
+
+  return `<div class="coverage">
+    <div class="coverage__row">
+      <span class="coverage__label">Покрытие токенов</span>
+      <span class="coverage__value">${covered} из ${requests} · ${percent}%</span>
+    </div>
+    <progress value="${covered}" max="${requests}" aria-label="Токены учтены по ${covered} из ${requests} запросов">${percent}%</progress>
+    <p class="coverage__note ${noteClass}">${note}</p>
+  </div>`
+}
+
+function tokenNote(profile: ProfileView): string {
+  const values = TOKEN_FIELDS.map((field) => profile.tokens[field.key])
+  const nullCount = values.filter((value) => value === null).length
+
+  if (profile.requests !== null && profile.withTokens !== null) {
+    const covered = Math.min(profile.withTokens, profile.requests)
+    if (profile.requests > 0 && covered === 0) {
+      return 'Данных о токенах пока нет: ни один запрос не содержит оценок.'
+    }
+  }
+  if (nullCount === values.length) return 'Данных о токенах нет.'
+  if (nullCount > 0) return 'Часть данных о токенах недоступна.'
+  return ''
+}
+
+function renderTokens(profile: ProfileView): string {
+  const items = TOKEN_FIELDS.map(
+    (field) =>
+      `<div class="token"><dt>${field.label}</dt><dd>${formatCount(
+        profile.tokens[field.key],
+      )}</dd></div>`,
+  ).join('\n        ')
+  const note = tokenNote(profile)
+
+  return `<div class="tokens">
+    <h4 class="tokens__title">Токены</h4>
+    <dl class="tokens__grid">
+      ${items}
+    </dl>${
+      note === '' ? '' : `\n    <p class="tokens__note">${note}</p>`
+    }
+  </div>`
+}
+
+function renderProfileCard(
+  profile: ProfileView,
+  index: number,
+  active: number | null,
+): string {
+  const isActive = active !== null && profile.number === active
+  const cardClass = isActive ? 'profile profile--active' : 'profile'
+  const current = isActive ? ' aria-current="true"' : ''
+  const activeBadge = isActive
+    ? '\n        <span class="badge badge--active">Активный</span>'
+    : ''
+  const errorsClass =
+    profile.errors !== null && profile.errors > 0 ? ' count--danger' : ''
+  const headingId = `profile-${index + 1}`
+  const lastUsed = timeMarkup(profile.lastUsed, 'Ещё не использовался')
+
+  return `<article class="${cardClass}" aria-labelledby="${headingId}"${current}>
+  <header class="profile__head">
+    <div class="profile__title">
+      <h3 id="${headingId}">Профиль #${profile.number}</h3>${activeBadge}
+    </div>
+    <p class="profile__last">
+      <span class="profile__last-label">Последнее использование:</span>
+      <span class="profile__last-value">${lastUsed}</span>
+    </p>
+  </header>
+  <dl class="counts">
+    <div class="count">
+      <dt>Запросы</dt>
+      <dd>${formatCount(profile.requests)}</dd>
+    </div>
+    <div class="count${errorsClass}">
+      <dt>Ошибки</dt>
+      <dd>${formatCount(profile.errors)}</dd>
+    </div>
+  </dl>
+  ${renderCoverage(profile)}
+  ${renderTokens(profile)}
+</article>`
+}
+
+function profileAria(number: number | null): string {
+  return number === null ? 'профиль не определён' : `профиль #${number}`
+}
+
+function renderSwitch(item: SwitchView): string {
+  const fromVisual = item.from === null ? '—' : `#${item.from}`
+  const toVisual = item.to === null ? '—' : `#${item.to}`
+  const fromClass = item.from === null ? 'pill pill--empty' : 'pill'
+  const toClass = item.to === null ? 'pill pill--empty' : 'pill'
+
+  return `<li class="switch">
+    <time class="switch__time" datetime="${new Date(
+      item.at,
+    ).toISOString()}">${formatDate(item.at)}</time>
+    <span class="switch__kind"><span class="badge badge--${
+      item.kind
+    }">${SWITCH_LABELS[item.kind]}</span></span>
+    <span class="switch__route">
+      <span class="sr-only">${profileAria(item.from)} → ${profileAria(item.to)}</span>
+      <span class="${fromClass}" aria-hidden="true">${fromVisual}</span>
+      <span class="switch__arrow" aria-hidden="true">→</span>
+      <span class="${toClass}" aria-hidden="true">${toVisual}</span>
+    </span>
+  </li>`
+}
+
+export function renderDashboard(data: DashboardData): string {
+  const raw: unknown = data
+  const source: Record<string, unknown> = isRecord(raw) ? raw : {}
+  const rawProfiles: readonly unknown[] = Array.isArray(source.profiles)
+    ? source.profiles
+    : []
+  const rawSwitches: readonly unknown[] = Array.isArray(source.switches)
+    ? source.switches
+    : []
+
+  const profiles = rawProfiles
+    .map((item) => normalizeProfile(item))
+    .filter((item): item is ProfileView => item !== null)
+  const switches = rawSwitches
+    .map((item, index) => normalizeSwitch(item, index))
+    .filter((item): item is SwitchView => item !== null)
+    .sort((a, b) => b.at - a.at || a.order - b.order)
+
+  const startedAt = readTime(source.startedAt)
+  const updatedAt = readTime(source.updatedAt)
+  const active = asPositiveInteger(source.active)
+  const unattributed = asNonNegativeInteger(source.unattributed)
+  const hasActive = active !== null
+
+  let activeHint = 'Нет данных об активном профиле'
+  if (active !== null) {
+    activeHint = profiles.some((profile) => profile.number === active)
+      ? 'Текущий профиль'
+      : 'В списке профилей не найден'
+  }
+
+  const profilesMarkup =
+    profiles.length === 0
+      ? `<div class="empty">
+        <p class="empty__title">Профилей пока нет</p>
+        <p class="empty__text">Сводка появится, когда события OpenCode будут привязаны к профилям OpenAI OAuth.</p>
+      </div>`
+      : `<div class="profiles">
+${profiles
+  .map((profile, index) => renderProfileCard(profile, index, active))
+  .join('\n')}
+      </div>`
+
+  const switchesMarkup =
+    switches.length === 0
+      ? `<div class="empty">
+        <p class="empty__title">Переключений пока не было</p>
+        <p class="empty__text">Здесь появится история ручных и автоматических переключений профилей.</p>
+      </div>`
+      : `<div class="switch-panel">
+      <ol class="switch-list">
+${switches.map((item) => renderSwitch(item)).join('\n')}
+      </ol>
+    </div>`
+
+  return `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="10">
+  <title>opencode-gpt-rotation — расход и переключения</title>
+  <style>${STYLES}</style>
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div class="hero__copy">
+        <p class="eyebrow">opencode-gpt-rotation · Ротация профилей</p>
+        <h1>Расход и переключения</h1>
+        <p class="lede">Компактная сводка по профилям: запросы, ошибки, токены и история смены активного профиля.</p>
+      </div>
+      <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>
+    </header>
+    <main>
+      <section class="summary" aria-label="Ключевые показатели">
+        <div class="stat${hasActive ? ' stat--active' : ''}">
+          <span class="stat__label">Активный профиль</span>
+          <span class="stat__value${hasActive ? '' : ' stat__value--text'}">${
+            hasActive ? `#${active}` : 'Не определён'
+          }</span>
+          <span class="stat__hint">${activeHint}</span>
+        </div>
+        <div class="stat">
+          <span class="stat__label">Профилей</span>
+          <span class="stat__value">${profiles.length}</span>
+          <span class="stat__hint">В текущей сводке</span>
+        </div>
+        <div class="stat">
+          <span class="stat__label">Переключений</span>
+          <span class="stat__value">${switches.length}</span>
+          <span class="stat__hint">В истории</span>
+        </div>
+        <div class="stat">
+          <span class="stat__label">Вне профилей</span>
+          <span class="stat__value">${formatCount(unattributed)}</span>
+          <span class="stat__hint">Не отнесено к профилю</span>
+        </div>
+      </section>
+      <dl class="timeline">
+        <div class="timeline__item">
+          <dt class="timeline__label">Учёт с</dt>
+          <dd class="timeline__value">${timeMarkup(startedAt, 'Нет данных')}</dd>
+        </div>
+        <div class="timeline__item">
+          <dt class="timeline__label">Обновлено</dt>
+          <dd class="timeline__value">${timeMarkup(updatedAt, 'Нет данных')}</dd>
+        </div>
+      </dl>
+      <section class="section" aria-labelledby="profiles-title">
+        <div class="section__head">
+          <h2 class="section__title" id="profiles-title">Профили</h2>
+          <p class="section__note">Запросы, ошибки и покрытие токенов</p>
+        </div>
+        ${profilesMarkup}
+      </section>
+      <section class="section" aria-labelledby="switches-title">
+        <div class="section__head">
+          <h2 class="section__title" id="switches-title">История переключений</h2>
+          <p class="section__note">Сначала новые</p>
+        </div>
+        ${switchesMarkup}
+      </section>
+    </main>
+    <footer class="footer">
+      <p class="disclaimer">Оценка по событиям OpenCode, не данные биллинга.</p>
+      <p class="footer__note">Страница локальная: без JavaScript, ссылок и внешних ресурсов. Обновляется каждые 10 секунд, даты — по местному времени.</p>
+    </footer>
+  </div>
+</body>
+</html>`
+}

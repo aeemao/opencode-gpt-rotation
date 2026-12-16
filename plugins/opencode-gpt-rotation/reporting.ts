@@ -1,0 +1,602 @@
+/**
+ * Rotation evidence reporting for OpenAI OAuth credentials.
+ *
+ * Evidence is reduced to an allowlisted, payload-free log line. Logging uses a
+ * process-shared bounded queue, owner-only paths and descriptor validation.
+ * macOS notifications are best-effort and never feed failures back to rotation.
+ */
+import { constants as fsConstants, type Stats } from 'node:fs'
+import {
+  mkdir,
+  open,
+  rename,
+  type FileHandle,
+} from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import type { RotationResult } from './policy.ts'
+
+export type RecoveryReason =
+  | 'scheduled'
+  | 'no-seed'
+  | 'disabled'
+  | 'activity'
+  | 'superseded'
+  | 'waiting-idle'
+  | 'waiting-goal'
+  | 'expired'
+  | 'goal-ineligible'
+  | 'inspection-invalid'
+  | 'policy-rejected'
+  | 'target-mismatch'
+  | 'claim-denied'
+  | 'api-unavailable'
+  | 'schedule-error'
+  | 'check-error'
+  | 'prompt-attempt'
+  | 'prompt-returned'
+  | 'prompt-error'
+  | 'goal-attempt'
+  | 'goal-returned'
+  | 'goal-error'
+
+export type RecoveryEvidence = { reason: 'recovery'; code: RecoveryReason }
+
+export type Evidence =
+  | { reason: 'quota'; result: RotationResult }
+  | RecoveryEvidence
+  | {
+      reason:
+        | 'retired'
+        | 'quarantine'
+        | 'ambiguous'
+        | 'unmatched'
+        | 'unmatched-pending'
+        | 'unmatched-no-request'
+        | 'unmatched-mismatch'
+        | 'unmatched-epoch'
+        | 'unmatched-missing'
+    }
+
+export type Reporter = (event: Evidence) => Promise<void>
+
+export type ReportingIO = Readonly<{
+  directory: string
+  platform: string
+  now: () => number
+  execute: (file: string, args: readonly string[]) => Promise<void>
+}>
+
+type Activation = Readonly<{
+  from: number
+  to: number
+  verified: number
+}>
+
+type EvidenceSnapshot = Readonly<{
+  line: string
+  activation?: Activation
+}>
+
+const OUTCOMES: ReadonlySet<string> = new Set([
+  'ignored',
+  'busy',
+  'cooldown',
+  'stale',
+  'unavailable',
+  'activated',
+  'failed',
+])
+
+const SUPPRESSED_REASONS: ReadonlySet<string> = new Set([
+  'retired',
+  'quarantine',
+  'ambiguous',
+  'unmatched',
+  'unmatched-pending',
+  'unmatched-no-request',
+  'unmatched-mismatch',
+  'unmatched-epoch',
+  'unmatched-missing',
+])
+
+const RECOVERY_REASONS: ReadonlySet<string> = new Set([
+  'scheduled',
+  'no-seed',
+  'disabled',
+  'activity',
+  'superseded',
+  'waiting-idle',
+  'waiting-goal',
+  'expired',
+  'goal-ineligible',
+  'inspection-invalid',
+  'policy-rejected',
+  'target-mismatch',
+  'claim-denied',
+  'api-unavailable',
+  'schedule-error',
+  'check-error',
+  'prompt-attempt',
+  'prompt-returned',
+  'prompt-error',
+  'goal-attempt',
+  'goal-returned',
+  'goal-error',
+])
+
+const MAX_LOG_BYTES = 256 * 1024
+const LOG_FILE = 'rotation.log'
+const BACKUP_FILE = 'rotation.log.1'
+const DIRECTORY_MODE = 0o700
+const FILE_MODE = 0o600
+const PERMISSION_MASK = 0o7777
+const MAX_QUEUE = 64
+const QUEUE_KEY = Symbol.for('openai-oauth-rotation.reporting.v1')
+const OSASCRIPT = '/usr/bin/osascript'
+const NOTIFICATION_SCRIPT: readonly string[] = [
+  '-e',
+  'on run argv',
+  '-e',
+  'display notification (item 1 of argv) with title "OpenCode"',
+  '-e',
+  'end run',
+]
+const NOTIFICATION_TIMEOUT_MS = 3_000
+const NOTIFICATION_MAX_OUTPUT = 1_024
+
+const EXISTING_LOG_FLAGS =
+  fsConstants.O_WRONLY |
+  fsConstants.O_APPEND |
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
+
+const NEW_LOG_FLAGS =
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_EXCL |
+  fsConstants.O_APPEND |
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
+
+const DIRECTORY_FLAGS =
+  fsConstants.O_RDONLY |
+  fsConstants.O_DIRECTORY |
+  fsConstants.O_NOFOLLOW
+
+const BACKUP_FLAGS =
+  fsConstants.O_RDONLY |
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return isRecord(error) && error.code === code
+}
+
+function isPositiveOrdinal(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0
+  )
+}
+
+function isoTimestamp(at: number): string {
+  if (typeof at !== 'number' || !Number.isFinite(at)) {
+    throw new TypeError('Invalid evidence timestamp')
+  }
+  const date = new Date(at)
+  if (Number.isNaN(date.getTime())) {
+    throw new TypeError('Invalid evidence timestamp')
+  }
+  return date.toISOString()
+}
+
+function snapshotEvidence(event: unknown, at: number): EvidenceSnapshot {
+  const stamp = isoTimestamp(at)
+  if (!isRecord(event)) {
+    throw new TypeError('Invalid evidence')
+  }
+
+  const reason = event.reason
+  if (reason === 'quota') {
+    const result = (event as { result?: unknown }).result
+    if (!isRecord(result)) {
+      throw new TypeError('Invalid quota evidence')
+    }
+
+    const outcome = result.outcome
+    if (typeof outcome !== 'string' || !OUTCOMES.has(outcome)) {
+      throw new TypeError('Invalid quota outcome')
+    }
+
+    if (outcome === 'activated') {
+      const from = result.from
+      const to = result.to
+      const verified = result.verified
+      if (
+        isPositiveOrdinal(from) &&
+        isPositiveOrdinal(to) &&
+        isPositiveOrdinal(verified) &&
+        from !== to &&
+        to === verified
+      ) {
+        return {
+          line: `${stamp} quota activated from=#${from} to=#${to} verified=#${verified}`,
+          activation: { from, to, verified },
+        }
+      }
+      throw new TypeError('Invalid quota activation')
+    }
+
+    return { line: `${stamp} quota suppressed reason=${outcome}` }
+  }
+
+  if (reason === 'recovery') {
+    const code = (event as { code?: unknown }).code
+    if (typeof code !== 'string' || !RECOVERY_REASONS.has(code)) {
+      throw new TypeError('Invalid recovery code')
+    }
+
+    return { line: `${stamp} recovery reason=${code}` }
+  }
+
+  if (typeof reason === 'string' && SUPPRESSED_REASONS.has(reason)) {
+    return { line: `${stamp} quota suppressed reason=${reason}` }
+  }
+
+  throw new TypeError('Invalid evidence reason')
+}
+
+export function formatEvidence(event: Evidence, at: number): string {
+  return snapshotEvidence(event, at).line
+}
+
+function expectedUid(): number | undefined {
+  try {
+    if (typeof process.geteuid === 'function') return process.geteuid()
+    if (typeof process.getuid === 'function') return process.getuid()
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+function assertSafeDirectory(stats: Stats): void {
+  const uid = expectedUid()
+  if (
+    !stats.isDirectory() ||
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE
+  ) {
+    throw new Error('Unsafe log directory')
+  }
+}
+
+function assertSafeFile(stats: Stats): void {
+  const uid = expectedUid()
+  if (
+    !stats.isFile() ||
+    stats.nlink !== 1 ||
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== FILE_MODE
+  ) {
+    throw new Error('Unsafe log file')
+  }
+}
+
+async function createLogDirectory(directory: string): Promise<boolean> {
+  try {
+    await mkdir(directory, { mode: DIRECTORY_MODE })
+    return true
+  } catch (error) {
+    if (isErrno(error, 'EEXIST')) return false
+    if (!isErrno(error, 'ENOENT')) throw error
+  }
+
+  await mkdir(dirname(directory), { recursive: true, mode: DIRECTORY_MODE })
+  try {
+    await mkdir(directory, { mode: DIRECTORY_MODE })
+    return true
+  } catch (error) {
+    if (isErrno(error, 'EEXIST')) return false
+    throw error
+  }
+}
+
+async function openLogDirectory(directory: string): Promise<FileHandle> {
+  const created = await createLogDirectory(directory)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(directory, DIRECTORY_FLAGS)
+    if (created) await handle.chmod(DIRECTORY_MODE)
+    assertSafeDirectory(await handle.stat())
+    return handle
+  } catch (error) {
+    if (handle !== undefined) {
+      try {
+        await handle.close()
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    throw error
+  }
+}
+
+async function openExistingLog(file: string): Promise<FileHandle | undefined> {
+  try {
+    return await open(file, EXISTING_LOG_FLAGS)
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return undefined
+    throw error
+  }
+}
+
+async function createLogFile(file: string): Promise<FileHandle> {
+  return open(file, NEW_LOG_FLAGS, FILE_MODE)
+}
+
+async function validateBackup(file: string): Promise<void> {
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(file, BACKUP_FLAGS)
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return
+    throw error
+  }
+
+  try {
+    assertSafeFile(await handle.stat())
+  } finally {
+    try {
+      await handle.close()
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
+async function closeLogHandle(handle: FileHandle | undefined): Promise<void> {
+  if (handle === undefined) return
+  try {
+    await handle.close()
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+async function rotateLog(logPath: string, backupPath: string): Promise<void> {
+  await validateBackup(backupPath)
+  await rename(logPath, backupPath)
+}
+
+async function appendLogLine(directory: string, line: string): Promise<void> {
+  const payload = Buffer.from(`${line}\n`, 'utf8')
+  if (payload.length > MAX_LOG_BYTES) {
+    throw new Error('Log line too large')
+  }
+
+  const directoryHandle = await openLogDirectory(directory)
+  const logPath = join(directory, LOG_FILE)
+  const backupPath = join(directory, BACKUP_FILE)
+  let fileHandle: FileHandle | undefined
+
+  try {
+    fileHandle = await openExistingLog(logPath)
+    let created = false
+    if (fileHandle === undefined) {
+      fileHandle = await createLogFile(logPath)
+      created = true
+    }
+    if (created) await fileHandle.chmod(FILE_MODE)
+
+    let stats = await fileHandle.stat()
+    assertSafeFile(stats)
+
+    if (stats.size + payload.length > MAX_LOG_BYTES) {
+      try {
+        await fileHandle.close()
+      } finally {
+        fileHandle = undefined
+      }
+      await rotateLog(logPath, backupPath)
+      fileHandle = await createLogFile(logPath)
+      await fileHandle.chmod(FILE_MODE)
+      stats = await fileHandle.stat()
+      assertSafeFile(stats)
+      if (stats.size + payload.length > MAX_LOG_BYTES) {
+        throw new Error('Log rotation failed')
+      }
+    }
+
+    await fileHandle.writeFile(payload)
+  } finally {
+    await closeLogHandle(fileHandle)
+    await closeLogHandle(directoryHandle)
+  }
+}
+
+type QueueJob = () => Promise<void>
+
+type QueueState = {
+  jobs: QueueJob[]
+  running: boolean
+  count: number
+}
+
+function isQueueState(value: unknown): value is QueueState {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.jobs) &&
+    typeof value.running === 'boolean' &&
+    typeof value.count === 'number' &&
+    Number.isSafeInteger(value.count) &&
+    value.count >= 0
+  )
+}
+
+function sharedQueue(): QueueState {
+  const existing = Reflect.get(globalThis, QUEUE_KEY)
+  if (isQueueState(existing)) return existing
+
+  const state: QueueState = { jobs: [], running: false, count: 0 }
+  Reflect.set(globalThis, QUEUE_KEY, state)
+  return state
+}
+
+function pumpQueue(state: QueueState): void {
+  if (state.running) return
+  state.running = true
+  void (async () => {
+    try {
+      while (state.jobs.length > 0) {
+        const job = state.jobs.shift()
+        if (job === undefined) continue
+        try {
+          await job()
+        } catch {
+          // Jobs isolate their own failures.
+        }
+      }
+    } finally {
+      state.running = false
+      if (state.jobs.length > 0) pumpQueue(state)
+    }
+  })()
+}
+
+function enqueue(job: QueueJob): Promise<void> {
+  return new Promise<void>((resolvePromise) => {
+    let state: QueueState
+    try {
+      state = sharedQueue()
+    } catch {
+      resolvePromise()
+      return
+    }
+
+    if (state.count >= MAX_QUEUE) {
+      resolvePromise()
+      return
+    }
+
+    state.count += 1
+    state.jobs.push(async () => {
+      try {
+        await job()
+      } catch {
+        // Reporting failures never escape to rotation.
+      } finally {
+        state.count -= 1
+        resolvePromise()
+      }
+    })
+    pumpQueue(state)
+  })
+}
+
+function notificationMessage(activation: Activation): string {
+  return `Квота OpenAI исчерпана: профиль #${activation.from} переключён на профиль #${activation.to}, подтверждён #${activation.verified}.`
+}
+
+function executeOsascript(file: string, args: readonly string[]): Promise<void> {
+  if (file !== OSASCRIPT) {
+    return Promise.reject(new Error('Unsupported executable'))
+  }
+
+  return new Promise<void>((resolvePromise, rejectPromise) => {
+    try {
+      execFile(
+        OSASCRIPT,
+        [...args],
+        {
+          shell: false,
+          timeout: NOTIFICATION_TIMEOUT_MS,
+          killSignal: 'SIGKILL',
+          maxBuffer: NOTIFICATION_MAX_OUTPUT,
+          encoding: 'utf8',
+          env: { PATH: '/usr/bin:/bin' },
+        },
+        (error) => {
+          if (error !== null) rejectPromise(error)
+          else resolvePromise()
+        },
+      )
+    } catch (error) {
+      rejectPromise(error)
+    }
+  })
+}
+
+export function createReporter(io: ReportingIO): Reporter {
+  let directory = ''
+  try {
+    if (
+      typeof io.directory === 'string' &&
+      io.directory.length > 0 &&
+      !io.directory.includes('\0')
+    ) {
+      directory = resolve(io.directory)
+    }
+  } catch {
+    directory = ''
+  }
+
+  return (event: Evidence): Promise<void> => {
+    let snapshot: EvidenceSnapshot
+    try {
+      snapshot = snapshotEvidence(event, io.now())
+    } catch {
+      return Promise.resolve()
+    }
+
+    return enqueue(async () => {
+      if (directory.length > 0) {
+        try {
+          await appendLogLine(directory, snapshot.line)
+        } catch {
+          // Logging failure is isolated from notification and rotation.
+        }
+      }
+
+      const activation = snapshot.activation
+      if (io.platform === 'darwin' && activation !== undefined) {
+        try {
+          await io.execute(OSASCRIPT, [
+            ...NOTIFICATION_SCRIPT,
+            notificationMessage(activation),
+          ])
+        } catch {
+          // Notification failure is isolated from logging and rotation.
+        }
+      }
+    })
+  }
+}
+
+export function localReporter(): Reporter {
+  let directory = ''
+  try {
+    const home = homedir()
+    if (home.length > 0 && !home.includes('\0')) {
+      directory = join(home, 'Library', 'Logs', 'OpenCodeRotation')
+    }
+  } catch {
+    directory = ''
+  }
+
+  return createReporter({
+    directory,
+    platform: process.platform,
+    now: () => Date.now(),
+    execute: executeOsascript,
+  })
+}
