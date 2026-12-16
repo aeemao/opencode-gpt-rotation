@@ -199,6 +199,12 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 
 Нет. Достаточно каталога `plugins/opencode-gpt-rotation` в `~/.config/opencode/plugins/`; если плагин не подхватился, выполните `/reload`.
 
+## Лицензия / License
+
+MIT, Copyright (c) 2026 aeemao. Полный текст — в файле [MIT](LICENSE).
+
+*In English:* MIT, Copyright (c) 2026 aeemao. Full text in [MIT](LICENSE).
+
 ## Поддержать автора / Support the creator
 
 Необязательно. Если плагин оказался полезен, можно отправить Toncoin (TON) в сети The Open Network на адрес:
