@@ -8,12 +8,14 @@
 import { Plugin } from '@opencode/plugin'
 import {
   asProfile,
+  CODEX_POOL_ID,
   invalidate,
   isExplicitQuota,
   readActive,
   resetChain,
   rotateDetailed,
   SNAPSHOT_TTL_MS,
+  SWITCH_COOLDOWN_MS,
   type Failure,
   type Gate,
   type Port,
@@ -37,8 +39,22 @@ import {
   type RecoveryMessage,
   type RecoverySnapshot,
 } from './continuation.ts'
+import {
+  authGuardEnabled,
+  backoffEnabled,
+  codexPoolEnabled,
+  fallbackRotationEnabled,
+  poolScopeRecoveryEnabled,
+  preferTokenSharingEnabled,
+  syntheticUserEnabled,
+} from './flags.ts'
+import {
+  blockAuthCredential,
+  loadBlockedAuth,
+  unblockAuthCredential,
+} from './guard.ts'
 
-const GATE_KEY = Symbol.for('openai-oauth-rotation.v1')
+const GATE_KEY = Symbol.for('openai-oauth-rotation.v2')
 const OPENAI = 'openai'
 const MAX_SESSIONS = 256
 const MAX_RETIRED_SESSIONS = 256
@@ -50,7 +66,18 @@ const MAX_DEFERRED_QUOTA = 256
 const MAX_GOALS = 256
 const MAX_RECOVERY_CLAIMS = 2048
 const RECOVERY_CLAIM_TTL_MS = 10 * 60_000
+/** Longer settle for the Codex pool: the host reloads the provider after activation. */
+const CODEX_POOL_SETTLE_MS = 2000
+/** Transient provider-scope error produced while that reload is still running. */
+const POOL_SCOPE_AUTH_TYPE = 'provider.auth'
+const POOL_SCOPE_SCOPE_MARKER = 'api.responses.write'
 const AUTO_SWITCH_TTL_MS = 30_000
+/** Synthetic failure type dispatched after the host reported a revoked sign-in. */
+const AUTH_REVOKED_TYPE = 'provider.auth-revoked'
+/** Host message that identifies an expired or revoked OpenAI sign-in. */
+const AUTH_REVOKED_MARKER = /sign-in has expired or was revoked|Connect again/i
+/** Placeholder window for a blocked credential: only a fresh sign-in clears it. */
+const BLOCKED_FAR_FUTURE_MS = 365 * 24 * 60 * 60 * 1000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -60,12 +87,38 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+/** Best-effort message of a provider error object, including one nesting level. */
+function errorText(value: Record<string, unknown>): string {
+  const direct = text(value.message)
+  if (direct.length > 0) return direct
+  for (const key of ['data', 'payload', 'error']) {
+    const nested = value[key]
+    if (isRecord(nested)) {
+      const message = text(nested.message)
+      if (message.length > 0) return message
+    }
+  }
+  return ''
+}
+
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     value !== null &&
     (typeof value === 'object' || typeof value === 'function') &&
     typeof (value as { then?: unknown }).then === 'function'
   )
+}
+
+/**
+ * Minimum delay between the observed failure and the first continuation check.
+ * The Codex pool needs a longer window because activating it makes OpenCode
+ * reload the `oc-codex-multi-auth` provider asynchronously.
+ */
+function settleMS(targetConnectionID: string): number {
+  if (!poolScopeRecoveryEnabled()) return GOAL_SETTLE_MS
+  return targetConnectionID === CODEX_POOL_ID
+    ? CODEX_POOL_SETTLE_MS
+    : GOAL_SETTLE_MS
 }
 
 function sharedGate(): Gate {
@@ -86,6 +139,14 @@ function sharedGate(): Gate {
     // Legacy gates without chain metadata only carry the old global
     // exclusions; drop them so the first new chain starts with all profiles.
     if (existing.chainExpiresAt === undefined) gate.excludedUntil.clear()
+    // Gates created before the anti-abuse maps existed get fresh, empty ones:
+    // the shared object is upgraded in place instead of being replaced.
+    if (!(gate.blockedUntil instanceof Map)) {
+      gate.blockedUntil = new Map<string, number>()
+    }
+    if (!(gate.failureCounts instanceof Map)) {
+      gate.failureCounts = new Map<string, number>()
+    }
     return gate
   }
 
@@ -94,6 +155,8 @@ function sharedGate(): Gate {
     epoch: 0,
     cooldownUntil: 0,
     excludedUntil: new Map<string, number>(),
+    blockedUntil: new Map<string, number>(),
+    failureCounts: new Map<string, number>(),
   }
   Reflect.set(globalThis, GATE_KEY, gate)
   return gate
@@ -230,6 +293,16 @@ export default Plugin.define({
   id: 'opencode-gpt-rotation',
   async setup(ctx) {
     const gate = sharedGate()
+    if (authGuardEnabled()) {
+      // Restore the ids whose sign-in was revoked before a previous reload.
+      try {
+        const blocked = await loadBlockedAuth()
+        const until = Date.now() + BLOCKED_FAR_FUTURE_MS
+        for (const id of blocked) gate.blockedUntil!.set(id, until)
+      } catch {
+        // Guard state is best-effort; an unreadable file never breaks setup.
+      }
+    }
     let disabled = false
     let usage: ReturnType<typeof localUsage> | undefined
     try {
@@ -238,27 +311,210 @@ export default Plugin.define({
       usage = undefined
     }
 
-    const port: Port = {
-      active: () => ctx.integration.connection.active('openai'),
-      connections: async () => {
-        const result: unknown = await ctx.integration.get({
-          integrationID: 'openai',
+    // The Codex plugin owns a whole pool behind a few host OAuth credentials.
+    // Every such credential is one logical `codex-pool` profile; each
+    // token-sharing credential stays a separate logical profile.
+    const CODEX_METHOD_IDS: ReadonlySet<string> = new Set([
+      'chatgpt-browser',
+      'chatgpt-headless',
+    ])
+    const TOKEN_SHARING_METHOD_ID = 'chatgpt-token-sharing'
+    const codexCredentialIDs = new Set<string>()
+    const methodKindCache = new Map<
+      string,
+      'codex' | 'token-sharing' | 'other'
+    >()
+    let codexRepresentativeID: string | undefined
+    let codexInventoryAt = 0
+    /** A codex representative older than this is refreshed before activation. */
+    const CODEX_INVENTORY_TTL_MS = 60_000
+
+    const isCodexMethodID = (value: unknown): boolean =>
+      typeof value === 'string' &&
+      (value.startsWith('codex-multi-') || CODEX_METHOD_IDS.has(value))
+
+    const isTokenSharingMethodID = (value: unknown): boolean =>
+      value === TOKEN_SHARING_METHOD_ID
+
+    const connectionAPI = ctx.integration.connection as unknown as {
+      resolve?: (connection: unknown) => unknown
+    }
+
+    const resolveCredentialMethodID = async (
+      connection: unknown,
+    ): Promise<string | undefined> => {
+      try {
+        const resolve = connectionAPI.resolve
+        if (typeof resolve !== 'function') return undefined
+        const value: unknown = await resolve.call(connectionAPI, connection)
+        if (!isRecord(value)) return undefined
+        const methodID = value.methodID
+        return typeof methodID === 'string' && methodID.length > 0
+          ? methodID
+          : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const oauthCredentialID = (value: unknown): string | undefined => {
+      if (!isRecord(value)) return undefined
+      if (value.type !== 'credential') return undefined
+      if (value.method !== 'oauth') return undefined
+      const id = text(value.id)
+      return id.length === 0 ? undefined : id
+    }
+
+    // Resolve the method kind once per credential id: accounts never move
+    // between methods, so the mapping stays valid for the session.
+    const methodKind = async (
+      connection: unknown,
+      id: string,
+    ): Promise<'codex' | 'token-sharing' | 'other' | undefined> => {
+      const cached = methodKindCache.get(id)
+      if (cached !== undefined) return cached
+      const methodID = await resolveCredentialMethodID(connection)
+      if (methodID === undefined) return undefined
+      const kind: 'codex' | 'token-sharing' | 'other' = isCodexMethodID(
+        methodID,
+      )
+        ? 'codex'
+        : isTokenSharingMethodID(methodID)
+          ? 'token-sharing'
+          : 'other'
+      methodKindCache.set(id, kind)
+      return kind
+    }
+
+    const readIntegrationConnections = async (): Promise<readonly unknown[]> => {
+      const result: unknown = await ctx.integration.get({
+        integrationID: 'openai',
+      })
+      if (!isRecord(result)) {
+        throw new Error('Invalid integration response')
+      }
+      const value =
+        'connections' in result
+          ? result.connections
+          : isRecord(result.data)
+            ? result.data.connections
+            : undefined
+      if (!Array.isArray(value)) {
+        throw new Error('Invalid integration connections')
+      }
+      return value
+    }
+
+    // Token-sharing profiles in OpenCode order, then the single synthetic
+    // Codex pool profile, so circular rotation reaches the other mode last.
+    const buildInventory = async (): Promise<readonly unknown[]> => {
+      const connections = await readIntegrationConnections()
+      // Pool patch off: every host credential stays its own profile, as
+      // upstream, and no pool cache is populated.
+      if (!codexPoolEnabled()) return connections
+      const logical: unknown[] = []
+      const foundCodexIDs = new Set<string>()
+      let representativeID: string | undefined
+
+      for (const connection of connections) {
+        const id = oauthCredentialID(connection)
+        if (id === undefined) continue
+        const kind = await methodKind(connection, id)
+        if (kind === undefined) continue
+        if (kind === 'codex') {
+          foundCodexIDs.add(id)
+          if (representativeID === undefined) representativeID = id
+          continue
+        }
+        if (kind !== 'token-sharing') continue
+        // Reuse the policy profile shape so status-flagged (re-login) rows stay
+        // out of the candidate inventory, as before.
+        const profile = asProfile(connection)
+        if (profile === undefined) continue
+        logical.push(profile)
+      }
+
+      codexCredentialIDs.clear()
+      for (const id of foundCodexIDs) codexCredentialIDs.add(id)
+      codexRepresentativeID = representativeID
+      codexInventoryAt = Date.now()
+      if (representativeID !== undefined) {
+        logical.push({
+          type: 'credential',
+          id: CODEX_POOL_ID,
+          method: 'oauth',
         })
-        if (!isRecord(result)) {
-          throw new Error('Invalid integration response')
+      }
+      return logical
+    }
+
+    const activateCodexPool = async (): Promise<void> => {
+      const stale =
+        codexRepresentativeID === undefined ||
+        Date.now() - codexInventoryAt > CODEX_INVENTORY_TTL_MS
+      if (stale) {
+        // Missing or stale representative: refresh from the host and take the
+        // first Codex credential in the order OpenCode returns.
+        try {
+          await buildInventory()
+        } catch {
+          // Keep the previous representative, if any.
         }
-        const value =
-          'connections' in result
-            ? result.connections
-            : isRecord(result.data)
-              ? result.data.connections
-              : undefined
-        if (!Array.isArray(value)) {
-          throw new Error('Invalid integration connections')
+      }
+      const actual = codexRepresentativeID
+      if (actual === undefined) {
+        throw new Error('Codex pool credential is unavailable')
+      }
+      try {
+        await ctx.credential.activate({ credentialID: actual })
+        return
+      } catch (error) {
+        // The representative may have been removed since the last refresh.
+        try {
+          await buildInventory()
+        } catch {
+          throw error
         }
-        return value
+        const refreshed = codexRepresentativeID
+        if (refreshed === undefined || refreshed === actual) throw error
+        await ctx.credential.activate({ credentialID: refreshed })
+      }
+    }
+
+    const port: Port = {
+      active: async () => {
+        const active: unknown =
+          await ctx.integration.connection.active('openai')
+        // Pool patch off: the raw active connection is reported as upstream.
+        if (!codexPoolEnabled()) return active
+        const id = oauthCredentialID(active)
+        if (id === undefined) return active
+        // A status-flagged active credential is never a usable profile.
+        if (isRecord(active) && active.status !== undefined) return active
+
+        if (codexCredentialIDs.has(id)) {
+          return { type: 'credential', id: CODEX_POOL_ID, method: 'oauth' }
+        }
+        const kind = await methodKind(active, id)
+        if (kind === 'codex') {
+          codexCredentialIDs.add(id)
+          if (codexRepresentativeID === undefined) {
+            codexRepresentativeID = id
+          }
+          return { type: 'credential', id: CODEX_POOL_ID, method: 'oauth' }
+        }
+        return active
       },
-      activate: (id) => ctx.credential.activate({ credentialID: id }),
+      connections: () =>
+        codexPoolEnabled() ? buildInventory() : readIntegrationConnections(),
+      activate: async (credentialID) => {
+        // Pool patch off: activate the actual id directly, as upstream.
+        if (!codexPoolEnabled() || credentialID !== CODEX_POOL_ID) {
+          await ctx.credential.activate({ credentialID })
+          return
+        }
+        await activateCodexPool()
+      },
     }
 
     const sessions = new Map<string, SessionRecord>()
@@ -269,6 +525,8 @@ export default Plugin.define({
     const deferredQuotas = new Map<string, DeferredQuota>()
     let nextRequestID = 1
     let globalQuarantineUntil = 0
+    /** Last automatic return to token-sharing; throttles repeated activations. */
+    let lastPreferReturnAt = 0
     const reporter = localReporter()
 
     const retryKey = (sessionID: string, assistantMessageID: string): string =>
@@ -695,7 +953,12 @@ export default Plugin.define({
         text(value.role) ||
         text(value.type)
       if (kind === 'idle') return { type: 'idle' }
-      if (kind === 'user') {
+      // Injected `<background-result ...>` messages carry type `synthetic` and
+      // act as the user-side anchor of the following assistant turn, so they
+      // are treated like user messages rather than as opaque entries. This is a
+      // local patch: with `OPENAI_OAUTH_SYNTHETIC_USER=0` such a message is
+      // opaque again, as upstream.
+      if (kind === 'user' || (kind === 'synthetic' && syntheticUserEnabled())) {
         const id = text(info.id) || text(value.id)
         if (id.length === 0) return { type: 'other' }
         const valuePayload = isRecord(value.payload) ? value.payload : undefined
@@ -1087,7 +1350,9 @@ export default Plugin.define({
       if (await routeGoal(sessionID, pending, goals.get(sessionID))) return
       if (pending.recheck) return
       if (!isCurrent()) return
-      if (Date.now() < seed.failureAt + GOAL_SETTLE_MS) return 'settling'
+      if (Date.now() < seed.failureAt + settleMS(seed.targetConnectionID)) {
+        return 'settling'
+      }
 
       let first: Inspection | undefined
       try {
@@ -1388,7 +1653,7 @@ export default Plugin.define({
       }
       let wakeAt = seed.deadline
       if (pending.wait !== 'waiting-goal') {
-        const settleAt = seed.failureAt + GOAL_SETTLE_MS
+        const settleAt = seed.failureAt + settleMS(seed.targetConnectionID)
         if ((settling || now < settleAt) && settleAt < wakeAt) {
           wakeAt = Math.max(now, settleAt)
         }
@@ -1581,10 +1846,16 @@ export default Plugin.define({
 
     const acceptedOAuthID = (value: unknown): string | undefined => {
       if (typeof value !== 'string') return undefined
+      // Real Codex pool credentials are reported as the single logical profile.
+      const normalized =
+        codexPoolEnabled() &&
+        (value === CODEX_POOL_ID || codexCredentialIDs.has(value))
+          ? CODEX_POOL_ID
+          : value
       return asProfile({
         type: 'credential',
         method: 'oauth',
-        id: value,
+        id: normalized,
       })?.id
     }
 
@@ -1703,7 +1974,13 @@ export default Plugin.define({
 
     refreshInventory()
 
+    // `provider.rate-limit` is a tentative quota classification only: the Codex
+    // plugin reports `all_accounts_rate_limited` that way, and the strict check
+    // in policy.ts still requires the observed profile to be the Codex pool.
+    const POOL_QUOTA_TYPE = 'provider.rate-limit'
+
     const isQuotaType = (type: string): boolean =>
+      type === POOL_QUOTA_TYPE ||
       isExplicitQuota({
         providerID: OPENAI,
         type,
@@ -2254,6 +2531,115 @@ export default Plugin.define({
       }
     }
 
+      const dispatchQuotaFromActive = async (
+      errorType: string,
+      seedBase: RecoverySeedBase | undefined,
+      failureAt: number,
+      suppression:
+        | 'ambiguous'
+        | 'unmatched-no-request'
+        | 'unmatched-mismatch'
+        | 'unmatched-epoch',
+    ): Promise<void> => {
+      let activeID: string | undefined
+      try {
+        const active = await port.active()
+        activeID = asProfile(active)?.id
+      } catch {
+        activeID = undefined
+      }
+      if (activeID === undefined) {
+        emit({ reason: suppression })
+        return
+      }
+      await dispatchQuota(
+        {
+          providerID: OPENAI,
+          type: errorType,
+          observedCredentialID: activeID,
+          observedEpoch: gate.epoch,
+          observedAt: failureAt,
+        },
+        seedBase,
+        failureAt,
+      )
+    }
+
+    /** Auto-return switch: `OPENAI_OAUTH_PREFER_TOKEN_SHARING=0` disables it. */
+    const preferTokenSharing = (): boolean => preferTokenSharingEnabled()
+
+    /**
+     * Return from the Codex pool to a token-sharing profile when no quota error
+     * is left to trigger a rotation: once the pool is active and every
+     * token-sharing profile stays out of the picture, nothing would move the
+     * session back on its own.
+     *
+     * One activation only: no exclusion, no cooldown reservation, no quota
+     * dispatch and no recovery message, so the rotation gate stays untouched. A
+     * returned profile that fails immediately is handled by normal rotation,
+     * which then applies the usual exclusion.
+     */
+    const maybeReturnToTokenSharing = async (): Promise<void> => {
+      if (disabled || gate.busy) return
+      if (!preferTokenSharing()) return
+      const now = Date.now()
+      if (now < gate.cooldownUntil) return
+      if (now - lastPreferReturnAt < SWITCH_COOLDOWN_MS) return
+
+      let active: unknown
+      try {
+        active = await port.active()
+      } catch {
+        return
+      }
+      if (disabled || gate.busy) return
+      if (asProfile(active)?.id !== CODEX_POOL_ID) return
+
+      let connections: readonly unknown[] | undefined
+      try {
+        const value: unknown = await port.connections()
+        connections = Array.isArray(value) ? value : undefined
+      } catch {
+        connections = undefined
+      }
+      if (connections === undefined) return
+      if (disabled || gate.busy) return
+
+      const at = Date.now()
+      if (at < gate.cooldownUntil) return
+
+      // First profile in inventory order that is not the pool, not excluded and
+      // not blocked by a revoked sign-in; expired windows are dropped on the way.
+      let candidate: string | undefined
+      for (const connection of connections) {
+        const profile = asProfile(connection)
+        if (profile === undefined) continue
+        if (profile.id === CODEX_POOL_ID) continue
+        const blockedUntil = gate.blockedUntil?.get(profile.id)
+        if (
+          typeof blockedUntil === 'number' &&
+          Number.isFinite(blockedUntil) &&
+          blockedUntil > at
+        ) {
+          continue
+        }
+        if (blockedUntil !== undefined) gate.blockedUntil?.delete(profile.id)
+        const until = gate.excludedUntil.get(profile.id)
+        if (typeof until === 'number' && until > at) continue
+        if (until !== undefined) gate.excludedUntil.delete(profile.id)
+        candidate = profile.id
+        break
+      }
+      if (candidate === undefined) return
+
+      lastPreferReturnAt = at
+      try {
+        await port.activate(candidate)
+      } catch {
+        // A failed return leaves the pool active; a later idle may retry.
+      }
+    }
+
     const chainLiveAt = (at: number): boolean => {
       const deadline = gate.chainExpiresAt
       return (
@@ -2348,16 +2734,41 @@ export default Plugin.define({
       }
       refreshInventory((eligible, activeID, activeConfirmedNonOAuth) => {
         if (disabled || generation !== inventoryGeneration) return
+        // Re-resolve after the refresh: it also warmed the Codex pool cache.
+        const resolvedID = acceptedOAuthID(rawCredentialID) ?? credentialID
         if (
-          credentialID !== undefined &&
-          eligible.has(credentialID) &&
-          activeID === credentialID
+          resolvedID !== undefined &&
+          eligible.has(resolvedID) &&
+          activeID === resolvedID
         ) {
-          observeSwitched(credentialID)
+          observeSwitched(resolvedID)
         } else if (activeConfirmedNonOAuth) {
           observeSwitched(null)
         }
       })
+    }
+
+    const handleCredentialUpdated = (data: unknown): void => {
+      if (!isRecord(data)) return
+      if (data.integrationID !== OPENAI) return
+      try {
+        const raw = text(data.credentialID)
+        if (raw.length === 0) return
+        // A fresh sign-in clears every trace of the revoked state: the shared
+        // blocked/excluded/failure windows, whether or not the guard is on, and
+        // the persisted guard file. The logical Codex pool row is cleared too.
+        const ids = new Set<string>([raw])
+        const mapped = acceptedOAuthID(raw)
+        if (mapped !== undefined) ids.add(mapped)
+        for (const id of ids) {
+          gate.blockedUntil?.delete(id)
+          gate.excludedUntil.delete(id)
+          gate.failureCounts?.delete(id)
+          if (authGuardEnabled()) void unblockAuthCredential(id)
+        }
+      } catch {
+        // A malformed credential event never reaches the caller.
+      }
     }
 
     const handleRetryScheduled = (data: unknown): void => {
@@ -2443,6 +2854,8 @@ export default Plugin.define({
       let credentialID: string | undefined
       if (data.credentialID !== undefined) {
         if (typeof data.credentialID !== 'string') return
+        // Raw id is kept here; every logical comparison normalizes it through
+        // acceptedOAuthID, which maps Codex pool rows onto one profile.
         credentialID = data.credentialID
       }
 
@@ -2635,6 +3048,85 @@ export default Plugin.define({
       }
     }
 
+    /**
+     * A `provider.auth` error about `api.responses.write` is transient: it is
+     * emitted while OpenCode is still reloading the freshly activated pool and
+     * the native provider sends the Codex OAuth token to the plain OpenAI API.
+     * It is not a quota: schedule a same-target continuation without rotating.
+     */
+    const recoverPoolScopeFailure = (
+      errorType: string,
+      error: Record<string, unknown>,
+      seedBase: RecoverySeedBase,
+      failureAt: number,
+    ): boolean => {
+      // Only the Codex pool patch reaches this race, and only when the
+      // pool-scope recovery patch is on.
+      if (!poolScopeRecoveryEnabled() || !codexPoolEnabled()) return false
+      if (errorType !== POOL_SCOPE_AUTH_TYPE) return false
+      if (!errorText(error).includes(POOL_SCOPE_SCOPE_MARKER)) return false
+      void (async () => {
+        try {
+          const active = await port.active()
+          if (disabled) return
+          if (asProfile(active)?.id !== CODEX_POOL_ID) return
+          try {
+            scheduleRecovery(seedBase, CODEX_POOL_ID, failureAt)
+          } catch {
+            // Continuation scheduling is best-effort.
+          }
+        } catch {
+          // The active lookup is best-effort; auth errors never rotate.
+        }
+      })()
+      return true
+    }
+
+    /**
+     * The host reported that the active credential's sign-in expired or was
+     * revoked. Never a quota: remember the credential as blocked, keep it out of
+     * every candidate pool and let the policy rotate away through a synthetic
+     * `provider.auth-revoked` failure. Returns whether the failure was handled.
+     */
+    const recoverRevokedAuthFailure = (
+      errorType: string,
+      error: Record<string, unknown>,
+      seedBase: RecoverySeedBase,
+      failureAt: number,
+    ): boolean => {
+      if (!authGuardEnabled()) return false
+      if (errorType !== POOL_SCOPE_AUTH_TYPE) return false
+      if (!AUTH_REVOKED_MARKER.test(errorText(error))) return false
+      void (async () => {
+        try {
+          const active = await port.active()
+          if (disabled) return
+          const id = asProfile(active)?.id
+          if (id === undefined || id.length === 0) return
+          await blockAuthCredential(id)
+          gate.blockedUntil?.set(id, Date.now() + BLOCKED_FAR_FUTURE_MS)
+          try {
+            await dispatchQuota(
+              {
+                providerID: OPENAI,
+                type: AUTH_REVOKED_TYPE,
+                observedCredentialID: id,
+                observedEpoch: gate.epoch,
+                observedAt: failureAt,
+              },
+              seedBase,
+              failureAt,
+            )
+          } catch {
+            // Rotation away from a revoked credential is best-effort.
+          }
+        } catch {
+          // The active lookup is best-effort; auth errors never raise.
+        }
+      })()
+      return true
+    }
+
     const handleStepFailed = (
       data: unknown,
       failureAtOverride?: number,
@@ -2679,14 +3171,43 @@ export default Plugin.define({
         return
       }
 
+      const buildSeedBase = (): RecoverySeedBase => {
+        const observedGoal = goals.get(sessionID)
+        return {
+          sessionID,
+          assistantMessageID,
+          agent: step.agent,
+          model: {
+            providerID: step.providerID,
+            id: step.modelID,
+            ...(step.variant !== undefined ? { variant: step.variant } : {}),
+          },
+          ...(observedGoal !== undefined
+            ? { goalExpectedID: observedGoal.id }
+            : {}),
+          goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
+          activityMark: activity.get(sessionID) ?? 0,
+        }
+      }
+
       if (session.ambiguous) {
         session.updatedAt = now
         step.consumed = true
         observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+        // Without the fallback-rotation patch an ambiguous session has no
+        // observed credential to rotate from, so it is only reported.
+        const fallback = fallbackRotationEnabled()
+        const seedBase = fallback ? buildSeedBase() : undefined
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
         if (remaining !== undefined) remaining.updatedAt = now
-        if (quota) emit({ reason: 'ambiguous' })
+        if (quota) {
+          if (fallback && seedBase !== undefined) {
+            void dispatchQuotaFromActive(errorType, seedBase, now, 'ambiguous')
+          } else {
+            emit({ reason: 'ambiguous' })
+          }
+        }
         return
       }
 
@@ -2737,39 +3258,33 @@ export default Plugin.define({
       observeStepTerminal(sessionID, session, step, true, data.tokens, now)
 
       let failure: Failure | undefined
+      const observedID =
+        request !== undefined
+          ? acceptedOAuthID(request.observedCredentialID)
+          : undefined
+      // Late normalization: the step id may have been stored before the Codex
+      // pool cache was warm, so map it again on the same logical id space.
+      const stepCredentialID =
+        step.credentialID !== undefined
+          ? (acceptedOAuthID(step.credentialID) ?? step.credentialID)
+          : undefined
       if (
         quota &&
         suppression === undefined &&
+        observedID !== undefined &&
         request !== undefined &&
         request.credentialState === 'ready'
       ) {
         failure = {
           providerID: OPENAI,
           type: errorType,
-          observedCredentialID: request.observedCredentialID as string,
+          observedCredentialID: observedID,
           observedEpoch: request.observedEpoch,
           observedAt: request.observedAt,
-          ...(step.credentialID !== undefined
-            ? { stepCredentialID: step.credentialID }
-            : {}),
+          ...(stepCredentialID !== undefined ? { stepCredentialID } : {}),
         }
       }
-      const observedGoal = goals.get(sessionID)
-      const seedBase: RecoverySeedBase = {
-        sessionID,
-        assistantMessageID,
-        agent: step.agent,
-        model: {
-          providerID: step.providerID,
-          id: step.modelID,
-          ...(step.variant !== undefined ? { variant: step.variant } : {}),
-        },
-        ...(observedGoal !== undefined
-          ? { goalExpectedID: observedGoal.id }
-          : {}),
-        goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
-        activityMark: activity.get(sessionID) ?? 0,
-      }
+      const seedBase = buildSeedBase()
 
       detachStep(sessionID, session, assistantMessageID, now)
       const remaining = sessions.get(sessionID)
@@ -2781,13 +3296,41 @@ export default Plugin.define({
         if (quota) emit({ reason: 'quarantine' })
         return
       }
-      if (!quota) return
+      if (!quota) {
+        // A revoked sign-in is remembered and rotated away; anything else is at
+        // most the transient pool reload race, which never rotates.
+        if (
+          recoverRevokedAuthFailure(
+            errorType,
+            data.error as Record<string, unknown>,
+            seedBase,
+            now,
+          )
+        ) {
+          return
+        }
+        recoverPoolScopeFailure(errorType, data.error, seedBase, now)
+        return
+      }
       if (suppression !== undefined) {
-        emit({ reason: suppression })
+        if (fallbackRotationEnabled()) {
+          void dispatchQuotaFromActive(errorType, seedBase, now, suppression)
+        } else {
+          emit({ reason: suppression })
+        }
         return
       }
       if (failure === undefined) {
-        emit({ reason: 'unmatched-mismatch' })
+        if (fallbackRotationEnabled()) {
+          void dispatchQuotaFromActive(
+            errorType,
+            seedBase,
+            now,
+            'unmatched-mismatch',
+          )
+        } else {
+          emit({ reason: 'unmatched-mismatch' })
+        }
         return
       }
       void dispatchQuota(failure, seedBase, now)
@@ -2820,6 +3363,13 @@ export default Plugin.define({
 
       session.updatedAt = now
       const failed = data.finish === 'error'
+      // A completed step proves the credential works again: drop its backoff.
+      if (!failed && backoffEnabled()) {
+        const raw = step.credentialID ?? step.request?.observedCredentialID
+        const id =
+          typeof raw === 'string' ? (acceptedOAuthID(raw) ?? raw) : undefined
+        if (id !== undefined) gate.failureCounts?.delete(id)
+      }
       const request = step.request
       const observedCredentialID =
         request === undefined
@@ -2891,6 +3441,11 @@ export default Plugin.define({
         if (retirement.stepIDs.size === 0) retired.delete(sessionID)
       }
       triggerPending(sessionID)
+      // No tracked OpenAI session is left, so switching the credential cannot
+      // pull it out from under an in-flight request.
+      if (sessions.size === 0) {
+        void maybeReturnToTokenSharing().catch(() => undefined)
+      }
     }
 
     const handleEvent = (event: unknown): void => {
@@ -2899,6 +3454,9 @@ export default Plugin.define({
       switch (event.type) {
         case 'credential.switched':
           handleCredentialSwitched(data)
+          return
+        case 'credential.updated':
+          handleCredentialUpdated(data)
           return
         case 'session.step.started':
           handleStepStarted(data)
@@ -3043,6 +3601,7 @@ export default Plugin.define({
         signal: controller.signal,
         types: [
           'credential.switched',
+          'credential.updated' as any,
           'session.step.started',
           'session.step.failed',
           'session.step.ended',

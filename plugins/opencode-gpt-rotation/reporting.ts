@@ -10,11 +10,12 @@ import {
   mkdir,
   open,
   rename,
+  stat,
   type FileHandle,
 } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { dataDirectory } from './paths.ts'
 import type { RotationResult } from './policy.ts'
 
 export type RecoveryReason =
@@ -146,29 +147,33 @@ const NOTIFICATION_SCRIPT: readonly string[] = [
 const NOTIFICATION_TIMEOUT_MS = 3_000
 const NOTIFICATION_MAX_OUTPUT = 1_024
 
+const IS_WIN32 = process.platform === 'win32'
+const NOFOLLOW = IS_WIN32 ? 0 : fsConstants.O_NOFOLLOW
+const NONBLOCK = IS_WIN32 ? 0 : fsConstants.O_NONBLOCK
+
 const EXISTING_LOG_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_APPEND |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+  NOFOLLOW |
+  NONBLOCK
 
 const NEW_LOG_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
   fsConstants.O_EXCL |
   fsConstants.O_APPEND |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+  NOFOLLOW |
+  NONBLOCK
 
 const DIRECTORY_FLAGS =
   fsConstants.O_RDONLY |
   fsConstants.O_DIRECTORY |
-  fsConstants.O_NOFOLLOW
+  NOFOLLOW
 
 const BACKUP_FLAGS =
   fsConstants.O_RDONLY |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+  NOFOLLOW |
+  NONBLOCK
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -269,11 +274,11 @@ function expectedUid(): number | undefined {
 
 function assertSafeDirectory(stats: Stats): void {
   const uid = expectedUid()
+  const win32 = process.platform === 'win32'
   if (
     !stats.isDirectory() ||
-    uid === undefined ||
-    stats.uid !== uid ||
-    (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE
+    (!win32 && (uid === undefined || stats.uid !== uid)) ||
+    (!win32 && (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE)
   ) {
     throw new Error('Unsafe log directory')
   }
@@ -281,12 +286,12 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   const uid = expectedUid()
+  const win32 = process.platform === 'win32'
   if (
     !stats.isFile() ||
-    stats.nlink !== 1 ||
-    uid === undefined ||
-    stats.uid !== uid ||
-    (stats.mode & PERMISSION_MASK) !== FILE_MODE
+    (!win32 && stats.nlink !== 1) ||
+    (!win32 && (uid === undefined || stats.uid !== uid)) ||
+    (!win32 && (stats.mode & PERMISSION_MASK) !== FILE_MODE)
   ) {
     throw new Error('Unsafe log file')
   }
@@ -311,8 +316,14 @@ async function createLogDirectory(directory: string): Promise<boolean> {
   }
 }
 
-async function openLogDirectory(directory: string): Promise<FileHandle> {
+async function openLogDirectory(
+  directory: string,
+): Promise<FileHandle | undefined> {
   const created = await createLogDirectory(directory)
+  if (IS_WIN32) {
+    assertSafeDirectory(await stat(directory))
+    return undefined
+  }
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
@@ -585,10 +596,7 @@ export function createReporter(io: ReportingIO): Reporter {
 export function localReporter(): Reporter {
   let directory = ''
   try {
-    const home = homedir()
-    if (home.length > 0 && !home.includes('\0')) {
-      directory = join(home, 'Library', 'Logs', 'OpenCodeRotation')
-    }
+    directory = dataDirectory(process.platform)
   } catch {
     directory = ''
   }

@@ -13,11 +13,41 @@
  * assistant.
  */
 import { createHash } from 'node:crypto'
+import { patchesEnabled } from './flags.ts'
 
 export const RECOVERY_TEXT =
   'Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.'
 
-export const RECOVERY_TIMEOUT_MS = 5000
+/** Optional override of the recovery deadline: positive integer milliseconds. */
+const RECOVERY_TIMEOUT_ENV = 'OPENAI_OAUTH_RECOVERY_TIMEOUT_MS'
+
+/** Deadline used when the environment override is absent or invalid. */
+const DEFAULT_RECOVERY_TIMEOUT_MS = patchesEnabled() ? 30_000 : 5_000
+
+function readRecoveryTimeoutMS(): number {
+  try {
+    const runtime = Reflect.get(globalThis, 'process') as
+      | { env?: Record<string, string | undefined> }
+      | undefined
+    const raw = runtime?.env?.[RECOVERY_TIMEOUT_ENV]
+    if (typeof raw !== 'string') return DEFAULT_RECOVERY_TIMEOUT_MS
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) return DEFAULT_RECOVERY_TIMEOUT_MS
+    const value = Number(trimmed)
+    if (!Number.isInteger(value) || value <= 0) {
+      return DEFAULT_RECOVERY_TIMEOUT_MS
+    }
+    return value
+  } catch {
+    return DEFAULT_RECOVERY_TIMEOUT_MS
+  }
+}
+
+/**
+ * How long a continuation candidate stays valid after the observed failure;
+ * overridable through `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS`.
+ */
+export const RECOVERY_TIMEOUT_MS = readRecoveryTimeoutMS()
 
 export const GOAL_SETTLE_MS = 500
 
