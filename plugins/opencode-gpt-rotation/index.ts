@@ -5,19 +5,32 @@
  * reading request/response bodies or credentials directly, and delegates any
  * explicit usage-limit rotation to the pure policy in ./policy.ts.
  */
+import { randomBytes } from 'node:crypto'
 import { Plugin } from '@opencode/plugin'
 import {
+  activateManual,
   asProfile,
   invalidate,
-  isExplicitQuota,
   readActive,
   resetChain,
-  rotateDetailed,
+  rotateConfirmed,
   SNAPSHOT_TTL_MS,
   type Failure,
   type Gate,
+  type ManualPort,
+  type ManualSelection,
   type Port,
+  type RotationResult,
 } from './policy.ts'
+import {
+  classifyFailure,
+  confirmAccountFailure,
+  type AccountConfirmation,
+  type Classification,
+  type FailureCause,
+  type FailureSource,
+  type RotationCause,
+} from './failure.ts'
 import {
   localReporter,
   type RecoveryEvidence,
@@ -37,7 +50,18 @@ import {
   type RecoveryMessage,
   type RecoverySnapshot,
 } from './continuation.ts'
-import { syntheticUserEnabled } from './flags.ts'
+import { dashboardEnabled, syntheticUserEnabled } from './flags.ts'
+import { dataDirectory } from './paths.ts'
+import {
+  startDashboard,
+  type DashboardHandle,
+  type DashboardHost,
+  type LiveProfile,
+  type LiveView,
+  type SwitchReply,
+  type SwitchRequest,
+} from './dashboard-control.ts'
+import type { ErrorDisposition, ErrorEntry } from './dashboard-history.ts'
 
 const GATE_KEY = Symbol.for('openai-oauth-rotation.v1')
 const OPENAI = 'openai'
@@ -52,6 +76,19 @@ const MAX_GOALS = 256
 const MAX_RECOVERY_CLAIMS = 2048
 const RECOVERY_CLAIM_TTL_MS = 10 * 60_000
 const AUTO_SWITCH_TTL_MS = 30_000
+const EVENT_DEDUP_LIMIT = 4096
+const EVENT_DEDUP_TTL_MS = 30 * 60_000
+const DASHBOARD_REVISION_TTL_MS = 30_000
+const DASHBOARD_MAX_REVISIONS = 256
+const MAX_CAPTURED_INTERRUPTIONS = 256
+const MAX_PROFILE_LABEL_LENGTH = 200
+const MAX_PROFILE_ORDINAL = 1_000_000
+
+const EVENT_DEDUP_KEY = Symbol.for('openai-oauth-rotation.event-dedup.v1')
+const DASHBOARD_STATE_KEY = Symbol.for('openai-oauth-rotation.dashboard.v1')
+const INTERRUPTION_STORE_KEY = Symbol.for(
+  'openai-oauth-rotation.interruptions.v1',
+)
 
 const HISTORICAL_CONTROL = Symbol.for(
   'openai-oauth-rotation.historical-control.v1',
@@ -222,6 +259,16 @@ type RetryAttempt = {
   expiresAt: number
 }
 
+type Observation = {
+  source: FailureSource
+  at: number
+  profile: number | null
+  cause: FailureCause
+  disposition: ErrorDisposition
+  entry: ErrorEntry
+  handle?: number
+}
+
 type DeferredQuota = {
   requestID: number
   sessionID: string
@@ -230,6 +277,8 @@ type DeferredQuota = {
   tokens: unknown
   failureAt: number
   expiresAt: number
+  classification: Classification
+  observation?: Observation
 }
 
 type UsageCohort = {
@@ -244,8 +293,19 @@ type Retirement = {
 }
 
 type Report =
-  | { reason: 'quota'; result: Awaited<ReturnType<typeof rotateDetailed>> }
+  | { reason: 'quota'; result: RotationResult }
   | RecoveryEvidence
+  | {
+      reason: 'observed-error'
+      source: FailureSource
+      cause: FailureCause
+      profile?: number
+    }
+  | {
+      reason: 'rotation-exhausted'
+      profiles: number
+      category: 'quota' | 'account' | 'mixed'
+    }
   | {
       reason:
         | 'retired'
@@ -298,6 +358,106 @@ type PendingRecovery = {
 type Inspection = {
   snapshot: RecoverySnapshot
   candidate: RecoveryCandidate
+}
+
+type CapturedInterruption = {
+  key: string
+  sessionID: string
+  assistantMessageID: string
+  agent: string
+  model: RecoveryCandidate['model']
+  failureAt: number
+  deadline: number
+  activityMark: number
+  goalExpectedID?: string
+  goalOtherMark?: number
+  owners: Set<object>
+  activityMarks: Map<object, number>
+}
+
+type TerminalConfirmationClaim = {
+  owner: object
+  sessionID: string
+  assistantMessageID: string
+  agent: string
+  providerID: string
+  modelID: string
+  variant?: string
+  requestID: number
+  requestObservedEpoch: number
+  requestObservedAt: number
+  observedCredentialID: string
+  stepCredentialID?: string
+  epoch: number
+  failureAt: number
+  failureObservedAt: number
+  deadline: number
+  activityMark: number
+  session: SessionRecord
+  request: RequestRecord
+  sessionRetained: boolean
+  retirementExpiry: number
+}
+
+type DashboardInterruptionBinding = {
+  entry: CapturedInterruption
+  key: string
+  sessionID: string
+  assistantMessageID: string
+  agent: string
+  model: RecoveryCandidate['model']
+  failureAt: number
+  deadline: number
+  activityMark: number
+  goalExpectedID?: string
+  goalOtherMark?: number
+}
+
+type InterruptionStore = {
+  version: 1
+  entries: Map<string, CapturedInterruption>
+}
+
+type DashboardRevision = {
+  owner: object
+  epoch: number
+  activeNumber: number
+  activeID: string
+  mapping: string
+  issuedAt: number
+  expiresAt: number
+  interruption?: DashboardInterruptionBinding
+}
+
+type DashboardInventoryEntry = {
+  id: string
+  number: number
+  activatable: boolean
+  label?: string
+}
+
+type DashboardInventory = {
+  entries: readonly DashboardInventoryEntry[]
+  activeID: string | undefined
+  activeNumber: number | undefined
+  mapping: string
+}
+
+type DashboardOwnerState = {
+  host: DashboardHost
+  usage: ReturnType<typeof localUsage> | undefined
+}
+
+type SharedDashboardState = {
+  gate: Gate
+  owners: Map<object, DashboardOwnerState>
+  activeOwner: object
+  controller: AbortController
+  handle?: DashboardHandle
+  starting?: Promise<void>
+  closing?: Promise<void>
+  closed: boolean
+  revisions: Map<string, DashboardRevision>
 }
 
 export default Plugin.define({
@@ -544,6 +704,289 @@ export default Plugin.define({
       }
     }
 
+    const historySupported = (): boolean =>
+      typeof usage?.recordError === 'function'
+
+    const resolveProfileNumber = (
+      credentialID: string | undefined,
+    ): number | null => {
+      if (credentialID === undefined || credentialID.length === 0) return null
+      try {
+        const numbers = usage?.profileNumbers?.([credentialID])
+        if (!Array.isArray(numbers)) return null
+        const value = numbers[0]
+        return typeof value === 'number' && Number.isFinite(value) ? value : null
+      } catch {
+        return null
+      }
+    }
+
+    const recordObservation = (input: {
+      source: FailureSource
+      at: number
+      cause: FailureCause
+      profile: number | null
+      disposition: ErrorDisposition
+    }): Observation | undefined => {
+      const observer = usage
+      if (
+        observer === undefined ||
+        typeof observer.recordError !== 'function'
+      ) {
+        return undefined
+      }
+      try {
+        const entry: ErrorEntry = {
+          kind: 'error',
+          at: input.at,
+          profile: input.profile,
+          cause: input.cause,
+          sources: [input.source],
+          disposition: input.disposition,
+        }
+        const handle = observer.recordError(entry)
+        emit({
+          reason: 'observed-error',
+          source: input.source,
+          cause: input.cause,
+          ...(input.profile !== null ? { profile: input.profile } : {}),
+        })
+        return {
+          source: input.source,
+          at: input.at,
+          profile: input.profile,
+          cause: input.cause,
+          disposition: input.disposition,
+          entry,
+          ...(typeof handle === 'number' && Number.isFinite(handle)
+            ? { handle }
+            : {}),
+        }
+      } catch {
+        return undefined
+      }
+    }
+
+    const updateObservation = (
+      observation: Observation | undefined,
+      disposition: ErrorDisposition,
+    ): void => {
+      if (observation === undefined) return
+      if (observation.disposition === disposition) return
+      observation.disposition = disposition
+      try {
+        const observer = usage
+        if (
+          typeof observation.handle === 'number' &&
+          observer !== undefined &&
+          typeof observer.updateError === 'function'
+        ) {
+          observer.updateError(observation.handle, {
+            ...observation.entry,
+            disposition,
+          })
+        }
+      } catch {
+        // History updates are best-effort and must not affect rotation.
+      }
+    }
+
+    const pruneEventDedup = (store: Map<string, number>, now: number): void => {
+      for (const [key, at] of store) {
+        if (now - at > EVENT_DEDUP_TTL_MS || now < at - EVENT_DEDUP_TTL_MS) {
+          store.delete(key)
+        }
+      }
+    }
+
+    const eventDedupStore = (): Map<string, number> => {
+      const existing = Reflect.get(globalThis, EVENT_DEDUP_KEY)
+      if (existing instanceof Map) {
+        return existing as Map<string, number>
+      }
+      const created = new Map<string, number>()
+      try {
+        Reflect.set(globalThis, EVENT_DEDUP_KEY, created)
+      } catch {
+        // Fall back to the local store when the shared slot is frozen.
+      }
+      return created
+    }
+
+    const claimEventIdentity = (identity: string, now: number): boolean => {
+      const store = eventDedupStore()
+      pruneEventDedup(store, now)
+      if (store.has(identity)) return false
+      if (store.size >= EVENT_DEDUP_LIMIT) {
+        const oldest = store.keys().next().value
+        if (oldest !== undefined) store.delete(oldest)
+      }
+      store.set(identity, now)
+      return true
+    }
+
+    const seenEventIdentity = (identity: string, now: number): boolean => {
+      const store = eventDedupStore()
+      pruneEventDedup(store, now)
+      return store.has(identity)
+    }
+
+    const eventIdentity = (
+      source: FailureSource,
+      event: unknown,
+      data: unknown,
+    ): string | undefined => {
+      const identifier = (value: unknown): string | undefined => {
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          return String(value)
+        }
+        if (
+          typeof value === 'string' &&
+          value.length > 0 &&
+          value.length <= 256 &&
+          !/[\u0000-\u001f]/.test(value)
+        ) {
+          return value
+        }
+        return undefined
+      }
+      const envelope = isRecord(event) ? event : undefined
+      const record = isRecord(data) ? data : undefined
+      const eventType =
+        envelope !== undefined && typeof envelope.type === 'string'
+          ? envelope.type
+          : source
+      const envelopeID =
+        envelope !== undefined
+          ? (identifier(envelope.id) ??
+            identifier(envelope.eventID) ??
+            identifier(envelope.seq))
+          : undefined
+      const created =
+        envelope !== undefined ? identifier(envelope.created) : undefined
+      const sessionID =
+        record !== undefined ? identifier(record.sessionID) : undefined
+      const assistantMessageID =
+        record !== undefined
+          ? (identifier(record.assistantMessageID) ??
+            identifier(record.messageID))
+          : undefined
+      const attempt =
+        record !== undefined
+          ? (identifier(record.attempt) ?? identifier(record.retryAttempt))
+          : undefined
+      const callID =
+        record !== undefined
+          ? (identifier(record.callID) ??
+            identifier(record.toolCallID) ??
+            identifier(record.partID))
+          : undefined
+      if (
+        envelopeID === undefined &&
+        created === undefined &&
+        assistantMessageID === undefined &&
+        attempt === undefined &&
+        callID === undefined
+      ) {
+        return undefined
+      }
+      const identity = [
+        eventType,
+        envelopeID ?? '',
+        created ?? '',
+        sessionID ?? '',
+        assistantMessageID ?? '',
+        attempt ?? '',
+        callID ?? '',
+      ].join('\u0000')
+      return identity.length <= 1024 ? identity : undefined
+    }
+
+    const observationCredentialID = (
+      data: unknown,
+      sessionID: string,
+      assistantMessageID: string,
+    ): string | undefined => {
+      const record = isRecord(data) ? data : undefined
+      if (
+        record !== undefined &&
+        typeof record.credentialID === 'string' &&
+        record.credentialID.length > 0
+      ) {
+        return record.credentialID
+      }
+      const session =
+        sessionID.length > 0 ? sessions.get(sessionID) : undefined
+      const step =
+        assistantMessageID.length > 0
+          ? session?.steps.get(assistantMessageID)
+          : undefined
+      const request = step?.request
+      if (
+        typeof request?.observedCredentialID === 'string' &&
+        request.observedCredentialID.length > 0
+      ) {
+        return request.observedCredentialID
+      }
+      if (typeof step?.credentialID === 'string' && step.credentialID.length > 0) {
+        return step.credentialID
+      }
+      return undefined
+    }
+
+    const observationProfile = (
+      data: unknown,
+      sessionID: string,
+      assistantMessageID: string,
+    ): number | null =>
+      resolveProfileNumber(
+        observationCredentialID(data, sessionID, assistantMessageID),
+      )
+
+    const handleObservedFailure = (
+      source: Exclude<FailureSource, 'step'>,
+      data: unknown,
+      event?: unknown,
+    ): void => {
+      if (!isRecord(data)) return
+      const now = Date.now()
+      const classification = classifyFailure(data.error)
+      const identity = eventIdentity(source, event, data)
+      if (identity !== undefined && !claimEventIdentity(identity, now)) return
+      const sessionID = text(data.sessionID)
+      const assistantMessageID = text(data.assistantMessageID)
+      recordObservation({
+        source,
+        at: now,
+        cause: classification.cause,
+        profile: observationProfile(data, sessionID, assistantMessageID),
+        disposition:
+          classification.decision === 'stop' ? 'stopped' : 'observed',
+      })
+    }
+
+    const connectionCredentialID = (connection: unknown): string | undefined => {
+      if (!isRecord(connection)) return undefined
+      const profile = asProfile(connection)
+      if (
+        profile !== undefined &&
+        typeof profile.id === 'string' &&
+        profile.id.length > 0
+      ) {
+        return profile.id
+      }
+      if (typeof connection.id === 'string' && connection.id.length > 0) {
+        return connection.id
+      }
+      if (
+        typeof connection.credentialID === 'string' &&
+        connection.credentialID.length > 0
+      ) {
+        return connection.credentialID
+      }
+      return undefined
+    }
+
     const goals = new Map<string, GoalRecord>()
     const goalWatermarks = new Map<string, number>()
     const goalOtherEvents = new Map<string, number>()
@@ -551,6 +994,192 @@ export default Plugin.define({
     const recoveryClaims = new Map<string, number>()
     const activity = new Map<string, number>()
     const RECOVERY_RECHECK_MS: readonly number[] = [250, 500, 1000]
+    let localInterruptionStore: InterruptionStore | undefined
+
+    const validCapturedInterruption = (
+      value: unknown,
+    ): value is CapturedInterruption => {
+      if (!isRecord(value)) return false
+      if (
+        typeof value.key !== 'string' ||
+        typeof value.sessionID !== 'string' ||
+        value.sessionID.length === 0 ||
+        typeof value.assistantMessageID !== 'string' ||
+        value.assistantMessageID.length === 0
+      ) {
+        return false
+      }
+      if (typeof value.agent !== 'string' || value.agent.length === 0) {
+        return false
+      }
+      if (
+        !isRecord(value.model) ||
+        typeof value.model.providerID !== 'string' ||
+        typeof value.model.id !== 'string'
+      ) {
+        return false
+      }
+      if (
+        typeof value.failureAt !== 'number' ||
+        !Number.isFinite(value.failureAt) ||
+        typeof value.deadline !== 'number' ||
+        !Number.isFinite(value.deadline) ||
+        typeof value.activityMark !== 'number' ||
+        !Number.isFinite(value.activityMark)
+      ) {
+        return false
+      }
+      if (
+        value.goalExpectedID !== undefined &&
+        typeof value.goalExpectedID !== 'string'
+      ) {
+        return false
+      }
+      if (
+        value.goalOtherMark !== undefined &&
+        (typeof value.goalOtherMark !== 'number' ||
+          !Number.isFinite(value.goalOtherMark))
+      ) {
+        return false
+      }
+      if (!(value.owners instanceof Set)) return false
+      if (!(value.activityMarks instanceof Map)) return false
+      return value.activityMarks.size === value.owners.size
+    }
+
+    const interruptionStore = (): InterruptionStore => {
+      const existing = Reflect.get(globalThis, INTERRUPTION_STORE_KEY)
+      if (
+        isRecord(existing) &&
+        existing.version === 1 &&
+        existing.entries instanceof Map
+      ) {
+        return existing as unknown as InterruptionStore
+      }
+      const created: InterruptionStore = { version: 1, entries: new Map() }
+      try {
+        Reflect.set(globalThis, INTERRUPTION_STORE_KEY, created)
+        return created
+      } catch {
+        if (localInterruptionStore === undefined) {
+          localInterruptionStore = created
+        }
+        return localInterruptionStore
+      }
+    }
+
+    const pruneInterruptions = (now: number): void => {
+      const store = interruptionStore()
+      for (const [key, entry] of store.entries) {
+        if (
+          !validCapturedInterruption(entry) ||
+          entry.key !== key ||
+          !(entry.deadline > now) ||
+          entry.owners.size === 0 ||
+          (entry.owners.has(observerToken) &&
+            (entry.activityMarks.get(observerToken) ?? entry.activityMark) !==
+              (activity.get(entry.sessionID) ?? 0))
+        ) {
+          store.entries.delete(key)
+        }
+      }
+    }
+
+    const liveInterruptions = (now: number): CapturedInterruption[] => {
+      pruneInterruptions(now)
+      return [...interruptionStore().entries.values()]
+    }
+
+    const captureInterruption = (
+      seedBase: RecoverySeedBase,
+      failureAt: number,
+    ): void => {
+      if (disabled || !dashboardEnabled()) return
+      if (typeof failureAt !== 'number' || !Number.isFinite(failureAt)) return
+      const now = Date.now()
+      const deadline = failureAt + RECOVERY_TIMEOUT_MS
+      if (!(deadline > now)) return
+      const sessionID = seedBase.sessionID
+      const assistantMessageID = seedBase.assistantMessageID
+      if (
+        sessionID.length === 0 ||
+        assistantMessageID.length === 0 ||
+        sessionID.includes('\u0000') ||
+        assistantMessageID.includes('\u0000')
+      ) {
+        return
+      }
+      pruneInterruptions(now)
+      const store = interruptionStore()
+      const key = `${sessionID}\u0000${assistantMessageID}`
+      const existing = store.entries.get(key)
+      if (existing !== undefined) {
+        existing.owners.add(observerToken)
+        existing.activityMarks.set(observerToken, seedBase.activityMark)
+        return
+      }
+      if (store.entries.size >= MAX_CAPTURED_INTERRUPTIONS) {
+        const oldest = store.entries.keys().next().value
+        if (oldest !== undefined) store.entries.delete(oldest)
+      }
+      const entry: CapturedInterruption = {
+        key,
+        sessionID,
+        assistantMessageID,
+        agent: seedBase.agent,
+        model: {
+          providerID: seedBase.model.providerID,
+          id: seedBase.model.id,
+          ...(seedBase.model.variant !== undefined
+            ? { variant: seedBase.model.variant }
+            : {}),
+        },
+        failureAt,
+        deadline,
+        activityMark: seedBase.activityMark,
+        ...(seedBase.goalExpectedID !== undefined
+          ? { goalExpectedID: seedBase.goalExpectedID }
+          : {}),
+        ...(seedBase.goalOtherMark !== undefined
+          ? { goalOtherMark: seedBase.goalOtherMark }
+          : {}),
+        owners: new Set<object>([observerToken]),
+        activityMarks: new Map<object, number>([
+          [observerToken, seedBase.activityMark],
+        ]),
+      }
+      store.entries.set(key, entry)
+    }
+
+    const removeInterruption = (
+      sessionID: string,
+      assistantMessageID: string,
+    ): void => {
+      const store = interruptionStore()
+      store.entries.delete(`${sessionID}\u0000${assistantMessageID}`)
+    }
+
+    const cancelSessionInterruptions = (sessionID: string): void => {
+      const store = interruptionStore()
+      for (const [key, entry] of store.entries) {
+        if (!validCapturedInterruption(entry) || entry.sessionID === sessionID) {
+          store.entries.delete(key)
+        }
+      }
+    }
+
+    const releaseInterruptionsForOwner = (): void => {
+      const store = interruptionStore()
+      for (const [key, entry] of store.entries) {
+        if (!validCapturedInterruption(entry)) {
+          store.entries.delete(key)
+          continue
+        }
+        entry.owners.delete(observerToken)
+        entry.activityMarks.delete(observerToken)
+        if (entry.owners.size === 0) store.entries.delete(key)
+      }
+    }
 
     const reportRecovery = (code: RecoveryReason): void => {
       emit({ reason: 'recovery', code })
@@ -597,6 +1226,7 @@ export default Plugin.define({
 
     const bumpActivity = (sessionID: string): void => {
       if (sessionID.length === 0) return
+      cancelSessionInterruptions(sessionID)
       activity.set(sessionID, (activity.get(sessionID) ?? 0) + 1)
       const pending = pendingRecoveries.get(sessionID)
       if (pending !== undefined) stopRecovery(sessionID, pending, 'activity')
@@ -1512,21 +2142,27 @@ export default Plugin.define({
       seedBase: RecoverySeedBase,
       targetConnectionID: string,
       failureAt: number,
-    ): void => {
+      deadlineOverride?: number,
+    ): boolean => {
       if (disabled) {
         reportRecovery('disabled')
-        return
+        return false
       }
       const sessionID = seedBase.sessionID
       const existing = pendingRecoveries.get(sessionID)
       if ((activity.get(sessionID) ?? 0) !== seedBase.activityMark) {
         reportRecovery('activity')
-        return
+        return false
+      }
+      const now = Date.now()
+      const deadline = deadlineOverride ?? now + RECOVERY_TIMEOUT_MS
+      if (!(deadline > now)) {
+        reportRecovery('expired')
+        return false
       }
       if (existing !== undefined) {
         stopRecovery(sessionID, existing, 'superseded')
       }
-      const now = Date.now()
       const seed: RecoverySeed = {
         sessionID,
         assistantMessageID: seedBase.assistantMessageID,
@@ -1540,7 +2176,7 @@ export default Plugin.define({
         },
         targetConnectionID,
         failureAt,
-        deadline: now + RECOVERY_TIMEOUT_MS,
+        deadline,
         activityMark: seedBase.activityMark,
         ...(seedBase.goalExpectedID !== undefined
           ? { goalExpectedID: seedBase.goalExpectedID }
@@ -1561,8 +2197,9 @@ export default Plugin.define({
       pendingRecoveries.set(sessionID, pending)
       reportRecovery('scheduled')
       armPendingTimer(sessionID, pending)
-      if (pendingRecoveries.get(sessionID) !== pending) return
+      if (pendingRecoveries.get(sessionID) !== pending) return false
       void checkPending(sessionID, pending)
+      return true
     }
 
     const handleGoalChanged = (
@@ -1788,14 +2425,10 @@ export default Plugin.define({
 
     refreshInventory()
 
-    const isQuotaType = (type: string): boolean =>
-      isExplicitQuota({
-        providerID: OPENAI,
-        type,
-        observedCredentialID: '',
-        observedEpoch: 0,
-        observedAt: 0,
-      })
+    const isQuotaClassification = (classification: Classification): boolean =>
+      classification.decision === 'eligible' &&
+      (classification.cause === 'quota' ||
+        classification.cause === 'workspace-quota')
 
     const pruneSessions = (now: number): void => {
       for (const [sessionID, session] of sessions) {
@@ -2294,6 +2927,10 @@ export default Plugin.define({
               tokens: deferred.tokens,
             },
             deferred.failureAt,
+            {
+              classification: deferred.classification,
+              observation: deferred.observation,
+            },
           )
         }
       }
@@ -2332,8 +2969,10 @@ export default Plugin.define({
 
     const dispatchQuota = async (
       failure: Failure,
+      cause: RotationCause,
       seedBase: RecoverySeedBase | undefined,
       failureAt: number,
+      observation?: Observation,
     ): Promise<void> => {
       const auto: {
         attempt: number | undefined
@@ -2346,6 +2985,29 @@ export default Plugin.define({
         active: () => port.active(),
         connections: () => port.connections(),
         profileNumbers: (ids) => usage?.profileNumbers?.(ids),
+        onExhausted: (evidence) => {
+          try {
+            if (!historySupported()) return
+            const observer = usage
+            try {
+              observer?.exhausted?.({
+                kind: 'exhausted',
+                at: Date.now(),
+                profiles: evidence.profiles,
+                reason: evidence.reason,
+              })
+            } catch {
+              // History observation is best-effort.
+            }
+            emit({
+              reason: 'rotation-exhausted',
+              profiles: evidence.profiles,
+              category: evidence.reason,
+            })
+          } catch {
+            // Exhaustion reporting must not affect rotation.
+          }
+        },
         activate: (credentialID) => {
           auto.attempt = observeBeginAuto(
             failure.observedCredentialID,
@@ -2374,11 +3036,12 @@ export default Plugin.define({
             if (auto.attempt !== undefined) {
               observeFinishAuto(auto.attempt, false)
             }
+            updateObservation(observation, 'suppressed')
             emit({ reason: 'quota', result })
             return
           }
         }
-        const result = await rotateDetailed(failure, dispatchPort, gate)
+        const result = await rotateConfirmed({ failure, cause }, dispatchPort, gate)
         if (
           result.outcome !== 'activated' &&
           auto.marker !== undefined &&
@@ -2389,7 +3052,11 @@ export default Plugin.define({
         if (auto.attempt !== undefined) {
           observeFinishAuto(auto.attempt, result.outcome === 'activated')
         }
+        updateObservation(observation, rotationOutcomeDisposition(result.outcome))
         emit({ reason: 'quota', result })
+        if (result.outcome === 'activated' && seedBase !== undefined) {
+          removeInterruption(seedBase.sessionID, seedBase.assistantMessageID)
+        }
         if (
           result.outcome === 'activated' &&
           auto.target !== undefined &&
@@ -2418,8 +3085,157 @@ export default Plugin.define({
         if (auto.attempt !== undefined) {
           observeFinishAuto(auto.attempt, false)
         }
+        updateObservation(observation, 'stopped')
         // Rotation failures stay contained; no unsanitized report is emitted.
       }
+    }
+
+    const rotationOutcomeDisposition = (
+      outcome: unknown,
+    ): ErrorDisposition => {
+      const value = String(outcome)
+      if (value === 'activated') return 'switched'
+      if (
+        value === 'activation-failed' ||
+        value === 'activate-failed' ||
+        value === 'failed'
+      ) {
+        return 'activation-failed'
+      }
+      if (value === 'busy' || value === 'ignored' || value === 'stale') {
+        return 'suppressed'
+      }
+      return 'stopped'
+    }
+
+    const confirmAccountAndDispatch = async (
+      failure: Failure,
+      classification: Classification,
+      seedBase: RecoverySeedBase,
+      failureAt: number,
+      observation: Observation | undefined,
+      claim: TerminalConfirmationClaim | undefined,
+    ): Promise<void> => {
+      const claimValid = (at: number): boolean => {
+        if (disabled || claim === undefined) return false
+        if (claim.owner !== observerToken) return false
+        if (
+          claim.epoch !== gate.epoch ||
+          failure.observedEpoch !== claim.epoch ||
+          claim.requestObservedEpoch !== claim.epoch
+        ) {
+          return false
+        }
+        if (
+          failure.observedCredentialID !== claim.observedCredentialID ||
+          failure.observedAt !== claim.failureObservedAt ||
+          failureAt !== claim.failureAt
+        ) {
+          return false
+        }
+        if (!(claim.deadline - at > 0)) return false
+        if (at - claim.failureObservedAt > SNAPSHOT_TTL_MS) return false
+        if (at - claim.failureAt > SNAPSHOT_TTL_MS) return false
+        if (at < globalQuarantineUntil) return false
+        if ((activity.get(claim.sessionID) ?? 0) !== claim.activityMark) {
+          return false
+        }
+        if (
+          seedBase.sessionID !== claim.sessionID ||
+          seedBase.assistantMessageID !== claim.assistantMessageID ||
+          seedBase.agent !== claim.agent ||
+          seedBase.model.providerID !== claim.providerID ||
+          seedBase.model.id !== claim.modelID ||
+          seedBase.model.variant !== claim.variant ||
+          seedBase.activityMark !== claim.activityMark
+        ) {
+          return false
+        }
+        const request = claim.request
+        const session = claim.session
+        if (
+          request.id !== claim.requestID ||
+          request.sessionID !== claim.sessionID ||
+          request.agent !== claim.agent ||
+          request.providerID !== claim.providerID ||
+          request.modelID !== claim.modelID ||
+          request.stepID !== claim.assistantMessageID ||
+          request.observedEpoch !== claim.requestObservedEpoch ||
+          request.observedAt !== claim.requestObservedAt ||
+          request.observedCredentialID !== claim.observedCredentialID ||
+          request.credentialState !== 'ready' ||
+          !request.terminal
+        ) {
+          return false
+        }
+        if (session.ambiguous) return false
+        if (session.steps.get(claim.assistantMessageID) !== undefined) {
+          return false
+        }
+        if (session.requests.includes(request)) return false
+        const current = sessions.get(claim.sessionID)
+        if (claim.sessionRetained) {
+          if (current !== session) return false
+        } else if (current !== undefined) {
+          return false
+        }
+        const retirement = retired.get(claim.sessionID)
+        if (retirement === undefined) return false
+        if (retirement.uncertainUntil > at) return false
+        if (
+          (retirement.stepExpiries.get(claim.assistantMessageID) ?? 0) !==
+          claim.retirementExpiry
+        ) {
+          return false
+        }
+        if (!(claim.retirementExpiry > at)) return false
+        return true
+      }
+      if (!claimValid(Date.now())) {
+        updateObservation(observation, 'suppressed')
+        return
+      }
+      let confirmation: AccountConfirmation = 'unavailable'
+      try {
+        const connections = await port.connections()
+        let matches = 0
+        let needsAuth = false
+        for (const connection of connections) {
+          if (
+            connectionCredentialID(connection) !==
+            failure.observedCredentialID
+          ) {
+            continue
+          }
+          matches += 1
+          const status = isRecord(connection) ? connection.status : undefined
+          if (isRecord(status) && status.status === 'needs_auth') {
+            needsAuth = true
+          }
+        }
+        if (matches === 0) confirmation = 'other'
+        else if (matches > 1) confirmation = 'ambiguous'
+        else confirmation = needsAuth ? 'needs-auth' : 'other'
+      } catch {
+        confirmation = 'unavailable'
+      }
+      const now = Date.now()
+      if (!claimValid(now)) {
+        updateObservation(observation, 'suppressed')
+        return
+      }
+      const confirmed = confirmAccountFailure(classification, confirmation)
+      if (confirmed.decision !== 'eligible') {
+        updateObservation(observation, 'stopped')
+        return
+      }
+      await dispatchQuota(
+        failure,
+        confirmed.cause,
+        seedBase,
+        failureAt,
+        observation,
+      )
     }
 
     const chainLiveAt = (at: number): boolean => {
@@ -2996,55 +3812,133 @@ export default Plugin.define({
     const handleStepFailed = (
       data: unknown,
       failureAtOverride?: number,
+      replay?: { classification: Classification; observation?: Observation },
+      event?: unknown,
     ): void => {
-      if (!isRecord(data) || !isRecord(data.error)) return
-      if (typeof data.error.type !== 'string') return
+      if (!isRecord(data)) return
+      const classification = replay?.classification ?? classifyFailure(data.error)
+      const now = failureAtOverride ?? Date.now()
+      const rawErrorType =
+        isRecord(data.error) && typeof data.error.type === 'string'
+          ? data.error.type
+          : undefined
+      const oldQuota = isQuotaClassification(classification)
+      const reportable = classification.decision !== 'stop'
+      const reportReasons = oldQuota || (historySupported() && reportable)
       const sessionID = text(data.sessionID)
       const assistantMessageID = text(data.assistantMessageID)
+      const preSession =
+        sessionID.length > 0 ? sessions.get(sessionID) : undefined
+      const preStep =
+        assistantMessageID.length > 0
+          ? preSession?.steps.get(assistantMessageID)
+          : undefined
+      const preRequest = preStep?.request
+      const strongPreBinding =
+        preSession !== undefined &&
+        preStep !== undefined &&
+        !preStep.terminal &&
+        preStep.providerID === OPENAI &&
+        preRequest !== undefined &&
+        !preRequest.terminal &&
+        preRequest.sessionID === sessionID &&
+        preRequest.agent === preStep.agent &&
+        preRequest.providerID === preStep.providerID &&
+        preRequest.modelID === preStep.modelID &&
+        preRequest.stepID === assistantMessageID &&
+        preStep.observedEpoch === gate.epoch &&
+        preRequest.observedEpoch === gate.epoch
+      const preRetirement =
+        sessionID.length > 0 ? retired.get(sessionID) : undefined
+      const claimableEvent =
+        strongPreBinding &&
+        preSession !== undefined &&
+        now - preSession.updatedAt < SNAPSHOT_TTL_MS &&
+        !preSession.ambiguous &&
+        now >= globalQuarantineUntil &&
+        (preRetirement === undefined ||
+          (preRetirement.uncertainUntil <= now &&
+            (preRetirement.stepExpiries.get(assistantMessageID) ?? 0) <=
+              now)) &&
+        isRecord(data.error) &&
+        typeof data.error.type === 'string' &&
+        preRequest !== undefined &&
+        (preRequest.credentialState !== 'ready' ||
+          (typeof preRequest.observedCredentialID === 'string' &&
+            preRequest.observedCredentialID.length > 0))
+      let duplicateEvent = false
+      if (replay === undefined) {
+        const identity = eventIdentity('step', event, data)
+        if (identity !== undefined) {
+          if (claimableEvent) {
+            if (!claimEventIdentity(identity, now)) duplicateEvent = true
+          } else if (seenEventIdentity(identity, now)) {
+            duplicateEvent = true
+          }
+        }
+      }
+      const reportFailure = reportReasons && !duplicateEvent
+      let observation = replay?.observation
+      if (observation === undefined && !duplicateEvent) {
+        observation = recordObservation({
+          source: 'step',
+          at: now,
+          cause: classification.cause,
+          profile: observationProfile(data, sessionID, assistantMessageID),
+          disposition:
+            classification.decision === 'stop' ? 'stopped' : 'observed',
+        })
+      }
+      if (!isRecord(data.error) || typeof data.error.type !== 'string') return
       if (sessionID.length === 0 || assistantMessageID.length === 0) return
-      clearRetryMarker(sessionID, assistantMessageID)
-      clearDeferredQuota(sessionID, assistantMessageID)
+      if (!duplicateEvent) {
+        clearRetryMarker(sessionID, assistantMessageID)
+        clearDeferredQuota(sessionID, assistantMessageID)
+      }
 
-      const errorType = data.error.type
-      const quota = isQuotaType(errorType)
-      const now = failureAtOverride ?? Date.now()
       pruneSessions(now)
       pruneRetired(now)
       if (now < globalQuarantineUntil) {
-        if (quota) emit({ reason: 'quarantine' })
+        updateObservation(observation, 'suppressed')
+        if (reportFailure) emit({ reason: 'quarantine' })
         return
       }
       const retirement = retired.get(sessionID)
       if (retirement !== undefined) {
         if ((retirement.stepExpiries.get(assistantMessageID) ?? 0) > now) {
-          if (quota) emit({ reason: 'retired' })
+          updateObservation(observation, 'suppressed')
+          if (reportFailure) emit({ reason: 'retired' })
           return
         }
         if (retirement.uncertainUntil > now) {
-          if (quota) emit({ reason: 'quarantine' })
+          updateObservation(observation, 'suppressed')
+          if (reportFailure) emit({ reason: 'quarantine' })
           return
         }
       }
 
       const session = sessions.get(sessionID)
       if (session === undefined) {
-        if (quota) emit({ reason: 'unmatched-missing' })
+        if (reportFailure) emit({ reason: 'unmatched-missing' })
         return
       }
       const step = session.steps.get(assistantMessageID)
       if (step === undefined || step.terminal) {
-        if (quota) emit({ reason: 'unmatched-missing' })
+        if (reportFailure) emit({ reason: 'unmatched-missing' })
         return
       }
 
       if (session.ambiguous) {
         session.updatedAt = now
         step.consumed = true
-        observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+        if (!duplicateEvent) {
+          observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+        }
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
         if (remaining !== undefined) remaining.updatedAt = now
-        if (quota) emit({ reason: 'ambiguous' })
+        updateObservation(observation, 'suppressed')
+        if (reportFailure) emit({ reason: 'ambiguous' })
         return
       }
 
@@ -3054,29 +3948,50 @@ export default Plugin.define({
         | 'unmatched-mismatch'
         | 'unmatched-epoch'
         | undefined
-      if (quota) {
+      if (reportable) {
         if (request === undefined || request.terminal) {
           suppression = 'unmatched-no-request'
         } else if (
+          step.providerID !== OPENAI ||
           request.sessionID !== sessionID ||
           request.agent !== step.agent ||
           request.providerID !== step.providerID ||
           request.modelID !== step.modelID ||
-          request.stepID !== step.assistantMessageID
+          request.stepID !== assistantMessageID
         ) {
           suppression = 'unmatched-mismatch'
         } else if (!sameCurrentEpoch(step, request)) {
           suppression = 'unmatched-epoch'
         } else if (request.credentialState === 'pending') {
+          if (duplicateEvent) {
+            const pendingClaim = deferredQuotas.get(
+              deferredKey(sessionID, assistantMessageID),
+            )
+            if (
+              pendingClaim !== undefined &&
+              pendingClaim.requestID === request.id
+            ) {
+              return
+            }
+            session.updatedAt = now
+            step.consumed = true
+            detachStep(sessionID, session, assistantMessageID, now)
+            const remaining = sessions.get(sessionID)
+            if (remaining !== undefined) remaining.updatedAt = now
+            updateObservation(observation, 'suppressed')
+            return
+          }
           storeDeferredQuota(
             {
               requestID: request.id,
               sessionID,
               assistantMessageID,
-              errorType,
+              errorType: rawErrorType ?? 'unknown',
               tokens: data.tokens,
               failureAt: now,
               expiresAt: now + SNAPSHOT_TTL_MS,
+              classification,
+              observation,
             },
             now,
           )
@@ -3092,18 +4007,22 @@ export default Plugin.define({
 
       session.updatedAt = now
       step.consumed = true
-      observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+      if (!duplicateEvent) {
+        observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+      }
 
       let failure: Failure | undefined
       if (
-        quota &&
+        reportable &&
         suppression === undefined &&
+        rawErrorType !== undefined &&
         request !== undefined &&
-        request.credentialState === 'ready'
+        request.credentialState === 'ready' &&
+        step.providerID === OPENAI
       ) {
         failure = {
           providerID: OPENAI,
-          type: errorType,
+          type: rawErrorType,
           observedCredentialID: request.observedCredentialID as string,
           observedEpoch: request.observedEpoch,
           observedAt: request.observedAt,
@@ -3129,6 +4048,47 @@ export default Plugin.define({
         activityMark: activity.get(sessionID) ?? 0,
       }
 
+      let confirmationClaim: TerminalConfirmationClaim | undefined
+      if (
+        classification.decision === 'confirm-account' &&
+        strongPreBinding &&
+        failure !== undefined &&
+        request !== undefined &&
+        typeof request.observedCredentialID === 'string' &&
+        request.observedCredentialID.length > 0
+      ) {
+        const remainingRequests = session.requests.filter(
+          (candidate) =>
+            candidate.stepID !== assistantMessageID && candidate !== request,
+        ).length
+        const remainingSteps = Math.max(0, session.steps.size - 1)
+        const claim: TerminalConfirmationClaim = {
+          owner: observerToken,
+          sessionID,
+          assistantMessageID,
+          agent: step.agent,
+          providerID: step.providerID,
+          modelID: step.modelID,
+          ...(step.variant !== undefined ? { variant: step.variant } : {}),
+          requestID: request.id,
+          requestObservedEpoch: request.observedEpoch,
+          requestObservedAt: request.observedAt,
+          observedCredentialID: request.observedCredentialID,
+          ...(step.credentialID !== undefined
+            ? { stepCredentialID: step.credentialID }
+            : {}),
+          epoch: gate.epoch,
+          failureAt: now,
+          failureObservedAt: failure.observedAt,
+          deadline: failure.observedAt + SNAPSHOT_TTL_MS,
+          activityMark: seedBase.activityMark,
+          session,
+          request,
+          sessionRetained: remainingRequests > 0 || remainingSteps > 0,
+          retirementExpiry: now + SNAPSHOT_TTL_MS,
+        }
+        confirmationClaim = Object.freeze(claim)
+      }
       detachStep(sessionID, session, assistantMessageID, now)
       const remaining = sessions.get(sessionID)
       if (remaining !== undefined) {
@@ -3136,19 +4096,49 @@ export default Plugin.define({
       }
 
       if (now < globalQuarantineUntil) {
-        if (quota) emit({ reason: 'quarantine' })
+        updateObservation(observation, 'suppressed')
+        if (reportFailure) emit({ reason: 'quarantine' })
         return
       }
-      if (!quota) return
+      if (!reportable) return
       if (suppression !== undefined) {
-        emit({ reason: suppression })
+        updateObservation(observation, 'suppressed')
+        if (reportFailure) emit({ reason: suppression })
         return
       }
       if (failure === undefined) {
-        emit({ reason: 'unmatched-mismatch' })
+        updateObservation(observation, 'suppressed')
+        if (reportFailure) emit({ reason: 'unmatched-mismatch' })
         return
       }
-      void dispatchQuota(failure, seedBase, now)
+      if (duplicateEvent) return
+      if (
+        strongPreBinding &&
+        (classification.decision === 'eligible' ||
+          classification.decision === 'confirm-account')
+      ) {
+        captureInterruption(seedBase, now)
+      }
+      if (classification.decision === 'confirm-account') {
+        void confirmAccountAndDispatch(
+          failure,
+          classification,
+          seedBase,
+          now,
+          observation,
+          confirmationClaim,
+        )
+        return
+      }
+      if (classification.decision === 'eligible') {
+        void dispatchQuota(
+          failure,
+          classification.cause,
+          seedBase,
+          now,
+          observation,
+        )
+      }
     }
 
     const handleStepEnded = (data: unknown): void => {
@@ -3271,12 +4261,22 @@ export default Plugin.define({
           handleStepStarted(data)
           return
         case 'session.step.failed':
-          handleStepFailed(data)
+          handleStepFailed(data, undefined, undefined, event)
+          return
+        case 'session.execution.failed':
+          handleObservedFailure('execution', data, event)
+          return
+        case 'session.tool.failed':
+          handleObservedFailure('tool', data, event)
+          return
+        case 'session.compaction.failed':
+          handleObservedFailure('compaction', data, event)
           return
         case 'session.step.ended':
           handleStepEnded(data)
           return
         case 'session.retry.scheduled':
+          handleObservedFailure('retry', data, event)
           handleRetryScheduled(data)
           return
         case 'session.idle':
@@ -3337,6 +4337,1015 @@ export default Plugin.define({
       completeRequest(request, profile?.id)
     }
 
+    const needsAuthConnection = (value: Record<string, unknown>): boolean => {
+      const status = value.status
+      if (status === 'needs_auth') return true
+      return isRecord(status) && status.status === 'needs_auth'
+    }
+
+    const safeProfileLabel = (
+      value: unknown,
+      rawIDs: readonly string[],
+    ): string | undefined => {
+      if (typeof value !== 'string') return undefined
+      let label = value.trim()
+      if (label.length === 0) return undefined
+      if (/[\u0000-\u001f\u007f]/.test(label)) return undefined
+      if (label.includes('@')) return undefined
+      if (/\b(?:bearer|token|secret|password|api[_-]?key)\b/i.test(label)) {
+        return undefined
+      }
+      if (
+        /(?:^|[^A-Za-z0-9])sk-/i.test(label) ||
+        /eyJ/i.test(label) ||
+        /[0-9a-f]{16,}/i.test(label) ||
+        /[A-Za-z0-9_-]{32,}/.test(label)
+      ) {
+        return undefined
+      }
+      const lower = label.toLowerCase()
+      for (const raw of rawIDs) {
+        if (raw.length === 0) continue
+        const rawLower = raw.toLowerCase()
+        if (raw.length >= 2 && lower === rawLower) return undefined
+        if (raw.length >= 4 && lower.includes(rawLower)) return undefined
+      }
+      if (label.length > MAX_PROFILE_LABEL_LENGTH) {
+        label = label.slice(0, MAX_PROFILE_LABEL_LENGTH).trim()
+      }
+      return label.length === 0 ? undefined : label
+    }
+
+    const validDashboardNumbers = (
+      value: unknown,
+      length: number,
+    ): value is readonly number[] => {
+      if (!Array.isArray(value) || value.length !== length) return false
+      const seen = new Set<number>()
+      for (const item of value) {
+        if (
+          typeof item !== 'number' ||
+          !Number.isSafeInteger(item) ||
+          item <= 0 ||
+          item > MAX_PROFILE_ORDINAL ||
+          seen.has(item)
+        ) {
+          return false
+        }
+        seen.add(item)
+      }
+      return true
+    }
+
+    const profileNumbersFor = (
+      ids: readonly string[],
+    ): readonly (number | undefined)[] | undefined => {
+      try {
+        const value = usage?.profileNumbers?.(ids)
+        return Array.isArray(value)
+          ? (value as readonly (number | undefined)[])
+          : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const readDashboardInventory = async (): Promise<
+      DashboardInventory | undefined
+    > => {
+      let connections: readonly unknown[]
+      try {
+        connections = await port.connections()
+      } catch {
+        return undefined
+      }
+      if (!Array.isArray(connections)) return undefined
+      const rawIDs = new Set<string>()
+      const pending: Array<{
+        id: string
+        activatable: boolean
+        labelSource?: string
+      }> = []
+      const seen = new Set<string>()
+      for (const connection of connections) {
+        if (isRecord(connection)) {
+          if (typeof connection.id === 'string' && connection.id.length > 0) {
+            rawIDs.add(connection.id)
+          }
+          if (
+            typeof connection.credentialID === 'string' &&
+            connection.credentialID.length > 0
+          ) {
+            rawIDs.add(connection.credentialID)
+          }
+        }
+        let id: string | undefined
+        let activatable = false
+        const profile = asProfile(connection)
+        if (profile !== undefined) {
+          id = profile.id
+          activatable = true
+        } else if (
+          isRecord(connection) &&
+          connection.type === 'credential' &&
+          connection.method === 'oauth' &&
+          needsAuthConnection(connection)
+        ) {
+          const normalized = asProfile({
+            type: 'credential',
+            method: 'oauth',
+            id: connection.id,
+          })
+          if (normalized !== undefined) {
+            id = normalized.id
+            activatable = false
+          }
+        }
+        if (id === undefined) continue
+        if (seen.has(id)) return undefined
+        seen.add(id)
+        const labelSource =
+          isRecord(connection) && typeof connection.label === 'string'
+            ? connection.label
+            : undefined
+        pending.push({
+          id,
+          activatable,
+          ...(labelSource !== undefined ? { labelSource } : {}),
+        })
+      }
+      let activeID: string | undefined
+      try {
+        const active = await port.active()
+        activeID = asProfile(active)?.id
+      } catch {
+        return undefined
+      }
+      const ids = pending.map((item) => item.id)
+      const observer = usage
+      try {
+        observer?.inventory?.(ids, activeID ?? null)
+      } catch {
+        // Usage registration is best-effort.
+      }
+      let numbers = profileNumbersFor(ids)
+      if (!validDashboardNumbers(numbers, ids.length)) {
+        if (observer !== undefined && typeof observer.flush === 'function') {
+          try {
+            await Promise.resolve(observer.flush())
+          } catch {
+            // Flush is best-effort.
+          }
+        }
+        numbers = profileNumbersFor(ids)
+      }
+      if (!validDashboardNumbers(numbers, ids.length)) return undefined
+      const rawIDList = [...rawIDs]
+      const entries: DashboardInventoryEntry[] = []
+      for (let index = 0; index < pending.length; index += 1) {
+        const item = pending[index]
+        const number = numbers[index]
+        if (item === undefined || number === undefined) return undefined
+        const label =
+          item.labelSource !== undefined
+            ? safeProfileLabel(item.labelSource, rawIDList)
+            : undefined
+        entries.push({
+          id: item.id,
+          number,
+          activatable: item.activatable,
+          ...(label !== undefined ? { label } : {}),
+        })
+      }
+      entries.sort((left, right) => left.number - right.number)
+      let activeNumber: number | undefined
+      if (activeID !== undefined) {
+        const activeEntry = entries.find((entry) => entry.id === activeID)
+        if (activeEntry === undefined) {
+          activeID = undefined
+        } else {
+          activeNumber = activeEntry.number
+        }
+      }
+      const mapping = JSON.stringify(
+        entries.map((entry) => [
+          entry.number,
+          entry.id,
+          entry.activatable ? 1 : 0,
+        ]),
+      )
+      return { entries, activeID, activeNumber, mapping }
+    }
+
+    const dashboardDataFor = (
+      activeFallback: number | null,
+      now: number,
+    ): LiveView['data'] => {
+      try {
+        const value = usage?.snapshot?.()
+        if (isRecord(value)) return value as unknown as LiveView['data']
+      } catch {
+        // Snapshot fallback below.
+      }
+      return {
+        startedAt: now,
+        updatedAt: now,
+        active: activeFallback,
+        profiles: [],
+        switches: [],
+        unattributed: 0,
+      }
+    }
+
+    const dashboardHistoryFor = (): LiveView['history'] => {
+      try {
+        const value = usage?.history?.()
+        if (!Array.isArray(value)) return []
+        return value
+          .filter((entry) => isRecord(entry))
+          .slice(-100) as unknown as LiveView['history']
+      } catch {
+        return []
+      }
+    }
+
+    const validDashboardInterruptionBinding = (
+      value: unknown,
+    ): value is DashboardInterruptionBinding => {
+      if (!isRecord(value)) return false
+      if (!validCapturedInterruption(value.entry)) return false
+      if (
+        typeof value.key !== 'string' ||
+        typeof value.sessionID !== 'string' ||
+        typeof value.assistantMessageID !== 'string' ||
+        typeof value.agent !== 'string' ||
+        !isRecord(value.model) ||
+        typeof value.model.providerID !== 'string' ||
+        typeof value.model.id !== 'string' ||
+        (value.model.variant !== undefined &&
+          typeof value.model.variant !== 'string') ||
+        typeof value.failureAt !== 'number' ||
+        !Number.isFinite(value.failureAt) ||
+        typeof value.deadline !== 'number' ||
+        !Number.isFinite(value.deadline) ||
+        typeof value.activityMark !== 'number' ||
+        !Number.isFinite(value.activityMark) ||
+        (value.goalExpectedID !== undefined &&
+          typeof value.goalExpectedID !== 'string') ||
+        (value.goalOtherMark !== undefined &&
+          (typeof value.goalOtherMark !== 'number' ||
+            !Number.isFinite(value.goalOtherMark)))
+      ) {
+        return false
+      }
+      return true
+    }
+
+    const pruneDashboardRevisions = (
+      revisions: Map<string, DashboardRevision>,
+      now: number,
+    ): void => {
+      for (const [key, record] of revisions) {
+        if (
+          !isRecord(record) ||
+          typeof record.owner !== 'object' ||
+          record.owner === null ||
+          typeof record.epoch !== 'number' ||
+          !Number.isFinite(record.epoch) ||
+          typeof record.activeNumber !== 'number' ||
+          !Number.isSafeInteger(record.activeNumber) ||
+          typeof record.activeID !== 'string' ||
+          typeof record.mapping !== 'string' ||
+          typeof record.issuedAt !== 'number' ||
+          !Number.isFinite(record.issuedAt) ||
+          typeof record.expiresAt !== 'number' ||
+          !Number.isFinite(record.expiresAt) ||
+          (record.interruption !== undefined &&
+            !validDashboardInterruptionBinding(record.interruption)) ||
+          record.expiresAt <= now ||
+          record.issuedAt > now ||
+          now - record.issuedAt > DASHBOARD_REVISION_TTL_MS
+        ) {
+          revisions.delete(key)
+        }
+      }
+    }
+
+    const interruptionActivityMatches = (
+      entry: CapturedInterruption,
+    ): boolean => {
+      const current = activity.get(entry.sessionID)
+      if (entry.owners.has(observerToken)) {
+        const expected = entry.activityMarks.get(observerToken) ?? entry.activityMark
+        return (current ?? 0) === expected
+      }
+      if (current === undefined) return true
+      return current === entry.activityMark
+    }
+
+    const boundInterruption = (
+      binding: DashboardInterruptionBinding,
+      at: number,
+    ): CapturedInterruption | undefined => {
+      if (!validDashboardInterruptionBinding(binding)) return undefined
+      const entry = binding.entry
+      if (
+        entry.key !== binding.key ||
+        entry.sessionID !== binding.sessionID ||
+        entry.assistantMessageID !== binding.assistantMessageID ||
+        entry.agent !== binding.agent ||
+        entry.model.providerID !== binding.model.providerID ||
+        entry.model.id !== binding.model.id ||
+        entry.model.variant !== binding.model.variant ||
+        entry.failureAt !== binding.failureAt ||
+        entry.deadline !== binding.deadline ||
+        entry.activityMark !== binding.activityMark ||
+        entry.goalExpectedID !== binding.goalExpectedID ||
+        entry.goalOtherMark !== binding.goalOtherMark
+      ) {
+        return undefined
+      }
+      if (!(entry.deadline > at)) return undefined
+      if (interruptionStore().entries.get(entry.key) !== entry) {
+        return undefined
+      }
+      const entries = liveInterruptions(at)
+      if (entries.length !== 1 || entries[0] !== entry) return undefined
+      if (!interruptionActivityMatches(entry)) return undefined
+      const goal = goals.get(entry.sessionID)
+      if (entry.goalExpectedID !== undefined) {
+        if (
+          goal === undefined ||
+          goal.id !== entry.goalExpectedID ||
+          goal.status === 'complete'
+        ) {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return undefined
+        }
+      } else {
+        if (
+          (goalOtherEvents.get(entry.sessionID) ?? 0) !==
+          (entry.goalOtherMark ?? 0)
+        ) {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return undefined
+        }
+        if (goal !== undefined && goal.status === 'complete') {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return undefined
+        }
+      }
+      return entry
+    }
+
+    const resumeCapturedInterruption = async (
+      targetConnectionID: string,
+      now: number,
+      binding: DashboardInterruptionBinding,
+    ): Promise<boolean> => {
+      if (disabled) return false
+      const entry = boundInterruption(binding, now)
+      if (entry === undefined) return false
+      if (!(entry.deadline > now)) return false
+      if (!interruptionActivityMatches(entry)) return false
+      let matched = false
+      try {
+        matched = await activeMatches(targetConnectionID)
+      } catch {
+        matched = false
+      }
+      const afterActive = Date.now()
+      if (!matched || disabled) return false
+      if (!(entry.deadline > afterActive)) return false
+      if (!interruptionActivityMatches(entry)) return false
+      if (boundInterruption(binding, afterActive) !== entry) return false
+      const goal = goals.get(entry.sessionID)
+      const seedBase: RecoverySeedBase = {
+        sessionID: entry.sessionID,
+        assistantMessageID: entry.assistantMessageID,
+        agent: entry.agent,
+        model: {
+          providerID: entry.model.providerID,
+          id: entry.model.id,
+          ...(entry.model.variant !== undefined
+            ? { variant: entry.model.variant }
+            : {}),
+        },
+        ...(entry.goalExpectedID !== undefined
+          ? { goalExpectedID: entry.goalExpectedID }
+          : {}),
+        ...(entry.goalOtherMark !== undefined
+          ? { goalOtherMark: entry.goalOtherMark }
+          : {}),
+        activityMark: entry.activityMark,
+      }
+      const seed: RecoverySeed = {
+        ...seedBase,
+        targetConnectionID,
+        failureAt: entry.failureAt,
+        deadline: entry.deadline,
+      }
+      const pausedGoalResume =
+        goal !== undefined &&
+        goal.status === 'paused' &&
+        goal.failureRelated &&
+        goal.updatedAt >= entry.failureAt &&
+        (entry.goalExpectedID !== undefined
+          ? goal.id === entry.goalExpectedID
+          : (entry.goalOtherMark ?? 0) ===
+            (goalOtherEvents.get(entry.sessionID) ?? 0))
+      if (pausedGoalResume) {
+        let state:
+          | {
+              session: Record<string, unknown>
+              idle: boolean
+              timeValid: boolean
+            }
+          | undefined
+        try {
+          state = inspectSessionState(
+            entry.sessionID,
+            await ctx.session.get({ sessionID: entry.sessionID }),
+          )
+        } catch {
+          state = undefined
+        }
+        const agent = state === undefined ? '' : text(state.session.agent)
+        const model =
+          state !== undefined && isRecord(state.session.model)
+            ? modelIdentity(state.session.model)
+            : undefined
+        if (
+          state === undefined ||
+          !state.timeValid ||
+          agent !== entry.agent ||
+          model === undefined ||
+          !sameModel(model, seedBase.model)
+        ) {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return false
+        }
+      } else {
+        let inspection: Inspection | undefined
+        try {
+          inspection = await inspectRecovery(seed)
+        } catch {
+          inspection = undefined
+        }
+        if (disabled) return false
+        if (inspection === undefined) {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return false
+        }
+        let decision: ReturnType<typeof decideRecovery>
+        try {
+          decision = decideRecovery(
+            inspection.candidate,
+            inspection.snapshot,
+            Date.now(),
+          )
+        } catch {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return false
+        }
+        if (decision !== 'eligible' && decision !== 'not-idle') {
+          removeInterruption(entry.sessionID, entry.assistantMessageID)
+          return false
+        }
+      }
+      const beforeSchedule = Date.now()
+      if (!interruptionActivityMatches(entry)) {
+        removeInterruption(entry.sessionID, entry.assistantMessageID)
+        return false
+      }
+      if (beforeSchedule >= entry.deadline) {
+        removeInterruption(entry.sessionID, entry.assistantMessageID)
+        return false
+      }
+      if (boundInterruption(binding, beforeSchedule) !== entry) {
+        return false
+      }
+      const scheduled = scheduleRecovery(
+        seedBase,
+        targetConnectionID,
+        entry.failureAt,
+        entry.deadline,
+      )
+      if (!scheduled) return false
+      removeInterruption(entry.sessionID, entry.assistantMessageID)
+      return true
+    }
+
+    let releaseDashboard: (() => Promise<void>) | undefined
+    const dashboardStateForGate = (): SharedDashboardState | undefined => {
+      const existing = Reflect.get(globalThis, DASHBOARD_STATE_KEY)
+      if (
+        isRecord(existing) &&
+        existing.gate === gate &&
+        existing.owners instanceof Map &&
+        existing.revisions instanceof Map &&
+        existing.controller instanceof AbortController &&
+        typeof existing.closed === 'boolean' &&
+        typeof existing.activeOwner === 'object' &&
+        existing.activeOwner !== null
+      ) {
+        return existing as unknown as SharedDashboardState
+      }
+      return undefined
+    }
+
+    const retireStaleDashboardState = (raw: unknown): void => {
+      if (!isRecord(raw)) return
+      try {
+        if (Reflect.get(globalThis, DASHBOARD_STATE_KEY) === raw) {
+          Reflect.deleteProperty(globalThis, DASHBOARD_STATE_KEY)
+        }
+      } catch {
+        // Best-effort.
+      }
+      try {
+        raw.closed = true
+      } catch {
+        // Best-effort.
+      }
+      try {
+        const controller = raw.controller
+        if (controller instanceof AbortController) controller.abort()
+      } catch {
+        // Best-effort.
+      }
+      try {
+        const handle = raw.handle
+        if (isRecord(handle) && typeof handle.close === 'function') {
+          void Promise.resolve(handle.close.call(handle)).catch(() => {})
+        }
+      } catch {
+        // Best-effort.
+      }
+      try {
+        const owners = raw.owners
+        if (owners instanceof Map) {
+          for (const owner of owners.values()) {
+            if (!isRecord(owner)) continue
+            const ownerUsage = owner.usage
+            if (
+              isRecord(ownerUsage) &&
+              typeof ownerUsage.setLiveAvailable === 'function'
+            ) {
+              ownerUsage.setLiveAvailable(false)
+            }
+          }
+          owners.clear()
+        }
+      } catch {
+        // Best-effort.
+      }
+    }
+
+    const startDashboardOwner = async (): Promise<void> => {
+      if (disabled || !dashboardEnabled()) return
+      let state: SharedDashboardState
+      const existingRaw = Reflect.get(globalThis, DASHBOARD_STATE_KEY)
+      const existing = dashboardStateForGate()
+      if (existing !== undefined && !existing.closed) {
+        state = existing
+      } else {
+        if (existingRaw !== undefined) retireStaleDashboardState(existingRaw)
+        state = {
+          gate,
+          owners: new Map(),
+          activeOwner: observerToken,
+          controller: new AbortController(),
+          closed: false,
+          revisions: new Map(),
+        }
+        try {
+          Reflect.set(globalThis, DASHBOARD_STATE_KEY, state)
+        } catch {
+          return
+        }
+      }
+
+      const host: DashboardHost = {
+        async view(): Promise<LiveView | undefined> {
+          if (
+            disabled ||
+            state.closed ||
+            !state.owners.has(observerToken) ||
+            state.activeOwner !== observerToken
+          ) {
+            return undefined
+          }
+          try {
+            const inventory = await readDashboardInventory()
+            if (inventory === undefined || disabled || state.closed) {
+              return undefined
+            }
+            const now = Date.now()
+            pruneDashboardRevisions(state.revisions, now)
+            let revision = ''
+            do {
+              revision = randomBytes(24).toString('base64url')
+            } while (state.revisions.has(revision))
+            if (state.revisions.size >= DASHBOARD_MAX_REVISIONS) {
+              const oldest = state.revisions.keys().next().value
+              if (oldest !== undefined) state.revisions.delete(oldest)
+            }
+            const activeNumber = inventory.activeNumber ?? 0
+            const activeID = inventory.activeID ?? ''
+            const live = liveInterruptions(now)
+            const captured =
+              live.length === 1 &&
+              live[0] !== undefined &&
+              validCapturedInterruption(live[0]) &&
+              interruptionStore().entries.get(live[0].key) === live[0] &&
+              live[0].deadline > now
+                ? live[0]
+                : undefined
+            const interruption: DashboardInterruptionBinding | undefined =
+              captured === undefined
+                ? undefined
+                : {
+                    entry: captured,
+                    key: captured.key,
+                    sessionID: captured.sessionID,
+                    assistantMessageID: captured.assistantMessageID,
+                    agent: captured.agent,
+                    model: {
+                      providerID: captured.model.providerID,
+                      id: captured.model.id,
+                      ...(captured.model.variant !== undefined
+                        ? { variant: captured.model.variant }
+                        : {}),
+                    },
+                    failureAt: captured.failureAt,
+                    deadline: captured.deadline,
+                    activityMark: captured.activityMark,
+                    ...(captured.goalExpectedID !== undefined
+                      ? { goalExpectedID: captured.goalExpectedID }
+                      : {}),
+                    ...(captured.goalOtherMark !== undefined
+                      ? { goalOtherMark: captured.goalOtherMark }
+                      : {}),
+                  }
+            state.revisions.set(revision, {
+              owner: observerToken,
+              epoch: gate.epoch,
+              activeNumber,
+              activeID,
+              mapping: inventory.mapping,
+              issuedAt: now,
+              expiresAt: now + DASHBOARD_REVISION_TTL_MS,
+              ...(interruption !== undefined ? { interruption } : {}),
+            })
+            const profiles: LiveProfile[] = inventory.entries.map((entry) => ({
+              number: entry.number,
+              ...(entry.label !== undefined ? { label: entry.label } : {}),
+              selectable:
+                entry.activatable && entry.number !== inventory.activeNumber,
+            }))
+            return {
+              data: dashboardDataFor(inventory.activeNumber ?? null, now),
+              profiles,
+              history: dashboardHistoryFor(),
+              revision,
+              recoverable: interruption !== undefined,
+            }
+          } catch {
+            return undefined
+          }
+        },
+        async switch(request: SwitchRequest): Promise<SwitchReply> {
+          let resume = false
+          if (isRecord(request) && request.resume === true) resume = true
+          const rejected = (
+            outcome: SwitchReply['outcome'],
+          ): SwitchReply => ({
+            outcome,
+            recovery: resume ? 'ineligible' : 'not-requested',
+          })
+          if (!isRecord(request)) return rejected('stale')
+          const target = request.target
+          const revisionValue = request.revision
+          if (
+            typeof target !== 'number' ||
+            !Number.isSafeInteger(target) ||
+            target <= 0 ||
+            target > MAX_PROFILE_ORDINAL ||
+            typeof revisionValue !== 'string' ||
+            revisionValue.length === 0 ||
+            revisionValue.length > 256 ||
+            typeof request.resume !== 'boolean'
+          ) {
+            return rejected('stale')
+          }
+          if (
+            disabled ||
+            state.closed ||
+            !state.owners.has(observerToken) ||
+            state.activeOwner !== observerToken
+          ) {
+            return rejected('unavailable')
+          }
+          const now = Date.now()
+          pruneDashboardRevisions(state.revisions, now)
+          const rawRecord = state.revisions.get(revisionValue)
+          state.revisions.delete(revisionValue)
+          if (
+            !isRecord(rawRecord) ||
+            rawRecord.owner !== observerToken ||
+            rawRecord.epoch !== gate.epoch
+          ) {
+            return rejected('stale')
+          }
+          const record = rawRecord as unknown as DashboardRevision
+          if (
+            record.expiresAt <= now ||
+            record.issuedAt > now ||
+            now - record.issuedAt > DASHBOARD_REVISION_TTL_MS
+          ) {
+            return rejected('stale')
+          }
+          try {
+            const fresh = await readDashboardInventory()
+            if (disabled || state.closed) return rejected('unavailable')
+            if (fresh === undefined) return rejected('unavailable')
+            if (
+              !state.owners.has(observerToken) ||
+              state.activeOwner !== observerToken
+            ) {
+              return rejected('stale')
+            }
+            if (gate.epoch !== record.epoch) return rejected('stale')
+            if (
+              fresh.activeNumber === undefined ||
+              fresh.activeID !== record.activeID ||
+              fresh.activeNumber !== record.activeNumber ||
+              fresh.mapping !== record.mapping
+            ) {
+              return rejected('stale')
+            }
+            const targetEntry = fresh.entries.find(
+              (entry) => entry.number === target,
+            )
+            if (targetEntry === undefined) return rejected('stale')
+            if (target === fresh.activeNumber) {
+              return {
+                outcome: 'already-active',
+                recovery: resume ? 'ineligible' : 'not-requested',
+              }
+            }
+            const expectedEpoch = record.epoch
+            let resumeBinding: DashboardInterruptionBinding | undefined
+            if (request.resume === true) {
+              if (!validDashboardInterruptionBinding(record.interruption)) {
+                return rejected('stale')
+              }
+              if (
+                boundInterruption(record.interruption, Date.now()) ===
+                undefined
+              ) {
+                return rejected('stale')
+              }
+              resumeBinding = record.interruption
+            }
+            const manualPort: ManualPort = {
+              active: () => port.active(),
+              connections: () => port.connections(),
+              activate: (id) => port.activate(id),
+              profileNumbers: (ids) => profileNumbersFor(ids),
+              current: () =>
+                !disabled &&
+                !state.closed &&
+                state.owners.has(observerToken) &&
+                state.activeOwner === observerToken,
+            }
+            const result = await activateManual(
+              {
+                targetNumber: target,
+                expectedActiveNumber: record.activeNumber,
+                expectedEpoch,
+              },
+              manualPort,
+              gate,
+            )
+            if (result.outcome === 'activated' && request.resume === true) {
+              if (resumeBinding === undefined) {
+                return {
+                  outcome: result.outcome,
+                  recovery: 'ineligible',
+                }
+              }
+              const scheduled = await resumeCapturedInterruption(
+                targetEntry.id,
+                Date.now(),
+                resumeBinding,
+              )
+              return {
+                outcome: result.outcome,
+                recovery: scheduled ? 'scheduled' : 'ineligible',
+              }
+            }
+            return {
+              outcome: result.outcome,
+              recovery:
+                request.resume === true ? 'ineligible' : 'not-requested',
+            }
+          } catch {
+            return rejected('failed')
+          }
+        },
+      }
+
+      state.owners.set(observerToken, { host, usage })
+      if (!state.owners.has(state.activeOwner)) {
+        state.activeOwner = observerToken
+      }
+      const sharedHost: DashboardHost = {
+        async view(): Promise<LiveView | undefined> {
+          const owner = state.owners.get(state.activeOwner)
+          if (state.closed || owner === undefined) return undefined
+          return await owner.host.view()
+        },
+        async switch(request: SwitchRequest): Promise<SwitchReply> {
+          const owner = state.owners.get(state.activeOwner)
+          if (state.closed || owner === undefined) {
+            return { outcome: 'unavailable', recovery: 'not-requested' }
+          }
+          return await owner.host.switch(request)
+        },
+        onClose(): void {
+          const ownsSlot =
+            Reflect.get(globalThis, DASHBOARD_STATE_KEY) === state
+          state.closed = true
+          state.handle = undefined
+          try {
+            state.revisions.clear()
+          } catch {
+            // Best-effort.
+          }
+          if (!ownsSlot) return
+          try {
+            state.controller.abort()
+          } catch {
+            // Best-effort.
+          }
+          try {
+            Reflect.deleteProperty(globalThis, DASHBOARD_STATE_KEY)
+          } catch {
+            // Best-effort.
+          }
+          for (const owner of state.owners.values()) {
+            try {
+              owner.usage?.setLiveAvailable?.(false)
+            } catch {
+              // Best-effort.
+            }
+          }
+        },
+      }
+      const releaseOwner = async (): Promise<void> => {
+        if (state.closed) {
+          if (state.closing !== undefined) {
+            try {
+              await state.closing
+            } catch {
+              // Best-effort.
+            }
+          }
+          state.owners.delete(observerToken)
+          return
+        }
+        const stopped = state.owners.get(observerToken)
+        if (stopped === undefined) return
+        state.owners.delete(observerToken)
+        for (const [key, record] of state.revisions) {
+          if (!isRecord(record) || record.owner === observerToken) {
+            state.revisions.delete(key)
+          }
+        }
+        if (state.owners.size > 0) {
+          if (state.activeOwner === observerToken) {
+            const nextOwner = state.owners.keys().next().value
+            if (nextOwner !== undefined) state.activeOwner = nextOwner
+          }
+          return
+        }
+        state.closed = true
+        state.revisions.clear()
+        try {
+          state.controller.abort()
+        } catch {
+          // Best-effort.
+        }
+        const handle = state.handle
+        state.handle = undefined
+        if (Reflect.get(globalThis, DASHBOARD_STATE_KEY) === state) {
+          try {
+            Reflect.deleteProperty(globalThis, DASHBOARD_STATE_KEY)
+          } catch {
+            // Best-effort.
+          }
+        }
+        if (state.closing === undefined) {
+          state.closing = (async () => {
+            try {
+              if (handle !== undefined && typeof handle.close === 'function') {
+                await handle.close()
+              }
+            } catch {
+              // Best-effort.
+            }
+            try {
+              stopped.usage?.setLiveAvailable?.(false)
+            } catch {
+              // Best-effort.
+            }
+          })()
+        }
+        await state.closing
+      }
+      releaseDashboard = async () => {
+        await releaseOwner()
+      }
+      if (state.handle === undefined && state.starting === undefined) {
+        const starting = (async () => {
+          try {
+            const directory = dataDirectory()
+            if (directory.length === 0) throw new Error('Unavailable')
+            const handle = await startDashboard(
+              sharedHost,
+              directory,
+              state.controller.signal,
+            )
+            if (
+              disabled ||
+              state.closed ||
+              state.owners.size === 0 ||
+              Reflect.get(globalThis, DASHBOARD_STATE_KEY) !== state
+            ) {
+              try {
+                await handle.close()
+              } catch {
+                // Best-effort.
+              }
+              return
+            }
+            state.handle = handle
+            for (const owner of state.owners.values()) {
+              try {
+                owner.usage?.setLiveAvailable?.(true)
+              } catch {
+                // Best-effort.
+              }
+            }
+          } catch {
+            state.closed = true
+            try {
+              state.controller.abort()
+            } catch {
+              // Best-effort.
+            }
+            const owners = [...state.owners.values()]
+            state.owners.clear()
+            if (Reflect.get(globalThis, DASHBOARD_STATE_KEY) === state) {
+              try {
+                Reflect.deleteProperty(globalThis, DASHBOARD_STATE_KEY)
+              } catch {
+                // Best-effort.
+              }
+            }
+            for (const owner of owners) {
+              try {
+                owner.usage?.setLiveAvailable?.(false)
+              } catch {
+                // Best-effort.
+              }
+            }
+          }
+        })()
+        state.starting = starting
+        try {
+          await starting
+        } finally {
+          if (state.starting === starting) state.starting = undefined
+        }
+      } else if (state.starting !== undefined) {
+        try {
+          await state.starting
+        } catch {
+          // Best-effort.
+        }
+      }
+      if (!state.closed && state.handle !== undefined) {
+        try {
+          usage?.setLiveAvailable?.(true)
+        } catch {
+          // Best-effort.
+        }
+      }
+    }
+
     const controller = new AbortController()
     let hookHandle: unknown
     let hookDisposed = false
@@ -3369,6 +5378,17 @@ export default Plugin.define({
     const stop = (): unknown => {
       if (!disabled) {
         disabled = true
+        releaseInterruptionsForOwner()
+        if (releaseDashboard !== undefined) {
+          try {
+            const pendingRelease = releaseDashboard()
+            if (isThenable(pendingRelease)) {
+              void Promise.resolve(pendingRelease).catch(() => {})
+            }
+          } catch {
+            // Best-effort.
+          }
+        }
         invalidate(gate)
         const pendingHistorical: HistoricalBarrier | undefined =
           gate.historicalCheck
@@ -3423,6 +5443,9 @@ export default Plugin.define({
           'credential.switched',
           'session.step.started',
           'session.step.failed',
+          'session.execution.failed' as any,
+          'session.tool.failed' as any,
+          'session.compaction.failed' as any,
           'session.step.ended',
           'session.retry.scheduled' as any,
           'session.idle',
@@ -3464,6 +5487,12 @@ export default Plugin.define({
       if (isThenable(result)) {
         void Promise.resolve(result).catch(() => {})
       }
+    } else if (dashboardEnabled()) {
+      try {
+        await startDashboardOwner()
+      } catch {
+        // Dashboard start is best-effort.
+      }
     }
 
     return async () => {
@@ -3471,6 +5500,13 @@ export default Plugin.define({
       if (isThenable(result)) {
         try {
           await result
+        } catch {
+          // Cleanup is best-effort.
+        }
+      }
+      if (releaseDashboard !== undefined) {
+        try {
+          await releaseDashboard()
         } catch {
           // Cleanup is best-effort.
         }

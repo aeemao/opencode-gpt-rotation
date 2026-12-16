@@ -16,6 +16,15 @@ import {
 } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { renderDashboard } from './dashboard.ts'
+import {
+  appendDashboardHistory,
+  HISTORY_VERSION,
+  parseDashboardHistory,
+  type DashboardHistory,
+  type ErrorEntry,
+  type ExhaustionEntry,
+  type HistoryEntry,
+} from './dashboard-history.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
 
 export type UsageTokens = {
@@ -67,6 +76,12 @@ export type UsageObserver = {
   profileNumbers?(
     ids: readonly string[],
   ): readonly (number | undefined)[] | undefined
+  snapshot?(): DashboardData | undefined
+  recordError?(entry: ErrorEntry): number | undefined
+  updateError?(handle: number, entry: ErrorEntry): void
+  exhausted?(entry: ExhaustionEntry): void
+  history?(): readonly HistoryEntry[]
+  setLiveAvailable?(available: boolean): void
 }
 
 type State = DashboardData & {
@@ -93,6 +108,8 @@ const DEDUP_WINDOW_MS = 30 * 60 * 1000
 const MAX_ATTEMPTS = 32
 const ATTEMPT_TTL_MS = 60 * 1000
 const MAX_STATE_BYTES = 1024 * 1024
+const MAX_HISTORY_BYTES = 128 * 1024
+const MAX_ERROR_HANDLES = 256
 const WRITE_DELAY_MS = 250
 const MAX_RAW_ID_LENGTH = 4096
 const DIRECTORY_MODE = 0o700
@@ -100,6 +117,7 @@ const FILE_MODE = 0o600
 const PERMISSION_MASK = 0o7777
 const JSON_FILE = 'usage.json'
 const HTML_FILE = 'usage.html'
+const HISTORY_FILE = 'error-history.json'
 const LOCAL_KEY = 'openai-oauth-rotation.usage.v1'
 const SWITCH_KINDS: ReadonlySet<string> = new Set([
   'manual',
@@ -658,6 +676,43 @@ async function loadStateFile(file: string): Promise<State | undefined> {
   }
 }
 
+async function loadHistoryFile(
+  file: string,
+): Promise<DashboardHistory | undefined> {
+  let handle: FileHandle | undefined
+  try {
+    try {
+      handle = await open(file, READ_FLAGS)
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) return undefined
+      throw new UnsafeStateError('Unsafe history state')
+    }
+    const stats = await handle.stat()
+    assertSafeFile(stats)
+    if (stats.size > MAX_HISTORY_BYTES) {
+      throw new UnsafeStateError('History state too large')
+    }
+    const data = await handle.readFile()
+    if (data.length > MAX_HISTORY_BYTES) {
+      throw new UnsafeStateError('History state too large')
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(data.toString('utf8'))
+    } catch {
+      throw new UnsafeStateError('Invalid history state')
+    }
+    const history = parseDashboardHistory(parsed)
+    if (history === undefined) throw new UnsafeStateError('Invalid history state')
+    return history
+  } catch (error) {
+    if (error instanceof UnsafeStateError) throw error
+    throw new UnsafeStateError('Invalid history state')
+  } finally {
+    await closeQuietly(handle)
+  }
+}
+
 async function writeAtomic(
   directory: string,
   targetName: string,
@@ -709,6 +764,12 @@ function disabledObserver(): UsageObserver {
     finishAuto: () => {},
     flush: () => Promise.resolve(),
     profileNumbers: () => undefined,
+    snapshot: () => undefined,
+    recordError: () => undefined,
+    updateError: () => {},
+    exhausted: () => {},
+    history: () => [],
+    setLiveAvailable: () => {},
   }
 }
 
@@ -759,6 +820,17 @@ export function createUsage(
   let switchSeq = 0
   let lastManualSeq = 0
   const dedup = new Map<string, number>()
+  let historyEntries: readonly HistoryEntry[] = []
+  let historyLoaded = false
+  let historyEnabled = false
+  let historyDirty = false
+  let htmlDirty = false
+  // Ephemeral: the live control surface is never written to usage.json or the
+  // history sidecar, and always starts unavailable.
+  let liveAvailable = false
+  let errorHandleCounter = 0
+  const errorHandles = new Map<number, ErrorEntry>()
+  const reservedHandles = new Set<number>()
 
   function clearTimer(): void {
     if (timer !== undefined) {
@@ -784,6 +856,20 @@ export function createUsage(
 
   function markDirty(): void {
     dirty = true
+    scheduleWrite()
+  }
+
+  function markHistoryDirty(): void {
+    historyDirty = true
+    scheduleWrite()
+  }
+
+  function markHtmlDirty(): void {
+    htmlDirty = true
+    scheduleWrite()
+  }
+
+  function scheduleWrite(): void {
     if (disabled || timer !== undefined) return
     timer = setTimeout(() => {
       timer = undefined
@@ -796,30 +882,63 @@ export function createUsage(
   }
 
   async function drain(): Promise<void> {
-    if (disabled || !dirty || state === undefined) return
+    if (disabled || state === undefined) return
+    if (!dirty && !historyDirty && !htmlDirty) return
     try {
-      const json = `${JSON.stringify(persistable(state))}\n`
-      const jsonBytes = Buffer.from(json, 'utf8')
-      if (jsonBytes.length > MAX_STATE_BYTES) {
-        throw new UnsafeStateError('Usage state too large')
+      if (dirty) {
+        const json = `${JSON.stringify(persistable(state))}\n`
+        const jsonBytes = Buffer.from(json, 'utf8')
+        if (jsonBytes.length > MAX_STATE_BYTES) {
+          throw new UnsafeStateError('Usage state too large')
+        }
+        await writeAtomic(
+          dir,
+          JSON_FILE,
+          jsonBytes,
+          MAX_STATE_BYTES,
+        )
       }
-      await writeAtomic(
-        dir,
-        JSON_FILE,
-        jsonBytes,
-        MAX_STATE_BYTES,
-      )
+      if (historyDirty) {
+        // The sidecar is optional: a rejected or corrupt history file disables
+        // only itself, never the usage counters.
+        if (historyEnabled) {
+          try {
+            const payload = `${JSON.stringify({
+              version: HISTORY_VERSION,
+              entries: historyEntries,
+            })}\n`
+            const payloadBytes = Buffer.from(payload, 'utf8')
+            if (payloadBytes.length > MAX_HISTORY_BYTES) {
+              throw new UnsafeStateError('History state too large')
+            }
+            await writeAtomic(
+              dir,
+              HISTORY_FILE,
+              payloadBytes,
+              MAX_HISTORY_BYTES,
+            )
+          } catch {
+            historyEnabled = false
+          }
+        }
+        historyDirty = false
+      }
       const dashboard = project(state)
-      const html = await renderDashboard(dashboard)
+      const html = await renderDashboard(dashboard, {
+        history: historyEntries,
+        liveAvailable,
+      })
       if (typeof html !== 'string') {
         throw new TypeError('Dashboard renderer returned invalid output')
       }
       await writeAtomic(dir, HTML_FILE, Buffer.from(html, 'utf8'))
       dirty = false
+      htmlDirty = false
     } catch (error) {
       if (error instanceof UnsafeStateError) {
         disabled = true
         dirty = false
+        historyDirty = false
         clearTimer()
       }
     }
@@ -839,12 +958,75 @@ export function createUsage(
       const existing = await loadStateFile(join(dir, JSON_FILE))
       state = existing ?? newState(at)
       baselineDone = existing !== undefined
+      await loadHistory()
       markDirty()
     } catch {
       disabled = true
       state = undefined
       dirty = false
+      historyDirty = false
+      htmlDirty = false
       clearTimer()
+    }
+  }
+
+  async function loadHistory(): Promise<void> {
+    if (historyLoaded) return
+    historyLoaded = true
+    try {
+      const existing = await loadHistoryFile(join(dir, HISTORY_FILE))
+      historyEntries = existing === undefined ? [] : existing.entries
+      historyEnabled = true
+    } catch {
+      // A corrupt or unsafe sidecar disables only the sidecar.
+      historyEntries = []
+      historyEnabled = false
+      historyDirty = false
+    }
+  }
+
+  function canonicalEntry(value: unknown): HistoryEntry | undefined {
+    try {
+      const parsed = parseDashboardHistory({
+        version: HISTORY_VERSION,
+        entries: [value],
+      })
+      if (parsed === undefined) return undefined
+      return parsed.entries[0]
+    } catch {
+      return undefined
+    }
+  }
+
+  function appendEntry(entry: HistoryEntry): HistoryEntry | undefined {
+    const next = appendDashboardHistory(
+      { version: HISTORY_VERSION, entries: historyEntries },
+      entry,
+    )
+    const stored = next.entries[next.entries.length - 1]
+    if (stored !== entry) return undefined
+    historyEntries = next.entries
+    return stored
+  }
+
+  function allocateHandle(): number | undefined {
+    if (reservedHandles.size >= MAX_ERROR_HANDLES) return undefined
+    // Monotonic, never reused: a handle evicted from the tracking map or owned
+    // by an older turn can never alias a later entry, even across process
+    // churn. Exhaustion retires the facility instead of wrapping.
+    if (errorHandleCounter >= Number.MAX_SAFE_INTEGER) return undefined
+    errorHandleCounter += 1
+    const handle = errorHandleCounter
+    reservedHandles.add(handle)
+    return handle
+  }
+
+  function rememberHandle(handle: number, entry: ErrorEntry): void {
+    errorHandles.set(handle, entry)
+    while (errorHandles.size > MAX_ERROR_HANDLES) {
+      const first = errorHandles.keys().next()
+      if (first.done === true) break
+      errorHandles.delete(first.value)
     }
   }
 
@@ -1254,7 +1436,7 @@ export function createUsage(
         try {
           await ensureLoaded()
           clearTimer()
-          if (dirty) await drain()
+          if (dirty || historyDirty || htmlDirty) await drain()
         } catch {
           // Contained.
         }
@@ -1286,6 +1468,118 @@ export function createUsage(
         return numbers
       } catch {
         return undefined
+      }
+    },
+
+    snapshot(): DashboardData | undefined {
+      try {
+        const current = state
+        if (disabled || current === undefined) return undefined
+        return project(current)
+      } catch {
+        return undefined
+      }
+    },
+
+    recordError(entry: ErrorEntry): number | undefined {
+      try {
+        if (disabled) return undefined
+        const canonical = canonicalEntry(entry)
+        if (canonical === undefined || canonical.kind !== 'error') {
+          return undefined
+        }
+        const handle = allocateHandle()
+        if (handle === undefined) return undefined
+        const at = readNow(clock)
+        if (at === undefined) {
+          reservedHandles.delete(handle)
+          return undefined
+        }
+        void enqueue(async () => {
+          try {
+            await ensureLoaded(at)
+            if (disabled || !historyEnabled) return
+            const stored = appendEntry(canonical)
+            if (stored === undefined || stored.kind !== 'error') return
+            rememberHandle(handle, stored)
+            markHistoryDirty()
+          } finally {
+            reservedHandles.delete(handle)
+          }
+        })
+        return handle
+      } catch {
+        return undefined
+      }
+    },
+
+    updateError(handle: number, entry: ErrorEntry): void {
+      try {
+        if (!isPositiveSafeInt(handle)) return
+        const canonical = canonicalEntry(entry)
+        if (canonical === undefined || canonical.kind !== 'error') return
+        void enqueue(async () => {
+          if (disabled || !historyEnabled) return
+          const tracked = errorHandles.get(handle)
+          if (tracked === undefined) return
+          const index = historyEntries.indexOf(tracked)
+          if (index < 0) {
+            // The entry was capped away: the update is stale.
+            errorHandles.delete(handle)
+            return
+          }
+          const updated = historyEntries.slice()
+          updated[index] = canonical
+          historyEntries = updated
+          errorHandles.set(handle, canonical)
+          markHistoryDirty()
+        })
+      } catch {
+        // Contained.
+      }
+    },
+
+    exhausted(entry: ExhaustionEntry): void {
+      try {
+        if (disabled) return
+        const canonical = canonicalEntry(entry)
+        if (canonical === undefined || canonical.kind !== 'exhausted') return
+        const at = readNow(clock)
+        if (at === undefined) return
+        void enqueue(async () => {
+          await ensureLoaded(at)
+          if (disabled || !historyEnabled) return
+          if (appendEntry(canonical) === undefined) return
+          markHistoryDirty()
+        })
+      } catch {
+        // Contained.
+      }
+    },
+
+    history(): readonly HistoryEntry[] {
+      try {
+        return historyEntries.slice()
+      } catch {
+        return []
+      }
+    },
+
+    setLiveAvailable(available: boolean): void {
+      try {
+        if (typeof available !== 'boolean') return
+        if (disabled) return
+        // Compared inside the queue so a burst of calls settles on the last
+        // one instead of racing the un-updated value.
+        void enqueue(async () => {
+          await ensureLoaded()
+          if (disabled || state === undefined) return
+          if (available === liveAvailable) return
+          liveAvailable = available
+          markHtmlDirty()
+        })
+      } catch {
+        // Contained.
       }
     },
   }

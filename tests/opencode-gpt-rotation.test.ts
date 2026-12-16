@@ -2281,6 +2281,7 @@ async function setupAdapter(
   options?: Parameters<typeof createHost>[2],
 ) {
   resetSharedGate();
+  resetSharedEventDedup();
   setReporterCollector(undefined);
   setUsageCollector(undefined);
   setNumberLookup(undefined);
@@ -2306,6 +2307,16 @@ const USAGE_KEY = Symbol.for("opencode-gpt-rotation.test.usage");
 
 function resetSharedGate() {
   Reflect.deleteProperty(globalThis, GATE_KEY);
+}
+
+// The adapter keeps event-identity dedup (and its TTL window) in a frozen
+// process-global slot, so an identity claimed while one test runs suppresses
+// the same event when a later test replays it. Reset that slot at isolated test
+// start only: never in teardown and never between observers that must share it.
+const EVENT_DEDUP_KEY = Symbol.for("openai-oauth-rotation.event-dedup.v1");
+
+function resetSharedEventDedup() {
+  Reflect.deleteProperty(globalThis, EVENT_DEDUP_KEY);
 }
 
 function setReporterCollector(
@@ -2343,6 +2354,7 @@ async function setupObserved(
   options?: Parameters<typeof createHost>[2],
 ) {
   resetSharedGate();
+  resetSharedEventDedup();
   setReporterCollector(undefined);
   setUsageCollector(collect);
   setNumberLookup(undefined);
@@ -9607,6 +9619,7 @@ async function setupWithSeededGate(
   connections: unknown[],
   activeID: string,
 ) {
+  resetSharedEventDedup();
   setReporterCollector(undefined);
   setUsageCollector(undefined);
   setNumberLookup(undefined);

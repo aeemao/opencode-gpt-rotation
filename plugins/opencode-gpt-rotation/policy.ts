@@ -34,6 +34,9 @@
  * - no retries, and no secret material is retained or returned.
  */
 
+import { isRotationCause } from './failure.ts'
+import type { RotationCause } from './failure.ts'
+
 export type Profile = Readonly<{
   type: 'credential'
   id: string
@@ -49,6 +52,16 @@ export type Failure = Readonly<{
   stepCredentialID?: string
 }>
 
+export type ConfirmedFailure = Readonly<{
+  failure: Failure
+  cause: RotationCause
+}>
+
+export type ExhaustionEvidence = Readonly<{
+  profiles: number
+  reason: 'quota' | 'account' | 'mixed'
+}>
+
 export type Port = {
   active(): Promise<unknown>
   connections(): Promise<readonly unknown[]>
@@ -61,6 +74,8 @@ export type Port = {
   profileNumbers?(
     ids: readonly string[],
   ): readonly (number | undefined)[] | undefined
+  /** Reports one proven full round of confirmed failures. */
+  onExhausted?(evidence: ExhaustionEvidence): void
 }
 
 export type Gate = {
@@ -87,7 +102,21 @@ export type Gate = {
     settled: Promise<boolean>
     resetOnSafe?: boolean
   }
+  /**
+   * Shared confirmed-failure traversal for the live failover round. Plain data
+   * on the gate so separately loaded plugin modules observe the same round.
+   */
+  verifiedTraversal?: {
+    expiresAt: number
+    departed: Array<{ id: string; kind: 'quota' | 'account' | 'mixed' }>
+    attempted: string[]
+    members?: string[]
+    current?: string
+    exhausted?: boolean
+  }
 }
+
+type TrailState = NonNullable<Gate['verifiedTraversal']>
 
 export type Outcome =
   | 'ignored'
@@ -104,6 +133,31 @@ export type RotationResult = Readonly<{
   to?: number
   verified?: number
 }>
+
+export type ManualSelection = Readonly<{
+  targetNumber: number
+  expectedActiveNumber: number
+  expectedEpoch: number
+}>
+
+export type ManualResult = Readonly<{
+  outcome:
+    | 'activated'
+    | 'already-active'
+    | 'busy'
+    | 'stale'
+    | 'unavailable'
+    | 'failed'
+  from?: number
+  to?: number
+}>
+
+export type ManualPort = Port & {
+  profileNumbers(
+    ids: readonly string[],
+  ): readonly (number | undefined)[] | undefined
+  current(): boolean
+}
 
 /** A failure snapshot older than this is not trusted. */
 export const SNAPSHOT_TTL_MS = 120_000
@@ -187,6 +241,48 @@ export function isExplicitQuota(failure: Failure): boolean {
   return QUOTA_TYPES.has(text(failure.type))
 }
 
+type CauseKind = 'quota' | 'account'
+
+function causeKind(cause: RotationCause): CauseKind {
+  return cause === 'quota' || cause === 'workspace-quota'
+    ? 'quota'
+    : 'account'
+}
+
+/** Exact failure type and provider agreement for a confirmed cause. */
+function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
+  if (!isRecord(value)) return undefined
+  const failureValue = value.failure
+  if (!isRecord(failureValue)) return undefined
+
+  const causeText = text(value.cause)
+  if (!isRotationCause(causeText)) return undefined
+
+  if (text(failureValue.providerID) !== OPENAI_PROVIDER) return undefined
+  const type = text(failureValue.type)
+
+  switch (causeText) {
+    case 'quota':
+      if (type !== 'provider.chatgpt-limit') return undefined
+      break
+    case 'workspace-quota':
+      if (type !== 'provider.chatgpt-workspace-limit') return undefined
+      break
+    case 'account-needs-auth':
+    case 'account-invalid-user':
+    case 'account-invalid-context':
+      if (type !== 'provider.auth') return undefined
+      break
+    default:
+      return undefined
+  }
+
+  return {
+    failure: failureValue as unknown as Failure,
+    cause: causeText as RotationCause,
+  }
+}
+
 /**
  * Build the candidate inventory, or `undefined` when it is ambiguous.
  *
@@ -208,6 +304,62 @@ function inventory(
   }
 
   return profiles
+}
+
+type InventoryEntry = Readonly<{
+  profile: Profile
+  activatable: boolean
+}>
+
+function needsAuthStatus(value: Record<string, unknown>): boolean {
+  const status = value.status
+  if (status === 'needs_auth') return true
+  return isRecord(status) && status.status === 'needs_auth'
+}
+
+/**
+ * Stable inventory entry for confirmed rotations: the failed current profile
+ * may be `needs_auth`, but such a profile is never an activation target.
+ */
+function asInventoryEntry(value: unknown): InventoryEntry | undefined {
+  const profile = asProfile(value)
+  if (profile !== undefined) return { profile, activatable: true }
+  if (!isRecord(value)) return undefined
+  if (value.type !== 'credential') return undefined
+  if (value.method !== 'oauth') return undefined
+  if (!needsAuthStatus(value)) return undefined
+
+  const id = value.id
+  if (!isEligibleID(id)) return undefined
+  return {
+    profile: Object.freeze({ type: 'credential', id, method: 'oauth' }),
+    activatable: false,
+  }
+}
+
+function stableInventory(
+  connections: readonly unknown[],
+): readonly InventoryEntry[] | undefined {
+  const entries: InventoryEntry[] = []
+  const seen = new Set<string>()
+
+  for (const connection of connections) {
+    const entry = asInventoryEntry(connection)
+    if (entry === undefined) continue
+    if (seen.has(entry.profile.id)) return undefined
+    seen.add(entry.profile.id)
+    entries.push(entry)
+  }
+
+  return entries
+}
+
+function legacyInventory(
+  connections: readonly unknown[],
+): readonly InventoryEntry[] | undefined {
+  const profiles = inventory(connections)
+  if (profiles === undefined) return undefined
+  return profiles.map((profile) => ({ profile, activatable: true }))
 }
 
 /** Order two credential ids by exact code unit, independent of any locale. */
@@ -384,6 +536,21 @@ export async function readActive(port: Port): Promise<string | undefined> {
   }
 }
 
+async function readActiveFor(
+  port: Port,
+  includeNeedsAuth: boolean,
+): Promise<string | undefined> {
+  try {
+    const value: unknown = await port.active()
+    if (includeNeedsAuth) {
+      return asInventoryEntry(value)?.profile.id
+    }
+    return activeID(value)
+  } catch {
+    return undefined
+  }
+}
+
 async function readConnections(
   port: Port,
 ): Promise<readonly unknown[] | undefined> {
@@ -438,6 +605,279 @@ export function resetChain(gate: Gate): void {
   gate.excludedUntil.clear()
   delete gate.chainExpiresAt
   delete gate.pendingAutoSwitch
+  delete gate.verifiedTraversal
+}
+
+function cloneTrail(trail: TrailState): TrailState {
+  return {
+    expiresAt: trail.expiresAt,
+    departed: trail.departed.map((departure) => ({
+      id: departure.id,
+      kind: departure.kind,
+    })),
+    attempted: [...trail.attempted],
+    ...(trail.members !== undefined ? { members: [...trail.members] } : {}),
+    ...(trail.current !== undefined ? { current: trail.current } : {}),
+    ...(trail.exhausted === true ? { exhausted: true } : {}),
+  }
+}
+
+function writeTrail(gate: Gate, trail: TrailState): void {
+  gate.verifiedTraversal = {
+    expiresAt: trail.expiresAt,
+    departed: trail.departed.map((departure) => ({
+      id: departure.id,
+      kind: departure.kind,
+    })),
+    attempted: [...trail.attempted],
+    ...(trail.members !== undefined ? { members: [...trail.members] } : {}),
+    ...(trail.current !== undefined ? { current: trail.current } : {}),
+    ...(trail.exhausted === true ? { exhausted: true } : {}),
+  }
+}
+
+/**
+ * Read and validate the shared traversal state without trusting module-local
+ * classes, so separately loaded plugin modules share the same round.
+ */
+function readLiveTrail(gate: Gate, at: number): TrailState | undefined {
+  const raw: unknown = gate.verifiedTraversal
+  if (!isRecord(raw)) return undefined
+
+  const expiresAt = raw.expiresAt
+  if (!isFiniteNumber(expiresAt) || expiresAt <= at) return undefined
+  if (
+    isFiniteNumber(gate.chainExpiresAt) &&
+    gate.chainExpiresAt !== expiresAt
+  ) {
+    return undefined
+  }
+  if (!isFiniteNumber(gate.chainExpiresAt) && raw.current !== undefined) {
+    return undefined
+  }
+
+  const departedRaw: unknown = raw.departed
+  const attemptedRaw: unknown = raw.attempted
+  if (!Array.isArray(departedRaw) || !Array.isArray(attemptedRaw)) {
+    return undefined
+  }
+
+  const departed: TrailState['departed'] = []
+  const seen = new Set<string>()
+  for (const item of departedRaw as readonly unknown[]) {
+    if (!isRecord(item)) return undefined
+    const id = item.id
+    if (!isEligibleID(id)) return undefined
+    if (seen.has(id)) return undefined
+    const kind = item.kind
+    if (kind !== 'quota' && kind !== 'account' && kind !== 'mixed') {
+      return undefined
+    }
+    seen.add(id)
+    departed.push({ id, kind })
+  }
+
+  const attempted: string[] = []
+  const attemptedSeen = new Set<string>()
+  for (const item of attemptedRaw as readonly unknown[]) {
+    if (!isEligibleID(item)) return undefined
+    if (attemptedSeen.has(item)) continue
+    attemptedSeen.add(item)
+    attempted.push(item)
+  }
+
+  const membersRaw: unknown = raw.members
+  let members: string[] | undefined
+  if (membersRaw !== undefined) {
+    if (!Array.isArray(membersRaw)) return undefined
+    members = []
+    const memberSeen = new Set<string>()
+    for (const item of membersRaw as readonly unknown[]) {
+      if (!isEligibleID(item)) return undefined
+      if (memberSeen.has(item)) return undefined
+      memberSeen.add(item)
+      members.push(item)
+    }
+  }
+
+  const exhausted = raw.exhausted
+  if (exhausted !== undefined && typeof exhausted !== 'boolean') {
+    return undefined
+  }
+  const current = raw.current
+  if (current !== undefined && !isEligibleID(current)) return undefined
+
+  return {
+    expiresAt,
+    departed,
+    attempted,
+    ...(members !== undefined ? { members } : {}),
+    ...(current !== undefined ? { current } : {}),
+    ...(exhausted === true ? { exhausted: true } : {}),
+  }
+}
+
+function readObservedTrail(
+  gate: Gate,
+  observedID: string,
+  at: number,
+): TrailState | undefined {
+  const trail = readLiveTrail(gate, at)
+  if (trail === undefined) return undefined
+  if (trail.current !== undefined) {
+    return trail.current === observedID ? trail : undefined
+  }
+  return chainHistoryLive(gate, observedID, at) ? trail : undefined
+}
+
+function addDeparture(
+  trail: TrailState,
+  id: string,
+  kind: CauseKind,
+): void {
+  const existing = trail.departed.find((departure) => departure.id === id)
+  if (existing !== undefined) {
+    if (existing.kind !== kind) existing.kind = 'mixed'
+    return
+  }
+  trail.departed.push({ id, kind })
+}
+
+function addAttempted(trail: TrailState, id: string): void {
+  if (!trail.attempted.includes(id)) trail.attempted.push(id)
+}
+
+function memberIDs(entries: readonly InventoryEntry[]): string[] {
+  const members: string[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const id = entry.profile.id
+    if (seen.has(id)) continue
+    seen.add(id)
+    members.push(id)
+  }
+  return members
+}
+
+function mergeMembers(
+  trail: TrailState,
+  entries: readonly InventoryEntry[],
+): void {
+  const members = trail.members ?? []
+  const seen = new Set(members)
+  for (const id of memberIDs(entries)) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    members.push(id)
+  }
+  trail.members = members
+}
+
+function baseTrail(
+  gate: Gate,
+  live: TrailState | undefined,
+  at: number,
+  entries: readonly InventoryEntry[],
+): TrailState {
+  if (live !== undefined) {
+    const trail = cloneTrail(live)
+    mergeMembers(trail, entries)
+    return trail
+  }
+  const expiresAt =
+    isFiniteNumber(gate.chainExpiresAt) && gate.chainExpiresAt > at
+      ? gate.chainExpiresAt
+      : at + CHAIN_TTL_MS
+  return {
+    expiresAt,
+    departed: [],
+    attempted: [],
+    members: memberIDs(entries),
+  }
+}
+
+function membershipExpanded(
+  live: TrailState | undefined,
+  trail: TrailState,
+): boolean {
+  if (live === undefined) return false
+  const members = trail.members ?? []
+  if (members.length === 0) return false
+  const previous = new Set(live.members ?? [])
+  return members.some((id) => !previous.has(id))
+}
+
+/**
+ * Prove one complete round over the eligible inventory. Returns evidence only
+ * when every eligible profile has a confirmed departure, ambiguity/unavailable
+ * states were already rejected, and the live round has not reported yet.
+ */
+function provenExhaustion(
+  gate: Gate,
+  entries: readonly InventoryEntry[],
+  live: TrailState | undefined,
+  observedID: string,
+  kind: CauseKind,
+  at: number,
+): { evidence?: ExhaustionEvidence; trail?: TrailState } | undefined {
+  const trail = baseTrail(gate, live, at, entries)
+  const expanded = membershipExpanded(live, trail)
+  addDeparture(trail, observedID, kind)
+  if (trail.exhausted === true) return undefined
+
+  const covered = new Set(trail.departed.map((departure) => departure.id))
+  covered.add(observedID)
+
+  const universe =
+    trail.members ?? entries.map((entry) => entry.profile.id)
+  if (universe.length === 0) return undefined
+  if (!universe.every((id) => covered.has(id))) {
+    return expanded ? { trail } : undefined
+  }
+
+  let quota = false
+  let account = false
+  for (const departure of trail.departed) {
+    if (departure.kind === 'quota' || departure.kind === 'mixed') {
+      quota = true
+    }
+    if (departure.kind === 'account' || departure.kind === 'mixed') {
+      account = true
+    }
+  }
+  const reason: ExhaustionEvidence['reason'] =
+    quota && account ? 'mixed' : quota ? 'quota' : 'account'
+
+  if (
+    isFiniteNumber(gate.chainExpiresAt) &&
+    gate.chainExpiresAt === trail.expiresAt
+  ) {
+    trail.current = observedID
+  }
+  trail.exhausted = true
+  return {
+    evidence: { profiles: universe.length, reason },
+    trail,
+  }
+}
+
+function noteFailedActivation(
+  gate: Gate,
+  trail: TrailState,
+  id: string,
+): void {
+  if (gate.chainExpiresAt !== trail.expiresAt) return
+  const next = cloneTrail(trail)
+  addAttempted(next, id)
+  writeTrail(gate, next)
+}
+
+function portIsCurrent(port: ManualPort): boolean {
+  try {
+    return port.current() === true
+  } catch {
+    return false
+  }
 }
 
 function isFresh(failure: Failure, now: number): boolean {
@@ -469,14 +909,14 @@ function cooldownBlocks(
  * immediately before it, so no rejected rotation mutates the gate and an
  * ambiguous result stays closed.
  */
-export async function rotateDetailed(
+async function rotateCore(
   failure: Failure,
+  cause: RotationCause,
   port: Port,
   gate: Gate,
-  now: () => number = Date.now,
+  now: () => number,
+  stable: boolean,
 ): Promise<RotationResult> {
-  if (!isExplicitQuota(failure)) return { outcome: 'ignored' }
-
   const observedID = text(failure.observedCredentialID)
   if (!isEligibleID(observedID)) return { outcome: 'stale' }
 
@@ -497,7 +937,7 @@ export async function rotateDetailed(
     if (!isFresh(failure, at)) return { outcome: 'stale' }
     if (gate.epoch !== failure.observedEpoch) return { outcome: 'stale' }
 
-    const active = await readActive(port)
+    const active = await readActiveFor(port, stable)
     if (active === undefined) return { outcome: 'unavailable' }
     if (active !== observedID) return { outcome: 'stale' }
 
@@ -505,8 +945,13 @@ export async function rotateDetailed(
     if (connections === undefined) return { outcome: 'unavailable' }
 
     // One validated, duplicate-free inventory drives every lookup below.
-    const profiles = inventory(connections)
-    if (profiles === undefined) return { outcome: 'unavailable' }
+    const entries = stable
+      ? stableInventory(connections)
+      : legacyInventory(connections)
+    if (entries === undefined || entries.length === 0) {
+      return { outcome: 'unavailable' }
+    }
+    const profiles = entries.map((entry) => entry.profile)
 
     const currentIndex = profiles.findIndex(
       (profile) => profile.id === observedID,
@@ -523,12 +968,20 @@ export async function rotateDetailed(
       port.profileNumbers?.(ids),
     )
 
+    const inactiveIDs = new Set<string>()
+    if (stable) {
+      for (const entry of entries) {
+        if (!entry.activatable) inactiveIDs.add(entry.profile.id)
+      }
+    }
+
     const selectAt = (
       at: number,
     ): {
       chained: boolean
       continuing: boolean
       nextAt: number | undefined
+      trail: TrailState | undefined
     } => {
       // Candidate selection uses a temporary exclusion snapshot; the gate is
       // not mutated until every confirmable check has passed. Only the current
@@ -549,10 +1002,21 @@ export async function rotateDetailed(
         }
       }
       excluded.add(observedID)
+      const trail = stable
+        ? readObservedTrail(gate, observedID, at)
+        : undefined
+      if (stable) {
+        for (const id of inactiveIDs) excluded.add(id)
+        if (trail !== undefined) {
+          for (const departure of trail.departed) excluded.add(departure.id)
+          for (const id of trail.attempted) excluded.add(id)
+        }
+      }
       return {
         chained,
         continuing,
         nextAt: nextIndex(profiles, currentIndex, excluded, order),
+        trail,
       }
     }
 
@@ -564,6 +1028,45 @@ export async function rotateDetailed(
     }
     const preliminary = selectAt(preliminaryAt)
     if (preliminary.nextAt === undefined) {
+      if (!stable) return { outcome: 'unavailable', from }
+      const recheckAt = now()
+      if (!isFresh(failure, recheckAt)) return { outcome: 'stale', from }
+      if (gate.epoch !== failure.observedEpoch) {
+        return { outcome: 'stale', from }
+      }
+      if (cooldownBlocks(gate, observedID, recheckAt)) {
+        return { outcome: 'cooldown', from }
+      }
+      const activeAgain = await readActiveFor(port, true)
+      if (activeAgain === undefined) return { outcome: 'unavailable', from }
+      if (activeAgain !== observedID) return { outcome: 'stale', from }
+      const exhaustedAt = now()
+      if (!isFresh(failure, exhaustedAt)) return { outcome: 'stale', from }
+      if (gate.epoch !== failure.observedEpoch) {
+        return { outcome: 'stale', from }
+      }
+      if (cooldownBlocks(gate, observedID, exhaustedAt)) {
+        return { outcome: 'cooldown', from }
+      }
+      const live = readObservedTrail(gate, observedID, exhaustedAt)
+      const proof = provenExhaustion(
+        gate,
+        entries,
+        live,
+        observedID,
+        causeKind(cause),
+        exhaustedAt,
+      )
+      if (proof !== undefined) {
+        if (proof.trail !== undefined) writeTrail(gate, proof.trail)
+        if (proof.evidence !== undefined) {
+          try {
+            port.onExhausted?.(proof.evidence)
+          } catch {
+            // Reporting failure must not corrupt the rotation verdict.
+          }
+        }
+      }
       return { outcome: 'unavailable', from }
     }
     const preliminaryTo = preliminary.nextAt + 1
@@ -579,7 +1082,7 @@ export async function rotateDetailed(
       return { outcome: 'cooldown', from, to: preliminaryTo }
     }
 
-    const confirmed = await readActive(port)
+    const confirmed = await readActiveFor(port, stable)
     if (confirmed === undefined) {
       return { outcome: 'unavailable', from, to: preliminaryTo }
     }
@@ -607,8 +1110,11 @@ export async function rotateDetailed(
       return { outcome: 'stale', from, to: preliminaryTo }
     }
     if (final.nextAt === undefined) return { outcome: 'unavailable', from }
-    const next = profiles[final.nextAt]
-    if (next === undefined) return { outcome: 'unavailable', from }
+    const nextEntry = entries[final.nextAt]
+    if (nextEntry === undefined || !nextEntry.activatable) {
+      return { outcome: 'unavailable', from }
+    }
+    const next = nextEntry.profile
     const to = final.nextAt + 1
 
     // Single commit on the final clock instant, immediately before activation:
@@ -630,32 +1136,102 @@ export async function rotateDetailed(
     gate.chainExpiresAt = chainUntil
     gate.lastActivatedID = undefined
     invalidate(gate)
+    const committedEpoch = gate.epoch
+
+    let trail: TrailState | undefined
+    if (stable) {
+      trail = baseTrail(gate, final.trail, activationAt, entries)
+      addDeparture(trail, observedID, causeKind(cause))
+      trail.expiresAt = chainUntil
+      trail.current = observedID
+      writeTrail(gate, trail)
+    }
 
     try {
       await port.activate(next.id)
     } catch {
+      if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
       return { outcome: 'failed', from, to }
+    }
+    if (gate.epoch !== committedEpoch) {
+      if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
+      return { outcome: 'stale', from, to }
     }
 
     const after = await readActive(port)
-    if (after === undefined) return { outcome: 'failed', from, to }
+    if (gate.epoch !== committedEpoch) {
+      if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
+      return { outcome: 'stale', from, to }
+    }
+    if (after === undefined) {
+      if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
+      return { outcome: 'failed', from, to }
+    }
 
     // Verified only from the post-activation active read: the ordinal actually
     // observed, which is reported even on a mismatch and omitted when the read
     // does not identify an inventory entry.
     const verifiedAt = profiles.findIndex((profile) => profile.id === after)
     if (after !== next.id) {
+      if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
       return verifiedAt < 0
         ? { outcome: 'failed', from, to }
         : { outcome: 'failed', from, to, verified: verifiedAt + 1 }
     }
     gate.lastActivatedID = next.id
+    if (trail !== undefined && gate.chainExpiresAt === trail.expiresAt) {
+      trail.current = next.id
+      writeTrail(gate, trail)
+    }
     return { outcome: 'activated', from, to, verified: verifiedAt + 1 }
   } catch {
     return { outcome: 'failed' }
   } finally {
     gate.busy = false
   }
+}
+
+/**
+ * Run one confirmed failure lap for any rotation cause.
+ *
+ * The classification is untrusted until revalidated against its exact failure
+ * type. Quota and account causes share one traversal with stable membership,
+ * reserving at most one activation and reporting a proven full lap once.
+ */
+export async function rotateConfirmed(
+  confirmed: ConfirmedFailure,
+  port: Port,
+  gate: Gate,
+  now: () => number = Date.now,
+): Promise<RotationResult> {
+  const valid = validateConfirmed(confirmed)
+  if (valid === undefined) return { outcome: 'ignored' }
+  return rotateCore(valid.failure, valid.cause, port, gate, now, true)
+}
+
+/**
+ * Rotate away from the credential an explicit usage-limit failure was observed
+ * on, reporting the one-based positions involved.
+ *
+ * The busy lock is claimed synchronously before the first `await` and released
+ * in `finally`, so concurrent calls observe `busy` instead of racing. At most
+ * one activation is attempted; exclusion changes, the cooldown reservation and
+ * the epoch invalidation are committed together on the final clock instant
+ * immediately before it, so no rejected rotation mutates the gate and an
+ * ambiguous result stays closed.
+ */
+export async function rotateDetailed(
+  failure: Failure,
+  port: Port,
+  gate: Gate,
+  now: () => number = Date.now,
+): Promise<RotationResult> {
+  if (!isExplicitQuota(failure)) return { outcome: 'ignored' }
+  const cause: RotationCause =
+    failure.type === 'provider.chatgpt-workspace-limit'
+      ? 'workspace-quota'
+      : 'quota'
+  return rotateCore(failure, cause, port, gate, now, false)
 }
 
 /** Outcome-only wrapper around {@link rotateDetailed}. */
@@ -667,4 +1243,121 @@ export async function rotate(
 ): Promise<Outcome> {
   const result = await rotateDetailed(failure, port, gate, now)
   return result.outcome
+}
+
+/**
+ * Manually switch to a numbered profile through the shared gate lock.
+ *
+ * Every rejection leaves the gate unchanged; the single activation happens
+ * only after identity, barrier, epoch and owner rechecks, and the chain is
+ * reset only after the post-activation read verifies the target.
+ */
+export async function activateManual(
+  selection: ManualSelection,
+  port: ManualPort,
+  gate: Gate,
+): Promise<ManualResult> {
+  if (!isRecord(selection)) return { outcome: 'stale' }
+  const targetNumber = selection.targetNumber
+  const expectedActiveNumber = selection.expectedActiveNumber
+  const expectedEpoch = selection.expectedEpoch
+  if (
+    !Number.isSafeInteger(targetNumber) ||
+    targetNumber <= 0 ||
+    !Number.isSafeInteger(expectedActiveNumber) ||
+    expectedActiveNumber <= 0 ||
+    !Number.isSafeInteger(expectedEpoch) ||
+    expectedEpoch < 0
+  ) {
+    return { outcome: 'stale' }
+  }
+  if (gate.busy) return { outcome: 'busy' }
+  gate.busy = true
+
+  try {
+    if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
+    if (gate.historicalCheck !== undefined) return { outcome: 'stale' }
+
+    const connections = await readConnections(port)
+    if (connections === undefined) return { outcome: 'unavailable' }
+    const entries = stableInventory(connections)
+    if (entries === undefined || entries.length === 0) {
+      return { outcome: 'unavailable' }
+    }
+
+    const ids = entries.map((entry) => entry.profile.id)
+    let projected: unknown
+    try {
+      projected = port.profileNumbers(ids)
+    } catch {
+      return { outcome: 'unavailable' }
+    }
+    if (!Array.isArray(projected) || projected.length !== entries.length) {
+      return { outcome: 'unavailable' }
+    }
+    const byNumber = new Map<number, InventoryEntry>()
+    for (let index = 0; index < projected.length; index += 1) {
+      const value: unknown = projected[index]
+      if (
+        typeof value !== 'number' ||
+        !Number.isSafeInteger(value) ||
+        value <= 0
+      ) {
+        return { outcome: 'unavailable' }
+      }
+      if (byNumber.has(value)) return { outcome: 'unavailable' }
+      const entry = entries[index]
+      if (entry === undefined) return { outcome: 'unavailable' }
+      byNumber.set(value, entry)
+    }
+
+    const expectedEntry = byNumber.get(expectedActiveNumber)
+    if (expectedEntry === undefined) return { outcome: 'stale' }
+    const targetEntry = byNumber.get(targetNumber)
+    if (targetEntry === undefined) return { outcome: 'unavailable' }
+
+    const expectedActiveID = expectedEntry.profile.id
+    const active = await readActive(port)
+    if (active === undefined) return { outcome: 'unavailable' }
+    if (active !== expectedActiveID) return { outcome: 'stale' }
+
+    if (targetEntry.profile.id === active) {
+      return { outcome: 'already-active' }
+    }
+    if (!targetEntry.activatable) return { outcome: 'unavailable' }
+    if (!portIsCurrent(port)) return { outcome: 'stale' }
+
+    // Recheck active identity, then synchronously verify owner, epoch and
+    // barrier with no await before invalidation and the single activation.
+    const activeAgain = await readActive(port)
+    if (activeAgain === undefined) return { outcome: 'unavailable' }
+    if (activeAgain !== expectedActiveID) return { outcome: 'stale' }
+    if (!portIsCurrent(port)) return { outcome: 'stale' }
+    if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
+    if (gate.historicalCheck !== undefined) return { outcome: 'stale' }
+
+    invalidate(gate)
+    const from = expectedActiveNumber
+    const to = targetNumber
+    try {
+      await port.activate(targetEntry.profile.id)
+    } catch {
+      return { outcome: 'failed', from, to }
+    }
+
+    const after = await readActive(port)
+    if (after === undefined || after !== targetEntry.profile.id) {
+      return { outcome: 'failed', from, to }
+    }
+    if (!portIsCurrent(port)) {
+      return { outcome: 'failed', from, to }
+    }
+    gate.lastActivatedID = targetEntry.profile.id
+    resetChain(gate)
+    return { outcome: 'activated', from, to }
+  } catch {
+    return { outcome: 'failed' }
+  } finally {
+    gate.busy = false
+  }
 }

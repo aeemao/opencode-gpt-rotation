@@ -1,0 +1,1533 @@
+/**
+ * Opt-in manual-switch control (`dashboard-control.ts`) — gate surface only.
+ *
+ * Contract under test:
+ *   startDashboard(host, directory, signal): Promise<DashboardHandle>
+ *   DashboardHost = { view(): Promise<LiveView|undefined>, switch(request) }
+ *   DashboardHandle = { close(): Promise<void> }
+ *
+ * The control must refuse to exist unless `OPENAI_OAUTH_DASHBOARD` is enabled,
+ * must validate host, directory and signal before it sets anything up, and must
+ * never begin listening when it refuses.
+ *
+ * Deliberately no socket is opened here: every case below is refused before
+ * `listen()`, so nothing binds. The request-level behaviour behind the loopback
+ * listener (capability exchange, HTTP trust checks, idle shutdown) is covered by
+ * `opencode-gpt-rotation-control.test.ts`; the adapter half of the same contract
+ * — the `DashboardHost` that `index.ts` hands to `startDashboard`, its view
+ * revision, the single-use revision on switch, a bare switch that activates once
+ * and sends nothing, the denial set and `provider.auth` corroboration — is
+ * covered by the second half of this file, with `./dashboard-control.ts`
+ * replaced for the `index.ts` parent only. No listener is created there either.
+ */
+import test, { afterEach, beforeEach, describe } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+import {
+  startDashboard,
+  type DashboardHost,
+} from "../plugins/opencode-gpt-rotation/dashboard-control.ts";
+import { RECOVERY_TEXT } from "../plugins/opencode-gpt-rotation/continuation.ts";
+
+const FLAG = "OPENAI_OAUTH_DASHBOARD";
+// The control surface needs the master patch switch as well: `dashboardEnabled`
+// is `patchesEnabled() && <dashboard flag>`, so a dashboard-only case below
+// would be disabled for the wrong reason unless both are set explicitly.
+const MASTER = "OPENAI_OAUTH_PATCHES";
+
+const liveView = {
+  data: {
+    startedAt: 0,
+    updatedAt: 0,
+    active: null,
+    profiles: [],
+    switches: [],
+    unattributed: 0,
+  },
+  profiles: [],
+  history: [],
+  revision: "rev-1",
+  recoverable: false,
+};
+
+const host: DashboardHost = {
+  view: async () => liveView,
+  switch: async () => ({ outcome: "stale" as const, recovery: "not-requested" as const }),
+};
+
+let saved: { master: string | undefined; dashboard: string | undefined };
+
+beforeEach(() => {
+  saved = { master: process.env[MASTER], dashboard: process.env[FLAG] };
+  delete process.env[MASTER];
+  delete process.env[FLAG];
+});
+
+afterEach(() => {
+  for (const [key, value] of [
+    [MASTER, saved.master],
+    [FLAG, saved.dashboard],
+  ] as const) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+/** Set both gates explicitly; an omitted key stays unset, never `"undefined"`. */
+function setFlags(values: { master?: string; dashboard?: string }): void {
+  for (const [key, value] of [
+    [MASTER, values.master],
+    [FLAG, values.dashboard],
+  ] as const) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
+async function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "opencode-gpt-rotation-dashboard-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const signal = () => new AbortController().signal;
+
+// The real `startDashboard(host, directory, signal)` signature. Deliberately
+// malformed hosts go through `invalidHost`, a single narrow cast, because
+// refusing them is the behaviour under test.
+const start = (value: DashboardHost, dir: string, abort: AbortSignal) =>
+  startDashboard(value, dir, abort);
+
+const invalidHost = (value: unknown): DashboardHost => value as DashboardHost;
+
+describe("opt-in gate", () => {
+  test("refuses to start without OPENAI_OAUTH_DASHBOARD", async () => {
+    await withDir(async (dir) => {
+      // Master switch on, dashboard flag absent: the dashboard flag is the gate.
+      setFlags({ master: "1" });
+      await assert.rejects(
+        start(host, join(dir, "control"), signal()),
+        /Dashboard disabled/,
+      );
+    });
+  });
+
+  test("treats an explicit 0 as disabled", async () => {
+    await withDir(async (dir) => {
+      for (const value of ["0", "false", "yes"]) {
+        setFlags({ master: "1", dashboard: value });
+        await assert.rejects(
+          start(host, join(dir, "control"), signal()),
+          /Dashboard disabled/,
+          `OPENAI_OAUTH_DASHBOARD=${JSON.stringify(value)} must not enable the surface`,
+        );
+      }
+      // Same value, master switch off: both flags are required together.
+      setFlags({ dashboard: "1" });
+      await assert.rejects(
+        start(host, join(dir, "control"), signal()),
+        /Dashboard disabled/,
+        "the dashboard flag alone must not enable the surface",
+      );
+    });
+  });
+
+  test("creates no directory and no launcher while disabled", async () => {
+    await withDir(async (dir) => {
+      setFlags({ master: "1" });
+      const target = join(dir, "control");
+      await assert.rejects(start(host, target, signal()), /Dashboard disabled/);
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        "a disabled surface must create neither its directory nor its launcher",
+      );
+    });
+  });
+});
+
+describe("argument validation before listen", () => {
+  // Both gates are on in every case here, so each refusal comes from the
+  // argument check and not from the opt-in gate.
+  const enabled = () => setFlags({ master: "1", dashboard: "1" });
+
+  test("rejects a host without view", async () => {
+    await withDir(async (dir) => {
+      enabled();
+      await assert.rejects(
+        start(invalidHost({ switch: host.switch }), join(dir, "c"), signal()),
+        /Invalid dashboard host/,
+      );
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        "a refused host must not create the launcher directory",
+      );
+    });
+  });
+
+  test("rejects a host without switch", async () => {
+    await withDir(async (dir) => {
+      enabled();
+      await assert.rejects(
+        start(invalidHost({ view: host.view }), join(dir, "c"), signal()),
+        /Invalid dashboard host/,
+      );
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        "a refused host must not create the launcher directory",
+      );
+    });
+  });
+
+  test("rejects a relative directory", async () => {
+    await withDir(async (dir) => {
+      enabled();
+      for (const value of ["relative/dashboard", ""]) {
+        await assert.rejects(
+          start(host, value, signal()),
+          /Invalid dashboard directory/,
+          `directory ${JSON.stringify(value)} must be refused`,
+        );
+      }
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        "a refused directory must not create the launcher directory",
+      );
+    });
+  });
+
+  test("rejects an already-aborted signal", async () => {
+    await withDir(async (dir) => {
+      enabled();
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        start(host, join(dir, "c"), controller.signal),
+        /Dashboard aborted/,
+      );
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        "an aborted start must not create the launcher directory",
+      );
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Adapter wiring: the DashboardHost that `index.ts` builds.
+//
+// `./dashboard-control.ts` is replaced — for the `index.ts` parent only, never
+// for this file — by a stub whose `startDashboard` records the host and returns
+// a no-op handle, so the adapter's own view/switch behaviour is exercised
+// without a socket, an SDK call or a model request. `@opencode/plugin`,
+// `./usage.ts` and `./reporting.ts` are stubbed as in
+// `opencode-gpt-rotation.test.ts` so no credential, file, notification or
+// provider is touched.
+//
+// The host contract (from `dashboard-control.ts` and AGENTS.md):
+//   - `view()` returns a revision that every switch must present;
+//   - a revision is single-use, so a reused one is refused without activating;
+//   - `switch({target, revision, resume:false})` activates at most once and
+//     sends no message at all;
+//   - a failure outside the trigger set (403, country/region, network, generic
+//     rate limit, any unattributed failure) never activates;
+//   - `provider.auth` activates only with the documented corroboration.
+//
+// Fixture capture is asserted with an explicit diagnostic, so an adapter that
+// never calls `startDashboard` fails here by name instead of with `undefined`.
+// ---------------------------------------------------------------------------
+
+const DASHBOARD_STUB_URL = "stub:dashboard-control";
+const ADAPTER_PLUGIN_STUB_URL = "stub:adapter-plugin";
+const ADAPTER_REPORTING_STUB_URL = "stub:adapter-reporting";
+const ADAPTER_USAGE_STUB_URL = "stub:adapter-usage";
+
+const SHARED_GATE = Symbol.for("openai-oauth-rotation.v1");
+const DASHBOARD_HOST_KEY = Symbol.for(
+  "opencode-gpt-rotation.test.dashboard-host",
+);
+const DASHBOARD_EVENTS_KEY = Symbol.for(
+  "opencode-gpt-rotation.test.dashboard-events",
+);
+const DASHBOARD_ERRORS_KEY = Symbol.for(
+  "opencode-gpt-rotation.test.dashboard-errors",
+);
+const DASHBOARD_NUMBERS_KEY = Symbol.for(
+  "opencode-gpt-rotation.test.dashboard-numbers",
+);
+
+const ADAPTER_PLUGIN_SOURCE = `
+const generic = new Proxy(function () {}, {
+  get: () => generic,
+  apply: () => generic,
+});
+export const Plugin = { define: (plugin) => plugin };
+export const Connection = generic;
+export const Credential = generic;
+export const Integration = generic;
+export const Model = generic;
+export const Provider = generic;
+export const Agent = generic;
+export const Command = generic;
+export const Location = generic;
+export const Mcp = generic;
+export const PersistentPty = generic;
+export const Reference = generic;
+export const Rpc = generic;
+export const Skill = generic;
+export const Vcs = generic;
+export const WebSearch = generic;
+export const Worktree = generic;
+export default { define: (plugin) => plugin };
+`;
+
+const ADAPTER_REPORTING_SOURCE = `
+const EVENTS_KEY = Symbol.for("opencode-gpt-rotation.test.dashboard-events");
+function record(event) {
+  const events = globalThis[EVENTS_KEY];
+  if (Array.isArray(events)) events.push(event);
+}
+export function formatEvidence() { return ""; }
+export function createReporter() { return async (event) => record(event); }
+export function localReporter() { return async (event) => record(event); }
+export default { formatEvidence, createReporter, localReporter };
+`;
+
+const ADAPTER_USAGE_SOURCE = `
+const ERRORS_KEY = Symbol.for("opencode-gpt-rotation.test.dashboard-errors");
+const NUMBERS_KEY = Symbol.for("opencode-gpt-rotation.test.dashboard-numbers");
+function errors() {
+  const list = globalThis[ERRORS_KEY];
+  return Array.isArray(list) ? list : [];
+}
+function makeUsage() {
+  let attempts = 0;
+  let handles = 0;
+  return {
+    inventory() {},
+    profileNumbers(ids) {
+      const list = Array.isArray(ids) ? [...ids] : [];
+      const lookup = globalThis[NUMBERS_KEY];
+      if (typeof lookup === "function") return lookup(list);
+      return list.map((_id, index) => index + 1);
+    },
+    terminal() {},
+    switched() {},
+    beginAuto() {
+      attempts += 1;
+      return attempts;
+    },
+    finishAuto() {},
+    recordError(entry) {
+      handles += 1;
+      errors().push({ kind: "record", handle: handles, entry });
+      return handles;
+    },
+    updateError(handle, entry) {
+      errors().push({ kind: "update", handle, entry });
+    },
+    async flush() {},
+  };
+}
+export function createUsage() { return makeUsage(); }
+export function localUsage() { return makeUsage(); }
+export function createUsageObserver() { return makeUsage(); }
+export function localUsageObserver() { return makeUsage(); }
+export default Object.assign(() => makeUsage(), {
+  createUsage,
+  localUsage,
+  createUsageObserver,
+  localUsageObserver,
+});
+`;
+
+// Captures the host and never listens: the handle is a no-op whose close count
+// is observable, so a test can prove the adapter cleans the surface up.
+const DASHBOARD_STUB_SOURCE = `
+const HOST_KEY = Symbol.for("opencode-gpt-rotation.test.dashboard-host");
+export async function startDashboard(host, directory, signal) {
+  const captured = { host, directory, signal, closed: 0 };
+  globalThis[HOST_KEY] = captured;
+  return {
+    async close() {
+      captured.closed += 1;
+    },
+  };
+}
+export default { startDashboard };
+`;
+
+// Exact file URL of the adapter entry point, query stripped. `import.meta.url`
+// carries the same encoding the dynamic import below produces, so a resolved
+// parent of `index.ts?dashboard=N` matches and nothing else does: never this
+// file's static import of `./dashboard-control.ts`, never a same-named module
+// in another directory and never a bare package specifier.
+const ADAPTER_ENTRY_URL = new URL(
+  "../plugins/opencode-gpt-rotation/index.ts",
+  import.meta.url,
+).href;
+
+const isAdapterParent = (parentURL: unknown): boolean =>
+  typeof parentURL === "string" &&
+  parentURL.split("?")[0] === ADAPTER_ENTRY_URL;
+
+// The SDK stub is for the plugin directory only: inside it, a bare
+// `@opencode/plugin` import is the adapter's dependency; anywhere else (this
+// file, the runtime, an installed package) it must resolve normally.
+const ADAPTER_DIRECTORY_URL = new URL(
+  "../plugins/opencode-gpt-rotation/",
+  import.meta.url,
+).href;
+
+const isAdapterModule = (parentURL: unknown): boolean =>
+  typeof parentURL === "string" &&
+  parentURL.split("?")[0].startsWith(ADAPTER_DIRECTORY_URL);
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      isAdapterModule(context.parentURL) &&
+      (specifier === "@opencode/plugin" ||
+        specifier === "@opencode-ai/plugin" ||
+        specifier.startsWith("@opencode/plugin/") ||
+        specifier.startsWith("@opencode-ai/plugin/v2/promise"))
+    ) {
+      return { url: ADAPTER_PLUGIN_STUB_URL, shortCircuit: true };
+    }
+    const parent = isAdapterParent(context.parentURL);
+    if (parent && specifier === "./dashboard-control.ts") {
+      return { url: DASHBOARD_STUB_URL, shortCircuit: true };
+    }
+    if (parent && specifier === "./reporting.ts") {
+      return { url: ADAPTER_REPORTING_STUB_URL, shortCircuit: true };
+    }
+    if (parent && specifier === "./usage.ts") {
+      return { url: ADAPTER_USAGE_STUB_URL, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === ADAPTER_PLUGIN_STUB_URL) {
+      return { format: "module", source: ADAPTER_PLUGIN_SOURCE, shortCircuit: true };
+    }
+    if (url === DASHBOARD_STUB_URL) {
+      return { format: "module", source: DASHBOARD_STUB_SOURCE, shortCircuit: true };
+    }
+    if (url === ADAPTER_REPORTING_STUB_URL) {
+      return {
+        format: "module",
+        source: ADAPTER_REPORTING_SOURCE,
+        shortCircuit: true,
+      };
+    }
+    if (url === ADAPTER_USAGE_STUB_URL) {
+      return { format: "module", source: ADAPTER_USAGE_SOURCE, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+type CapturedHost = {
+  view(): Promise<{
+    data: Record<string, unknown>;
+    profiles: ReadonlyArray<{ number: number; selectable: boolean }>;
+    history: readonly unknown[];
+    revision: string;
+    recoverable: boolean;
+  }>;
+  switch(request: {
+    target: number;
+    revision: string;
+    resume: boolean;
+  }): Promise<{ outcome: string; recovery: string }>;
+};
+
+type CapturedDashboard = {
+  host: CapturedHost;
+  directory: string;
+  signal: AbortSignal;
+  closed: number;
+};
+
+type AdapterEventStream = {
+  push(event: unknown): void;
+  close(): void;
+};
+
+type AdapterSession = {
+  captured: CapturedDashboard | undefined;
+  activated: string[];
+  prompts: unknown[];
+  commands: unknown[];
+  stream: AdapterEventStream;
+  statuses: Record<string, string>;
+  modelRequest(sessionID: string): Promise<void>;
+  settle(ms?: number): Promise<void>;
+  events(): unknown[];
+  errors(): Array<Record<string, unknown>>;
+};
+
+const adapterSettle = (ms = 25) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+function createAdapterStream(): AdapterEventStream {
+  const queue: unknown[] = [];
+  const waiters: Array<(result: IteratorResult<unknown>) => void> = [];
+  let closed = false;
+  return {
+    push(event: unknown) {
+      if (closed) return;
+      const waiter = waiters.shift();
+      if (waiter) waiter({ value: event, done: false });
+      else queue.push(event);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const waiter of waiters.splice(0)) {
+        waiter({ value: undefined, done: true });
+      }
+    },
+    [Symbol.asyncIterator]() {
+      return {
+        next(): Promise<IteratorResult<unknown>> {
+          if (queue.length > 0) {
+            return Promise.resolve({ value: queue.shift(), done: false });
+          }
+          if (closed) return Promise.resolve({ value: undefined, done: true });
+          return new Promise<IteratorResult<unknown>>((resolve) => {
+            waiters.push(resolve);
+          });
+        },
+        return(): Promise<IteratorResult<unknown>> {
+          return Promise.resolve({ value: undefined, done: true });
+        },
+      };
+    },
+  } as AdapterEventStream & { [Symbol.asyncIterator](): AsyncIterator<unknown> };
+}
+
+const adapterConnection = (id: string) => ({
+  type: "credential",
+  id,
+  label: id.toUpperCase(),
+  method: "oauth",
+});
+
+const ADAPTER_CONNECTION_IDS = ["a", "b", "c"] as const;
+
+/** What `ctx.session.get` / `ctx.session.context` return for one session. */
+type AdapterSessionMock = {
+  get?: unknown;
+  context?: unknown;
+};
+
+type AdapterEnvOptions = {
+  nestedStatus?: string | undefined;
+  /**
+   * Mutable per-connection nested status. A healthy OAuth connection omits
+   * `status` entirely, so an id absent from this map carries no `status` field;
+   * the inventory returned by `integration.get` reads the map on every call, so
+   * a test can prove the confirmation read is fresh by changing it after the
+   * model request.
+   */
+  connectionStatus?: Record<string, string> | undefined;
+  sessionMock?: ((sessionID: string) => AdapterSessionMock | undefined) | undefined;
+};
+
+function createAdapterEnv(options: AdapterEnvOptions) {
+  const activated: string[] = [];
+  const prompts: unknown[] = [];
+  const commands: unknown[] = [];
+  const hooks: Array<{
+    name: string;
+    cb: (input: unknown) => unknown;
+    options: unknown;
+  }> = [];
+  const stream = createAdapterStream();
+  const statuses: Record<string, string> = options.connectionStatus ?? {};
+  // `connections` is built per call from the live `statuses` map: an inventory
+  // read is never a cached array handed out once at setup.
+  const connections = () =>
+    ADAPTER_CONNECTION_IDS.map((id) => {
+      const base = adapterConnection(id);
+      const status = statuses[id];
+      return status === undefined ? base : { ...base, status: { status } };
+    });
+  const state = { activeID: "a" };
+  const sessionIDOf = (input: unknown): string => {
+    const value =
+      typeof input === "object" && input !== null
+        ? (input as { sessionID?: unknown }).sessionID
+        : undefined;
+    return typeof value === "string" ? value : "";
+  };
+
+  const ctx: Record<string, unknown> = {
+    app: { log: async () => undefined },
+    location: { directory: "/" },
+    options: {},
+    event: {
+      subscribe: (_options?: unknown) => stream,
+    },
+    session: {
+      hook: async (
+        name: string,
+        cb: (input: unknown) => unknown,
+        hookOptions?: unknown,
+      ) => {
+        hooks.push({ name, cb, options: hookOptions });
+        return { dispose: async () => undefined };
+      },
+      get: async (input: unknown) =>
+        options.sessionMock?.(sessionIDOf(input))?.get,
+      context: async (input: unknown) =>
+        options.sessionMock?.(sessionIDOf(input))?.context,
+      prompt: async (input: unknown) => {
+        prompts.push(input);
+        return undefined;
+      },
+      command: async (input: unknown) => {
+        commands.push(input);
+        return undefined;
+      },
+    },
+    integration: {
+      get: async (input: { integrationID?: string }) => {
+        assert.equal(input?.integrationID, "openai");
+        const info = {
+          id: "openai",
+          name: "OpenAI",
+          methods: [],
+          connections: connections(),
+        };
+        return { location: { directory: "/" }, data: info, ...info };
+      },
+      connection: {
+        active: async (integrationID: string) => {
+          assert.equal(integrationID, "openai");
+          return connections().find((entry) => entry.id === state.activeID);
+        },
+        resolve: async () => undefined,
+        status: async () =>
+          options.nestedStatus === undefined
+            ? undefined
+            : { status: { status: options.nestedStatus } },
+      },
+      reload: async () => undefined,
+    },
+    credential: {
+      activate: async (input: string | { credentialID?: string }) => {
+        const id = typeof input === "string" ? input : input?.credentialID;
+        assert.equal(typeof id, "string");
+        activated.push(id as string);
+        state.activeID = id as string;
+      },
+      list: async () => connections(),
+    },
+    storage: {
+      get: async () => undefined,
+      set: async () => undefined,
+    },
+  };
+
+  const modelRequest = async (sessionID: string) => {
+    const hook = hooks.find((entry) => entry.name === "model.request");
+    assert.ok(hook, "expected a model.request hook");
+    await hook.cb({
+      sessionID,
+      agent: "build",
+      model: { providerID: "openai", id: "gpt-5" },
+      kind: "primary",
+      headers: {},
+    });
+  };
+
+  return {
+    ctx,
+    activated,
+    prompts,
+    commands,
+    stream,
+    statuses,
+    modelRequest,
+    settle: adapterSettle,
+    events: (): unknown[] => {
+      const recorded = Reflect.get(globalThis, DASHBOARD_EVENTS_KEY);
+      return Array.isArray(recorded) ? [...recorded] : [];
+    },
+    errors: (): Array<Record<string, unknown>> => {
+      const recorded = Reflect.get(globalThis, DASHBOARD_ERRORS_KEY);
+      return Array.isArray(recorded) ? [...recorded] : [];
+    },
+  };
+}
+
+let adapterInstance = 0;
+
+async function loadAdapterForDashboard() {
+  const url = new URL(
+    "../plugins/opencode-gpt-rotation/index.ts",
+    import.meta.url,
+  );
+  url.search = `?dashboard=${(adapterInstance += 1)}`;
+  return await import(url.href);
+}
+
+async function withAdapterEnv<T>(
+  values: Readonly<Record<string, string | undefined>>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const keys = ["OPENAI_OAUTH_PATCHES", "OPENAI_OAUTH_DASHBOARD"] as const;
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of keys) delete process.env[key];
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return await fn();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+async function withAdapter<T>(
+  options: AdapterEnvOptions & { env?: Record<string, string> },
+  fn: (session: AdapterSession) => Promise<T>,
+): Promise<T> {
+  const values: Record<string, string | undefined> = {
+    OPENAI_OAUTH_PATCHES: "1",
+    OPENAI_OAUTH_DASHBOARD: "1",
+    ...options.env,
+  };
+  return await withAdapterEnv(values, async () => {
+    Reflect.deleteProperty(globalThis, SHARED_GATE);
+    Reflect.set(globalThis, DASHBOARD_HOST_KEY, undefined);
+    Reflect.set(globalThis, DASHBOARD_EVENTS_KEY, []);
+    Reflect.set(globalThis, DASHBOARD_ERRORS_KEY, []);
+    Reflect.set(globalThis, DASHBOARD_NUMBERS_KEY, (ids: readonly string[]) =>
+      ids.map((_id, index) => index + 1),
+    );
+
+    const env = createAdapterEnv(options);
+    const mod = await loadAdapterForDashboard();
+    const plugin = (mod as { default?: { setup?: unknown } }).default;
+    assert.equal(
+      typeof plugin?.setup,
+      "function",
+      "index.ts must export a plugin with setup()",
+    );
+
+    let cleanup: unknown;
+    try {
+      cleanup = await (plugin as { setup(input: unknown): unknown }).setup(
+        env.ctx,
+      );
+      const captured = Reflect.get(globalThis, DASHBOARD_HOST_KEY) as
+        | CapturedDashboard
+        | undefined;
+      return await fn({ ...env, captured });
+    } finally {
+      env.stream.close();
+      if (typeof cleanup === "function") await cleanup();
+      Reflect.deleteProperty(globalThis, SHARED_GATE);
+    }
+  });
+}
+
+function requireHost(
+  captured: CapturedDashboard | undefined,
+): CapturedDashboard {
+  assert.ok(
+    captured !== undefined,
+    "index.ts never called startDashboard with a dashboard host: the adapter has no './dashboard-control.ts' wiring, so the host fixture was never captured",
+  );
+  return captured;
+}
+
+function adapterStepStarted(sessionID: string, assistantMessageID: string) {
+  return {
+    id: `evt-${sessionID}-${assistantMessageID}-started`,
+    created: Date.now(),
+    type: "session.step.started",
+    data: {
+      sessionID,
+      assistantMessageID,
+      agent: "build",
+      model: { providerID: "openai", id: "gpt-5" },
+      started: Date.now(),
+    },
+  };
+}
+
+function adapterStepFailed(
+  sessionID: string,
+  assistantMessageID: string,
+  error: Record<string, unknown>,
+) {
+  return {
+    id: `evt-${sessionID}-${assistantMessageID}-failed-${String(error.type)}`,
+    created: Date.now(),
+    type: "session.step.failed",
+    data: { sessionID, assistantMessageID, error },
+  };
+}
+
+// Every failure class the adapter observes becomes one allowlisted
+// `observed-error` record: `session.*.failed` maps to `step`/`execution`/
+// `tool`/`compaction`, a scheduled retry to `retry`. Nothing else from the
+// event may reach the reporter.
+const OBSERVED_CAUSES: ReadonlySet<string> = new Set([
+  "quota",
+  "workspace-quota",
+  "account-needs-auth",
+  "account-invalid-user",
+  "account-invalid-context",
+  "region-restricted",
+  "forbidden",
+  "transport",
+  "timeout",
+  "rate-limit",
+  "provider-error",
+  "auth-unconfirmed",
+  "invalid-error",
+  "unknown",
+]);
+
+const OBSERVED_KEYS: ReadonlySet<string> = new Set([
+  "reason",
+  "source",
+  "cause",
+  "profile",
+]);
+
+// Non-empty, obviously fake canaries for the two leak surfaces: the bearer
+// text inside the error message and the account address. An empty canary would
+// make `includes("")` true for every record, so each one must be a real
+// substring of what is injected below.
+const SENSITIVE_TOKEN = "canary-token-not-a-secret-7f3c";
+const SENSITIVE_EMAIL = "alice@example.com";
+const SENSITIVE_MESSAGE = `rate limited for ${SENSITIVE_EMAIL} token=${SENSITIVE_TOKEN}`;
+
+function observedErrors(adapter: AdapterSession): Array<Record<string, unknown>> {
+  return adapter
+    .events()
+    .filter(
+      (event): event is Record<string, unknown> =>
+        typeof event === "object" &&
+        event !== null &&
+        (event as { reason?: unknown }).reason === "observed-error",
+    );
+}
+
+async function waitForObserved(
+  adapter: AdapterSession,
+  count: number,
+  attempt = 0,
+): Promise<Array<Record<string, unknown>>> {
+  const found = observedErrors(adapter);
+  if (found.length >= count) return found;
+  assert.ok(
+    attempt < 200,
+    `expected ${count} observed-error records, saw ${found.length}`,
+  );
+  await adapter.settle(10);
+  return await waitForObserved(adapter, count, attempt + 1);
+}
+
+// A `provider.auth` failure with no parsed response body: the only way it can
+// rotate is the fresh nested `connection.status.status === 'needs_auth'` read.
+const AUTH_ERROR = { type: "provider.auth", message: "authentication failed" };
+
+const assistantID = (sessionID: string) => `m-${sessionID}`;
+
+/**
+ * Strongly attributed terminal failure: the model request completes, the step
+ * starts and is bound to that request, then the step fails terminally.
+ */
+async function failBoundStep(
+  adapter: AdapterSession,
+  sessionID: string,
+  error: Record<string, unknown>,
+): Promise<void> {
+  await adapter.modelRequest(sessionID);
+  adapter.stream.push(adapterStepStarted(sessionID, assistantID(sessionID)));
+  await adapter.settle(10);
+  adapter.stream.push(
+    adapterStepFailed(sessionID, assistantID(sessionID), error),
+  );
+  await adapter.settle(40);
+}
+
+async function waitForPrompts(
+  adapter: AdapterSession,
+  count: number,
+  attempt = 0,
+): Promise<unknown[]> {
+  if (adapter.prompts.length >= count) return [...adapter.prompts];
+  assert.ok(
+    attempt < 400,
+    `expected ${count} prompt(s), saw ${adapter.prompts.length}`,
+  );
+  await adapter.settle(10);
+  return await waitForPrompts(adapter, count, attempt + 1);
+}
+
+/**
+ * A valid idle-session snapshot whose only turn is the failed assistant step
+ * of `sessionID` after its user message, as the recovery inspection expects.
+ */
+function recoverySessionMock(sessionID: string) {
+  const model = { providerID: "openai", id: "gpt-5" };
+  return {
+    get: {
+      id: sessionID,
+      agent: "build",
+      model,
+      time: { idle: Date.now() },
+    },
+    context: {
+      messages: [
+        { role: "user", id: `u-${sessionID}` },
+        {
+          role: "assistant",
+          id: assistantID(sessionID),
+          agent: "build",
+          model,
+          content: [],
+          finish: "error",
+        },
+      ],
+    },
+  };
+}
+
+describe("adapter dashboard host", () => {
+  test(
+    "hands startDashboard an absolute directory and a host whose view carries a revision",
+    { timeout: 5000 },
+    async () => {
+      await withAdapter({}, async (adapter) => {
+        const captured = requireHost(adapter.captured);
+        assert.ok(
+          isAbsolute(captured.directory),
+          `dashboard directory must be absolute, got ${captured.directory}`,
+        );
+        assert.ok(
+          captured.signal instanceof AbortSignal,
+          "the adapter must pass its own abort signal to the control surface",
+        );
+
+        const view = await captured.host.view();
+        assert.equal(typeof view.revision, "string");
+        assert.ok(view.revision.length > 0, "a view must carry a revision");
+        assert.ok(Array.isArray(view.profiles), "a view must list profiles");
+        assert.equal(
+          typeof view.recoverable,
+          "boolean",
+          "a view must state whether a resume is offered",
+        );
+      });
+    },
+  );
+
+  test(
+    "switch({target, revision, resume:false}) activates exactly once and sends no prompt",
+    { timeout: 5000 },
+    async () => {
+      await withAdapter({}, async (adapter) => {
+        const captured = requireHost(adapter.captured);
+        const view = await captured.host.view();
+
+        const reply = await captured.host.switch({
+          target: 2,
+          revision: view.revision,
+          resume: false,
+        });
+
+        assert.equal(reply.outcome, "activated");
+        assert.equal(reply.recovery, "not-requested");
+        assert.deepEqual(adapter.activated, ["b"]);
+        assert.equal(
+          adapter.prompts.length,
+          0,
+          "a bare switch must send no prompt",
+        );
+        assert.equal(
+          adapter.commands.length,
+          0,
+          "a bare switch must run no command",
+        );
+      });
+    },
+  );
+
+  test(
+    "a reused revision is refused with 'stale' and never activates a second profile",
+    { timeout: 5000 },
+    async () => {
+      await withAdapter({}, async (adapter) => {
+        const captured = requireHost(adapter.captured);
+        const view = await captured.host.view();
+        const first = await captured.host.switch({
+          target: 2,
+          revision: view.revision,
+          resume: false,
+        });
+        assert.equal(first.outcome, "activated");
+
+        const reused = await captured.host.switch({
+          target: 3,
+          revision: view.revision,
+          resume: false,
+        });
+        assert.equal(reused.outcome, "stale");
+        assert.deepEqual(
+          adapter.activated,
+          ["b"],
+          "a consumed revision must not activate again",
+        );
+        assert.equal(adapter.prompts.length, 0);
+
+        const next = await captured.host.view();
+        assert.notEqual(
+          next.revision,
+          view.revision,
+          "a consumed revision must not be reissued by the next view",
+        );
+      });
+    },
+  );
+
+  test(
+    "never activates on a non-step, country, region, network or rate-limited failure",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter({}, async (adapter) => {
+        requireHost(adapter.captured);
+        const denied = [
+          "provider.country-blocked",
+          "provider.region-restricted",
+          "provider.network",
+          "provider.rate-limit",
+          "provider.internal",
+        ];
+        for (const [index, type] of denied.entries()) {
+          const sessionID = `s-deny-${index}`;
+          const messageID = `m-deny-${index}`;
+          await adapter.modelRequest(sessionID);
+          adapter.stream.push(adapterStepStarted(sessionID, messageID));
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, messageID, {
+              type,
+              message: "denied",
+            }),
+          );
+          await adapter.settle(20);
+          assert.deepEqual(adapter.activated, [], `${type} must not activate`);
+        }
+
+        // A quota failure with no terminal step is unattributable: logged only.
+        adapter.stream.push(
+          adapterStepFailed("s-orphan", "m-orphan", {
+            type: "provider.chatgpt-limit",
+            message: "quota exhausted",
+          }),
+        );
+        await adapter.settle(25);
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "a failure outside a tracked step must not activate",
+        );
+
+        assert.ok(
+          adapter.events().length >= denied.length + 1,
+          "every refused failure must still be logged",
+        );
+      });
+    },
+  );
+
+  test(
+    "activates on provider.auth only with the documented corroboration",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter({ nestedStatus: "needs_auth" }, async (adapter) => {
+        requireHost(adapter.captured);
+
+        // A flat auth error with no parsed body code is unconfirmed.
+        await adapter.modelRequest("s-auth-flat");
+        adapter.stream.push(adapterStepStarted("s-auth-flat", "m-auth-flat"));
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed("s-auth-flat", "m-auth-flat", {
+            type: "provider.auth",
+            message: "authentication failed",
+          }),
+        );
+        await adapter.settle(25);
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "provider.auth without a corroborating signal must not activate",
+        );
+
+        // A strict body code is the documented corroboration.
+        await adapter.modelRequest("s-auth-code");
+        adapter.stream.push(adapterStepStarted("s-auth-code", "m-auth-code"));
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed("s-auth-code", "m-auth-code", {
+            type: "provider.auth",
+            message: "authentication failed",
+            response: {
+              body: JSON.stringify({
+                error: { code: "subscription_sharing_invalid_user" },
+              }),
+            },
+          }),
+        );
+        await adapter.settle(50);
+        assert.deepEqual(adapter.activated, ["b"]);
+        assert.equal(adapter.prompts.length, 0);
+      });
+    },
+  );
+
+  test(
+    "logs one sanitized observed-error record for a step, execution, tool and compaction failure and for a scheduled retry",
+    { timeout: 8000 },
+    async () => {
+      const cases = [
+        { event: "session.step.failed", source: "step" },
+        { event: "session.execution.failed", source: "execution" },
+        { event: "session.tool.failed", source: "tool" },
+        { event: "session.compaction.failed", source: "compaction" },
+        { event: "session.retry.scheduled", source: "retry" },
+      ] as const;
+
+      await withAdapter({}, async (adapter) => {
+        requireHost(adapter.captured);
+
+        for (const [index, entry] of cases.entries()) {
+          const sessionID = `s-log-${index}`;
+          const assistantMessageID = `m-log-${index}`;
+          adapter.stream.push({
+            id: `evt-log-${index}`,
+            created: Date.now(),
+            type: entry.event,
+            data: {
+              sessionID,
+              assistantMessageID,
+              attempt: index + 1,
+              error: {
+                type: "provider.rate-limit",
+                message: SENSITIVE_MESSAGE,
+              },
+            },
+          });
+          await adapter.settle(20);
+        }
+
+        const observed = await waitForObserved(adapter, cases.length);
+
+        // Sources are compared as a set: the recording stub is one shared sink
+        // for both reporter factories, so a second sink would duplicate a
+        // record, and duplication is not what this case measures.
+        const sources = [...new Set(observed.map((record) => record.source))];
+        assert.deepEqual(
+          sources.sort(),
+          cases.map((entry) => entry.source).sort(),
+          "each failure class must be logged under its own sanitized source, and no other",
+        );
+        assert.ok(
+          observed.length >= cases.length,
+          `expected at least one record per failure class, saw ${observed.length}`,
+        );
+
+        for (const record of observed) {
+          assert.equal(record.reason, "observed-error");
+          assert.ok(
+            typeof record.cause === "string" &&
+              OBSERVED_CAUSES.has(record.cause),
+            `cause must stay in the documented set, got ${String(record.cause)}`,
+          );
+          for (const key of Object.keys(record)) {
+            assert.ok(
+              OBSERVED_KEYS.has(key),
+              `evidence field ${key} is not allowlisted`,
+            );
+          }
+          if ("profile" in record) {
+            const profile = record.profile;
+            assert.ok(
+              typeof profile === "number" &&
+                Number.isSafeInteger(profile) &&
+                profile > 0,
+              "a reported profile must be a positive number, never a raw credential id",
+            );
+          }
+        }
+
+        const serialized = JSON.stringify(observed);
+        // The message canaries must really sit in the injected error text, and
+        // none may be empty: `includes("")` is always true, which would make
+        // every absence check below vacuous.
+        for (const canary of [SENSITIVE_TOKEN, SENSITIVE_EMAIL]) {
+          assert.ok(
+            canary.length > 0 && SENSITIVE_MESSAGE.includes(canary),
+            `canary ${JSON.stringify(canary)} must be non-empty and present in the injected error text`,
+          );
+        }
+        for (const secret of [
+          SENSITIVE_TOKEN,
+          SENSITIVE_EMAIL,
+          "rate limited",
+          "s-log-",
+          "m-log-",
+          "sessionID",
+          "assistantMessageID",
+          "provider.rate-limit",
+        ]) {
+          assert.ok(secret.length > 0, "no leak canary may be empty");
+          assert.ok(
+            !serialized.includes(secret),
+            `logged evidence must not carry ${JSON.stringify(secret)}`,
+          );
+        }
+
+        assert.equal(
+          adapter.prompts.length,
+          0,
+          "observation must not send a prompt",
+        );
+        assert.equal(
+          adapter.commands.length,
+          0,
+          "observation must not run a command",
+        );
+      });
+    },
+  );
+
+  test(
+    "starts no dashboard when only one of the two flags is set",
+    { timeout: 5000 },
+    async () => {
+      const combinations = [
+        { OPENAI_OAUTH_PATCHES: "1", OPENAI_OAUTH_DASHBOARD: "0" },
+        { OPENAI_OAUTH_PATCHES: "0", OPENAI_OAUTH_DASHBOARD: "1" },
+      ];
+      for (const env of combinations) {
+        await withAdapter({ env }, async (adapter) => {
+          assert.equal(
+            adapter.captured,
+            undefined,
+            `startDashboard must not run for ${JSON.stringify(env)}`,
+          );
+        });
+      }
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Nested `provider.auth` corroboration and explicit switch-and-resume.
+//
+// These are integration regressions over the real adapter (`index.ts`) with
+// the fixture above: the failure is a strongly attributed terminal
+// `provider.auth` step with no response body, and the only corroboration is
+// the inventory's nested `connection.status.status`. Healthy OAuth profiles
+// omit `status` entirely — inventing `connected` makes a connection
+// non-activatable — so the inventory fixture reads the mutable `statuses` map
+// on every call: a status set after the request was made proves the
+// confirmation read is fresh.
+// ---------------------------------------------------------------------------
+
+describe("adapter nested provider.auth corroboration", () => {
+  test(
+    "rotates on a strongly attributed terminal provider.auth when a fresh inventory read finds the matching connection needs_auth",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter(
+        { connectionStatus: {} },
+        async (adapter) => {
+          requireHost(adapter.captured);
+          const sessionID = "s-nested-ok";
+          await adapter.modelRequest(sessionID);
+          adapter.stream.push(
+            adapterStepStarted(sessionID, assistantID(sessionID)),
+          );
+          await adapter.settle(10);
+
+          // Healthy OAuth profiles omit `status` entirely, so the inventory
+          // read while the request was in flight saw no status on any
+          // credential; only the confirmation read after the failure sees
+          // `needs_auth` on the credential the request ran on.
+          adapter.statuses.a = "needs_auth";
+          adapter.stream.push(
+            adapterStepFailed(sessionID, assistantID(sessionID), AUTH_ERROR),
+          );
+          await adapter.settle(80);
+
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "a fresh nested needs_auth on the matching credential must rotate to the next profile",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "does not rotate when the fresh nested needs_auth belongs to another credential",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter(
+        { connectionStatus: { b: "needs_auth" } },
+        async (adapter) => {
+          requireHost(adapter.captured);
+          await failBoundStep(adapter, "s-nested-other", AUTH_ERROR);
+
+          assert.deepEqual(
+            adapter.activated,
+            [],
+            "a needs_auth status on a different connection must not corroborate the observed credential",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "does not rotate on a stale epoch even when the fresh nested status is needs_auth",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter(
+        { connectionStatus: {} },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          const sessionID = "s-stale-epoch";
+          await adapter.modelRequest(sessionID);
+          adapter.stream.push(
+            adapterStepStarted(sessionID, assistantID(sessionID)),
+          );
+          await adapter.settle(10);
+
+          // A bare manual switch advances the shared epoch without touching
+          // the tracked session, so the in-flight step is now from an old one.
+          const view = await captured.host.view();
+          const activeProfile = view.profiles.find(
+            (profile) => profile.number === 1,
+          );
+          assert.ok(activeProfile, "profile #1 must be listed in the view");
+          assert.equal(
+            activeProfile.selectable,
+            false,
+            "the active profile #1 must not be offered as a switch target",
+          );
+          assert.equal(
+            view.data.active,
+            1,
+            "the view must report profile #1 as active before the manual switch",
+          );
+          const targetProfile = view.profiles.find(
+            (profile) => profile.number === 2,
+          );
+          assert.ok(targetProfile, "profile #2 must be listed in the view");
+          assert.equal(
+            targetProfile.selectable,
+            true,
+            "profile #2 must be selectable before the manual switch",
+          );
+          const switched = await captured.host.switch({
+            target: 2,
+            revision: view.revision,
+            resume: false,
+          });
+          assert.equal(switched.outcome, "activated");
+
+          adapter.statuses.a = "needs_auth";
+          adapter.stream.push(
+            adapterStepFailed(sessionID, assistantID(sessionID), AUTH_ERROR),
+          );
+          await adapter.settle(80);
+
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "a failure observed before the epoch advanced must not rotate again",
+          );
+          assert.ok(
+            adapter
+              .events()
+              .some(
+                (event) =>
+                  typeof event === "object" &&
+                  event !== null &&
+                  (event as { reason?: unknown }).reason ===
+                    "unmatched-epoch",
+              ),
+            "the stale failure must be logged as unmatched-epoch",
+          );
+        },
+      );
+    },
+  );
+});
+
+describe("adapter switch-and-resume binding", () => {
+  test(
+    "resume:true is refused when the displayed interruption is gone",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter({}, async (adapter) => {
+        const captured = requireHost(adapter.captured);
+        const sessionID = "s-resume-absent";
+        await failBoundStep(adapter, sessionID, AUTH_ERROR);
+        const view = await captured.host.view();
+        assert.equal(
+          view.recoverable,
+          true,
+          "the single failed turn must be offered for resume",
+        );
+
+        // New user activity in the same session cancels the pending turn.
+        await adapter.modelRequest(sessionID);
+
+        const reply = await captured.host.switch({
+          target: 2,
+          revision: view.revision,
+          resume: true,
+        });
+        await adapter.settle(800);
+
+        assert.equal(
+          reply.recovery,
+          "ineligible",
+          "resume must be refused when no displayed interruption is pending",
+        );
+        assert.equal(
+          adapter.prompts.length,
+          0,
+          "a refused resume must send no recovery message",
+        );
+      });
+    },
+  );
+
+  test(
+    "resume:true never substitutes a new interruption for the displayed one",
+    { timeout: 8000 },
+    async () => {
+      const replacementID = "s-resume-replacement";
+      await withAdapter(
+        {
+          sessionMock: (id) =>
+            id === replacementID ? recoverySessionMock(id) : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          const shownID = "s-resume-shown";
+          await failBoundStep(adapter, shownID, AUTH_ERROR);
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the single failed turn must be offered for resume",
+          );
+
+          // The displayed turn is cancelled, then a different turn fails.
+          // Its inspection mock is valid, so a substitution would really
+          // schedule its recovery message.
+          await adapter.modelRequest(shownID);
+          await failBoundStep(adapter, replacementID, AUTH_ERROR);
+
+          const reply = await captured.host.switch({
+            target: 2,
+            revision: view.revision,
+            resume: true,
+          });
+          await adapter.settle(800);
+
+          assert.equal(
+            reply.recovery,
+            "ineligible",
+            "resume must not pick the replacement interruption in place of the displayed one",
+          );
+          assert.equal(
+            adapter.prompts.length,
+            0,
+            "the replacement turn must not receive the displayed turn's recovery message",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "resume:true schedules the fixed recovery message once for the displayed chat interruption",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-resume-ok";
+      await withAdapter(
+        { sessionMock: (id) => (id === sessionID ? recoverySessionMock(id) : undefined) },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, AUTH_ERROR);
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the single failed turn must be offered for resume",
+          );
+
+          const reply = await captured.host.switch({
+            target: 2,
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(reply.outcome, "activated");
+          assert.equal(
+            reply.recovery,
+            "scheduled",
+            "an eligible displayed interruption must be scheduled for resume",
+          );
+
+          const prompts = await waitForPrompts(adapter, 1);
+          await adapter.settle(700);
+          assert.equal(
+            adapter.prompts.length,
+            1,
+            "the recovery message must be sent exactly once",
+          );
+          const prompt = prompts[0] as Record<string, unknown>;
+          assert.equal(prompt.sessionID, sessionID);
+          assert.equal(prompt.text, RECOVERY_TEXT);
+          assert.deepEqual(prompt.metadata, { openaiOAuthRecovery: 1 });
+          assert.equal(prompt.delivery, "queue");
+        },
+      );
+    },
+  );
+});

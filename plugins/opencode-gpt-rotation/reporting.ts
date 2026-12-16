@@ -15,6 +15,7 @@ import {
 import { execFile } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
+import type { FailureCause, FailureSource } from './failure.ts'
 import type { RotationResult } from './policy.ts'
 
 export type RecoveryReason =
@@ -46,6 +47,17 @@ export type RecoveryEvidence = { reason: 'recovery'; code: RecoveryReason }
 export type Evidence =
   | { reason: 'quota'; result: RotationResult }
   | RecoveryEvidence
+  | {
+      reason: 'observed-error'
+      source: FailureSource
+      cause: FailureCause
+      profile?: number
+    }
+  | {
+      reason: 'rotation-exhausted'
+      profiles: number
+      category: 'quota' | 'account' | 'mixed'
+    }
   | {
       reason:
         | 'retired'
@@ -126,7 +138,48 @@ const RECOVERY_REASONS: ReadonlySet<string> = new Set([
   'goal-error',
 ])
 
+// Record keys keep the allowlist exhaustive at compile time.
+const SOURCE_NAMES: Readonly<Record<FailureSource, true>> = {
+  step: true,
+  execution: true,
+  tool: true,
+  compaction: true,
+  retry: true,
+}
+
+const CAUSE_NAMES: Readonly<Record<FailureCause, true>> = {
+  quota: true,
+  'workspace-quota': true,
+  'account-needs-auth': true,
+  'account-invalid-user': true,
+  'account-invalid-context': true,
+  'region-restricted': true,
+  forbidden: true,
+  transport: true,
+  timeout: true,
+  'rate-limit': true,
+  'provider-error': true,
+  'auth-unconfirmed': true,
+  'invalid-error': true,
+  unknown: true,
+}
+
+const CATEGORY_NAMES: Readonly<
+  Record<'quota' | 'account' | 'mixed', true>
+> = {
+  quota: true,
+  account: true,
+  mixed: true,
+}
+
+const FAILURE_SOURCES: ReadonlySet<string> = new Set(Object.keys(SOURCE_NAMES))
+const FAILURE_CAUSES: ReadonlySet<string> = new Set(Object.keys(CAUSE_NAMES))
+const EXHAUSTION_CATEGORIES: ReadonlySet<string> = new Set(
+  Object.keys(CATEGORY_NAMES),
+)
+
 const MAX_LOG_BYTES = 256 * 1024
+const MAX_PROFILE_ORDINAL = 1_000_000
 const LOG_FILE = 'rotation.log'
 const BACKUP_FILE = 'rotation.log.1'
 const DIRECTORY_MODE = 0o700
@@ -244,6 +297,45 @@ function snapshotEvidence(event: unknown, at: number): EvidenceSnapshot {
     }
 
     return { line: `${stamp} recovery reason=${code}` }
+  }
+
+  if (reason === 'observed-error') {
+    const source = (event as { source?: unknown }).source
+    const cause = (event as { cause?: unknown }).cause
+    if (typeof source !== 'string' || !FAILURE_SOURCES.has(source)) {
+      throw new TypeError('Invalid error source')
+    }
+    if (typeof cause !== 'string' || !FAILURE_CAUSES.has(cause)) {
+      throw new TypeError('Invalid error cause')
+    }
+
+    const profile = (event as { profile?: unknown }).profile
+    if (profile === undefined) {
+      return { line: `${stamp} error observed source=${source} cause=${cause}` }
+    }
+    if (
+      !isPositiveOrdinal(profile) ||
+      profile > MAX_PROFILE_ORDINAL
+    ) {
+      throw new TypeError('Invalid error profile')
+    }
+    return {
+      line: `${stamp} error observed source=${source} cause=${cause} profile=#${profile}`,
+    }
+  }
+
+  if (reason === 'rotation-exhausted') {
+    const profiles = (event as { profiles?: unknown }).profiles
+    const category = (event as { category?: unknown }).category
+    if (!isPositiveOrdinal(profiles) || profiles > MAX_PROFILE_ORDINAL) {
+      throw new TypeError('Invalid exhaustion profiles')
+    }
+    if (typeof category !== 'string' || !EXHAUSTION_CATEGORIES.has(category)) {
+      throw new TypeError('Invalid exhaustion category')
+    }
+    return {
+      line: `${stamp} rotation exhausted profiles=${profiles} category=${category}`,
+    }
   }
 
   if (typeof reason === 'string' && SUPPRESSED_REASONS.has(reason)) {

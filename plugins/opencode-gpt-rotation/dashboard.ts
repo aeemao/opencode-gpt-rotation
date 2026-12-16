@@ -1,11 +1,24 @@
 /**
  * Self-contained Russian dashboard for opencode-gpt-rotation usage.
  *
- * Pure presentation: every interpolated value is a validated number formatted
- * here or a fixed label. No scripts, links, remote resources or user data are
- * emitted. The page reloads itself locally every 10 seconds via meta refresh.
+ * Pure presentation: every interpolated value is a validated number, a bounded
+ * enum member mapped to a fixed Russian label, or that label itself. No
+ * scripts, remote resources, credentials or connection labels are emitted, and
+ * pagination is plain fragment navigation so the page stays scriptless.
+ *
+ * The page reloads itself locally every 10 seconds via meta refresh.
  */
+import type {
+  ErrorEntry,
+  ExhaustionEntry,
+  HistoryEntry,
+} from './dashboard-history.ts'
 import type { DashboardData } from './usage.ts'
+
+export type DashboardOptions = {
+  history?: readonly HistoryEntry[]
+  liveAvailable?: boolean
+}
 
 type TokenCounts = {
   input: number | null
@@ -43,8 +56,110 @@ const MAX_TIMESTAMP = 253_402_300_799_999
 
 const SWITCH_LABELS: Readonly<Record<SwitchKind, string>> = {
   manual: 'Вручную',
-  auto: 'Автоматически — лимит',
+  auto: 'Автоматически — сбой',
   unknown: 'Источник не определён',
+}
+
+const PROFILE_PAGE_SIZE = 8
+const LOG_PAGE_SIZE = 10
+const MAX_SOURCES_PER_ENTRY = 5
+
+/** Closed failure causes, taken from the shared history entry contract. */
+type ErrorCause = ErrorEntry['cause']
+type ErrorSource = ErrorEntry['sources'][number]
+type ErrorOutcome = ErrorEntry['disposition']
+type ExhaustionReason = ExhaustionEntry['reason']
+
+type BadgeTone = 'ok' | 'warn' | 'danger' | 'unknown'
+
+type SwitchLogEntry = {
+  entry: 'switch'
+  at: number
+  from: number | null
+  to: number | null
+  change: SwitchKind
+}
+
+type ErrorLogEntry = {
+  entry: 'error'
+  at: number
+  profile: number | null
+  cause: ErrorCause
+  sources: readonly ErrorSource[]
+  outcome: ErrorOutcome
+}
+
+type ExhaustionLogEntry = {
+  entry: 'exhausted'
+  at: number
+  profiles: number
+  reason: ExhaustionReason
+}
+
+type LogEntry = SwitchLogEntry | ErrorLogEntry | ExhaustionLogEntry
+
+const CAUSE_LABELS: Readonly<Record<ErrorCause, string>> = {
+  quota: 'Лимит ChatGPT',
+  'workspace-quota': 'Лимит рабочего пространства',
+  'account-needs-auth': 'Требуется вход в аккаунт',
+  'account-invalid-user': 'Недопустимый пользователь',
+  'account-invalid-context': 'Недопустимый контекст входа',
+  'region-restricted': 'Ограничение по стране или региону',
+  forbidden: 'Доступ запрещён (403)',
+  transport: 'Сетевой сбой',
+  timeout: 'Тайм-аут',
+  'rate-limit': 'Общий лимит запросов (429)',
+  'provider-error': 'Ошибка провайдера',
+  'auth-unconfirmed': 'Вход без подтверждения',
+  'invalid-error': 'Некорректная ошибка в ответе',
+  unknown: 'Неизвестная причина',
+}
+
+const CAUSE_TONES: Readonly<Record<ErrorCause, BadgeTone>> = {
+  quota: 'warn',
+  'workspace-quota': 'warn',
+  'account-needs-auth': 'warn',
+  'account-invalid-user': 'warn',
+  'account-invalid-context': 'warn',
+  'region-restricted': 'danger',
+  forbidden: 'danger',
+  transport: 'unknown',
+  timeout: 'unknown',
+  'rate-limit': 'unknown',
+  'provider-error': 'unknown',
+  'auth-unconfirmed': 'unknown',
+  'invalid-error': 'unknown',
+  unknown: 'unknown',
+}
+
+const SOURCE_LABELS: Readonly<Record<ErrorSource, string>> = {
+  step: 'шаг',
+  execution: 'выполнение',
+  tool: 'инструмент',
+  compaction: 'уплотнение',
+  retry: 'повтор',
+}
+
+const OUTCOME_LABELS: Readonly<Record<ErrorOutcome, string>> = {
+  observed: 'Наблюдение',
+  stopped: 'Ротация остановлена',
+  suppressed: 'Подавлено',
+  switched: 'Переключено',
+  'activation-failed': 'Активация не удалась',
+}
+
+const OUTCOME_TONES: Readonly<Record<ErrorOutcome, BadgeTone>> = {
+  observed: 'unknown',
+  stopped: 'danger',
+  suppressed: 'unknown',
+  switched: 'ok',
+  'activation-failed': 'danger',
+}
+
+const EXHAUSTION_LABELS: Readonly<Record<ExhaustionReason, string>> = {
+  quota: 'Лимиты профилей',
+  account: 'Недоступность аккаунтов',
+  mixed: 'Лимиты и аккаунты',
 }
 
 const TOKEN_FIELDS: readonly {
@@ -596,6 +711,138 @@ h1 {
   line-height: 1.35;
 }
 .pill--empty { color: var(--faint); font-weight: 600; }
+.frags { position: relative; }
+.frag { display: none; }
+.frag--default { display: block; }
+.frag:target { display: block; }
+.frags:has(.frag:target) .frag--default:not(:target) { display: none; }
+.frag__caption {
+  margin-bottom: 8px;
+  color: var(--faint);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.pager__link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+}
+.pager__link:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+.alert {
+  margin-top: 12px;
+  padding: 13px 16px;
+  border: 1px solid var(--danger);
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+}
+.alert__title {
+  color: var(--danger);
+  font-size: 0.95rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+.alert__text {
+  margin-top: 3px;
+  color: var(--text);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+.badge--ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: transparent;
+}
+.badge--warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+.badge--danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+.switch--log { align-items: baseline; }
+.switch--alert {
+  background: var(--danger-soft);
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+.switch__detail {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 10px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.switch__sources { font-weight: 500; overflow-wrap: anywhere; }
+.switch__outcome {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+.hero__meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--surface);
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1.2;
+  text-decoration: none;
+  box-shadow: var(--shadow);
+}
+.launch:hover {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
 .footer {
   margin-top: 30px;
   padding-top: 16px;
@@ -621,6 +868,9 @@ h1 {
   .token:last-child { grid-column: 1 / -1; }
   .switch { padding: 11px 13px; }
   .switch__route { flex-basis: 100%; margin-left: 0; }
+  .switch__detail { flex-basis: 100%; }
+  .switch__outcome { flex-basis: 100%; margin-left: 0; }
+  .pager { font-size: 0.78rem; }
 }
 `
 
@@ -873,7 +1123,199 @@ function renderSwitch(item: SwitchView): string {
   </li>`
 }
 
-export function renderDashboard(data: DashboardData): string {
+function lookupLabel<T extends string>(
+  labels: Readonly<Record<T, string>>,
+  value: string,
+): string | null {
+  return Object.prototype.hasOwnProperty.call(labels, value)
+    ? labels[value as T]
+    : null
+}
+
+function normalizeHistoryEntry(raw: unknown): LogEntry | null {
+  if (!isRecord(raw)) return null
+  const at = asTimestamp(raw.at)
+  if (at === null) return null
+
+  if (raw.kind === 'exhausted') {
+    const profiles = asPositiveInteger(raw.profiles)
+    const reason =
+      typeof raw.reason === 'string'
+        ? lookupLabel(EXHAUSTION_LABELS, raw.reason)
+        : null
+    if (profiles === null || reason === null) return null
+    return {
+      entry: 'exhausted',
+      at,
+      profiles,
+      reason: raw.reason as ExhaustionReason,
+    }
+  }
+
+  if (raw.kind !== 'error') return null
+  const cause =
+    typeof raw.cause === 'string' ? lookupLabel(CAUSE_LABELS, raw.cause) : null
+  const outcome =
+    typeof raw.disposition === 'string'
+      ? lookupLabel(OUTCOME_LABELS, raw.disposition)
+      : null
+  if (cause === null || outcome === null) return null
+
+  const rawSources: readonly unknown[] = Array.isArray(raw.sources)
+    ? raw.sources
+    : []
+  const sources: ErrorSource[] = []
+  for (const candidate of rawSources) {
+    if (sources.length >= MAX_SOURCES_PER_ENTRY) break
+    if (typeof candidate !== 'string') continue
+    if (lookupLabel(SOURCE_LABELS, candidate) === null) continue
+    const source = candidate as ErrorSource
+    if (sources.includes(source)) continue
+    sources.push(source)
+  }
+  if (sources.length === 0) return null
+
+  const profile = asPositiveInteger(raw.profile)
+  if (profile === null && raw.profile !== null) return null
+
+  return {
+    entry: 'error',
+    at,
+    profile,
+    cause: raw.cause as ErrorCause,
+    sources,
+    outcome: raw.disposition as ErrorOutcome,
+  }
+}
+
+function paginate<T>(
+  items: readonly T[],
+  size: number,
+): readonly (readonly T[])[] {
+  const pages: T[][] = []
+  for (let start = 0; start < items.length; start += size) {
+    pages.push(items.slice(start, start + size))
+  }
+  return pages
+}
+
+/**
+ * Static pagination without scripts: every page is a fragment and CSS shows the
+ * targeted one, falling back to the first page. A single page renders without
+ * a pager so the default layout is unchanged.
+ */
+function renderPaged(
+  idPrefix: string,
+  navLabel: string,
+  pages: readonly string[],
+): string {
+  const total = pages.length
+  if (total === 0) return ''
+
+  const fragments = pages
+    .map((inner, index) => {
+      const isDefault = index === 0
+      const caption =
+        total > 1
+          ? `\n        <p class="frag__caption">Страница ${index + 1} из ${total}</p>`
+          : ''
+      return `<div class="frag${isDefault ? ' frag--default' : ''}" id="${idPrefix}-page-${index + 1}">${caption}
+${inner}
+      </div>`
+    })
+    .join('\n')
+
+  if (total === 1) {
+    return `<div class="frags">
+${fragments}
+      </div>`
+  }
+
+  const links = pages
+    .map(
+      (_, index) =>
+        `        <a class="pager__link" href="#${idPrefix}-page-${index + 1}" aria-label="Страница ${index + 1} из ${total}">${index + 1}</a>`,
+    )
+    .join('\n')
+
+  return `<div class="frags">
+${fragments}
+      </div>
+      <nav class="pager" aria-label="${navLabel}">
+        <span class="pager__label">Страница</span>
+${links}
+        <span class="pager__count">из ${total}</span>
+      </nav>`
+}
+
+function renderErrorRow(item: ErrorLogEntry): string {
+  const profilePill =
+    item.profile === null
+      ? '<span class="sr-only">профиль не определён</span><span class="pill pill--empty" aria-hidden="true">—</span>'
+      : `<span class="pill" aria-hidden="true">#${item.profile}</span>`
+  const sources = item.sources.map((source) => SOURCE_LABELS[source]).join(', ')
+
+  return `<li class="switch switch--log">
+    <time class="switch__time" datetime="${new Date(
+      item.at,
+    ).toISOString()}">${formatDate(item.at)}</time>
+    <span class="switch__kind"><span class="badge badge--${
+      CAUSE_TONES[item.cause]
+    }">${CAUSE_LABELS[item.cause]}</span></span>
+    <span class="switch__detail">${profilePill}<span class="switch__sources">Источники: ${sources}</span></span>
+    <span class="switch__outcome"><span class="sr-only">Исход: </span><span class="badge badge--${
+      OUTCOME_TONES[item.outcome]
+    }">${OUTCOME_LABELS[item.outcome]}</span></span>
+  </li>`
+}
+
+function renderExhaustedRow(item: ExhaustionLogEntry): string {
+  return `<li class="switch switch--log switch--alert">
+    <time class="switch__time" datetime="${new Date(
+      item.at,
+    ).toISOString()}">${formatDate(item.at)}</time>
+    <span class="switch__kind"><span class="badge badge--danger">Все профили исчерпаны</span></span>
+    <span class="switch__detail">
+      <span class="switch__sources">Причина: ${EXHAUSTION_LABELS[
+        item.reason
+      ].toLowerCase()}</span>
+      <span class="switch__sources">Затронуто профилей: ${item.profiles}</span>
+    </span>
+    <span class="switch__outcome"><span class="badge badge--danger">Ротация остановлена</span></span>
+  </li>`
+}
+
+function renderLogRow(item: LogEntry): string {
+  if (item.entry === 'switch') {
+    return renderSwitch({
+      at: item.at,
+      from: item.from,
+      to: item.to,
+      kind: item.change,
+      order: 0,
+    })
+  }
+  if (item.entry === 'exhausted') return renderExhaustedRow(item)
+  return renderErrorRow(item)
+}
+
+function renderExhaustionAlert(item: ExhaustionLogEntry): string {
+  return `<div class="alert" role="note">
+        <p class="alert__title">Все профили исчерпаны</p>
+        <p class="alert__text">Последнее событие: ${formatDate(
+          item.at,
+        )}. Причина: ${EXHAUSTION_LABELS[
+    item.reason
+  ].toLowerCase()}. Затронуто профилей: ${
+    item.profiles
+  }. Пока хотя бы один профиль не восстановится, переключение невозможно.</p>
+      </div>`
+}
+
+export function renderDashboard(
+  data: DashboardData,
+  options?: DashboardOptions,
+): string {
   const raw: unknown = data
   const source: Record<string, unknown> = isRecord(raw) ? raw : {}
   const rawProfiles: readonly unknown[] = Array.isArray(source.profiles)
@@ -891,6 +1333,37 @@ export function renderDashboard(data: DashboardData): string {
     .filter((item): item is SwitchView => item !== null)
     .sort((a, b) => b.at - a.at || a.order - b.order)
 
+  const liveAvailable = options?.liveAvailable === true
+  const optionHistory: readonly unknown[] =
+    options !== undefined && Array.isArray(options.history)
+      ? options.history
+      : []
+  const historyEntries = optionHistory
+    .map((item) => normalizeHistoryEntry(item))
+    .filter((item): item is LogEntry => item !== null)
+
+  const logEntries: LogEntry[] = [
+    ...switches.map(
+      (item): LogEntry => ({
+        entry: 'switch',
+        at: item.at,
+        from: item.from,
+        to: item.to,
+        change: item.kind,
+      }),
+    ),
+    ...historyEntries,
+  ]
+  // Array.prototype.sort is stable, so equal timestamps keep their source order
+  // and the newest-first journal is deterministic across renders.
+  logEntries.sort((a, b) => b.at - a.at)
+
+  const newest = logEntries[0]
+  const alertMarkup =
+    newest !== undefined && newest.entry === 'exhausted'
+      ? renderExhaustionAlert(newest)
+      : ''
+
   const startedAt = readTime(source.startedAt)
   const updatedAt = readTime(source.updatedAt)
   const active = asPositiveInteger(source.active)
@@ -904,29 +1377,45 @@ export function renderDashboard(data: DashboardData): string {
       : 'В списке профилей не найден'
   }
 
+  const profilePages = paginate(profiles, PROFILE_PAGE_SIZE)
   const profilesMarkup =
-    profiles.length === 0
+    profilePages.length === 0
       ? `<div class="empty">
         <p class="empty__title">Профилей пока нет</p>
         <p class="empty__text">Сводка появится, когда события OpenCode будут привязаны к профилям OpenAI OAuth.</p>
       </div>`
-      : `<div class="profiles">
-${profiles
-  .map((profile, index) => renderProfileCard(profile, index, active))
+      : renderPaged(
+          'profiles',
+          'Страницы профилей',
+          profilePages.map(
+            (page, pageIndex) => `<div class="profiles">
+${page
+  .map((profile, index) =>
+    renderProfileCard(profile, pageIndex * PROFILE_PAGE_SIZE + index, active),
+  )
   .join('\n')}
-      </div>`
+        </div>`,
+          ),
+        )
 
-  const switchesMarkup =
-    switches.length === 0
+  const logPages = paginate(logEntries, LOG_PAGE_SIZE)
+  const logMarkup =
+    logPages.length === 0
       ? `<div class="empty">
-        <p class="empty__title">Переключений пока не было</p>
-        <p class="empty__text">Здесь появится история ручных и автоматических переключений профилей.</p>
+        <p class="empty__title">Событий пока нет</p>
+        <p class="empty__text">Здесь появятся переключения, ошибки и оповещения об исчерпании профилей.</p>
       </div>`
-      : `<div class="switch-panel">
-      <ol class="switch-list">
-${switches.map((item) => renderSwitch(item)).join('\n')}
-      </ol>
-    </div>`
+      : renderPaged(
+          'log',
+          'Страницы журнала',
+          logPages.map(
+            (page) => `<div class="switch-panel">
+        <ol class="switch-list">
+${page.map((item) => renderLogRow(item)).join('\n')}
+        </ol>
+      </div>`,
+          ),
+        )
 
   return `<!doctype html>
 <html lang="ru">
@@ -947,7 +1436,13 @@ ${switches.map((item) => renderSwitch(item)).join('\n')}
         <h1>Расход и переключения</h1>
         <p class="lede">Компактная сводка по профилям: запросы, ошибки, токены и история смены активного профиля.</p>
       </div>
-      <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>
+      <div class="hero__meta">
+        <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>${
+          liveAvailable
+            ? `\n        <a class="launch" href="dashboard-launch.html">Открыть панель управления</a>`
+            : ''
+        }
+      </div>
     </header>
     <main>
       <section class="summary" aria-label="Ключевые показатели">
@@ -983,7 +1478,7 @@ ${switches.map((item) => renderSwitch(item)).join('\n')}
           <dt class="timeline__label">Обновлено</dt>
           <dd class="timeline__value">${timeMarkup(updatedAt, 'Нет данных')}</dd>
         </div>
-      </dl>
+      </dl>${alertMarkup === '' ? '' : `\n      ${alertMarkup}`}
       <section class="section" aria-labelledby="profiles-title">
         <div class="section__head">
           <h2 class="section__title" id="profiles-title">Профили</h2>
@@ -993,15 +1488,19 @@ ${switches.map((item) => renderSwitch(item)).join('\n')}
       </section>
       <section class="section" aria-labelledby="switches-title">
         <div class="section__head">
-          <h2 class="section__title" id="switches-title">История переключений</h2>
-          <p class="section__note">Сначала новые</p>
+          <h2 class="section__title" id="switches-title">Журнал событий</h2>
+          <p class="section__note">Переключения, ошибки и оповещения — сначала новые</p>
         </div>
-        ${switchesMarkup}
+        ${logMarkup}
       </section>
     </main>
     <footer class="footer">
       <p class="disclaimer">Оценка по событиям OpenCode, не данные биллинга.</p>
-      <p class="footer__note">Страница локальная: без JavaScript, ссылок и внешних ресурсов. Обновляется каждые 10 секунд, даты — по местному времени.</p>
+      <p class="footer__note">Страница локальная: без JavaScript и внешних ресурсов. Обновляется каждые 10 секунд, даты — по местному времени.${
+        liveAvailable
+          ? ' Ссылка выше открывает панель управления на этом компьютере.'
+          : ''
+      }</p>
     </footer>
   </div>
 </body>

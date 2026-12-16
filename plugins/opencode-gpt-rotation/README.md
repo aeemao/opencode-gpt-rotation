@@ -1,6 +1,6 @@
 # opencode-gpt-rotation
 
-OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request fails with an explicit quota error, then continues the interrupted turn in the same session.
+OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request fails with an explicit quota error or a confirmed account failure, then continues the interrupted turn in the same session. A private loopback dashboard adds manual switching and live status; an offline HTML page reports usage and failures.
 
 - Plugin id: `opencode-gpt-rotation`.
 - Built against OpenCode V2 internal APIs and events. Other versions are unverified.
@@ -43,52 +43,73 @@ The `OpenCodeRotation` data directory is shared by both versions and is not dele
 
 ## Behaviour
 
-- **Quota only.** Rotation starts only on an exact, attributed error code on provider `openai`: `provider.chatgpt-limit` or `provider.chatgpt-workspace-limit`. Generic `429`, rate-limit, timeout and network errors are not quota and never rotate.
+- **Exact triggers.** Rotation starts only on provider `openai`: an exact error type `provider.chatgpt-limit` or `provider.chatgpt-workspace-limit`, or an account failure corroborated as described below.
+- **Account corroboration.** `provider.auth` alone never rotates. It qualifies only with the same credential confirmed, by a nested `connection.status.status === 'needs_auth'` read from a fresh inventory, or by a strict JSON code in `response.body` at `code` or `error.code` equal to exactly `subscription_sharing_invalid_user` or `chatpass_v2_invalid_authorization_context`. Near matches — trimmed, cased, prefixed or truncated codes — do not qualify.
+- **Always stop.** HTTP `403`, country/region blocks, network failures, timeouts, generic `429` or rate-limit codes and unknown payload shapes are logged and never rotate, even when another signal on the same failure would qualify.
 - **Attribution required.** The error must belong to a specific tracked request and session. Ambiguous, unmatched, duplicated or unattributed events suppress rotation rather than guess (fail closed).
 - **Fixed exclusion.** A profile that hit quota is excluded for 30 minutes (`1_800_000` ms). The window is not configurable, is not extended by repeated failures inside it (the earliest expiry wins), and is not persisted across restarts.
 - **Reset on verified success.** A verified successful activation of a profile clears that profile's exclusion and failure state.
 - **Deterministic order.** Numbered profiles `#N` from `usage.json` (where it is written) are visited first in ascending order, remaining profiles after them ordered by id. Traversal is circular, starts strictly after the current profile and skips excluded profiles.
 - **Continuation.** After a verified switch the interrupted work is resumed in the same session: `/goal resume` when the failure paused a goal, otherwise one recovery message inside the same session, admitted only within the opt-in `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window of the failure. Default `5000` ms; the value is capped at `30000` ms, so a larger setting is clamped.
-- **Persistence is automatic and separate.** On supported systems `rotation.log`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
+- **No unsolicited prompt.** The plugin never prompts, opens a dialog or asks for confirmation. A manual Switch in the dashboard switches profile only; it starts no prompt. Switch and resume continues work in exactly two cases: a unique fresh interruption whose Goal is paused for failure, or a deterministic chat — a root session with no fork at the interrupted assistant message.
+- **Persistence is automatic and separate.** On supported systems `rotation.log`, `error-history.json`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
 - **Deliberately absent:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions and exponential backoff.
 
 ## Options
 
-All options are optional environment variables, read on each call, so a plugin reload applies a change.
+All options are optional environment variables. The continuation and classification settings are read on each call, so a plugin reload applies a change; the two enable flags are read when the plugin starts.
 
 | Variable | Type | Default | Effect |
 |---|---|---|---|
-| `OPENAI_OAUTH_PATCHES` | boolean-ish | off | Master switch for the local patches. `0` or `false` (case-insensitive, trimmed) disables them; any other non-empty value enables. |
+| `OPENAI_OAUTH_PATCHES` | exact raw `1` | off | Master switch for the local patches. Enabled only when the raw value is exactly `1`; no trimming and no case folding, so ` 1`, `1 `, `true`, `01` and every other value leave the patches off. Unset or empty is also off. |
+| `OPENAI_OAUTH_DASHBOARD` | exact raw `1` | off | Starts the private loopback dashboard. Enabled only when its raw value is exactly `1` **and** `OPENAI_OAUTH_PATCHES` is exactly `1`; `true`, padded or quoted values and every other value leave it off and nothing listens. |
 | `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | positive integer, milliseconds | `5000`, opt-in | Window after a quota failure in which the continuation message is admitted. Capped at `30000`; larger values are clamped. Empty, non-numeric or non-positive falls back to the default. |
 | `OPENAI_OAUTH_SYNTHETIC_USER` | boolean-ish | off | Treats synthetic `<background-result …>` messages as user input, so they close the current turn. Only meaningful with `OPENAI_OAUTH_PATCHES` enabled. |
 
-Example — enable the patches with a 10 s continuation window:
+Example — enable the patches, the dashboard and a 10 s continuation window:
 
 ```bash
 export OPENAI_OAUTH_PATCHES=1
+export OPENAI_OAUTH_DASHBOARD=1
 export OPENAI_OAUTH_RECOVERY_TIMEOUT_MS=10000
 export OPENAI_OAUTH_SYNTHETIC_USER=1
 ```
 
+`OPENAI_OAUTH_PATCHES` and `OPENAI_OAUTH_DASHBOARD` are compared raw and are read when the plugin starts, so export both as exactly `1` **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted value is treated as off. The continuation and classification options are read per call.
+
+## Dashboard
+
+The dashboard is opt-in: it exists only when `OPENAI_OAUTH_DASHBOARD` and `OPENAI_OAUTH_PATCHES` are both present as exactly `1` (raw, untrimmed), with both read before startup. Otherwise nothing listens and the pages below are not produced.
+
+- **Loopback only.** The listener binds IPv4 `127.0.0.1`; it is not reachable from another host or interface.
+- **Authenticated.** Every request carries a token; unauthenticated requests are rejected. The page shows no tokens, credentials or raw credential ids — only runtime-derived connection labels, kept in memory and never persisted.
+- **Opening it.** The plugin writes a private `dashboard-launch.html` into the `OpenCodeRotation` directory. Open that file in a browser; it carries a one-use link.
+- **The link is sensitive.** The link is valid for 60 seconds and only once. Anyone holding it can act on the dashboard while it is valid, so do not copy or share the file. When the link expires or has been used, reopen `dashboard-launch.html` to obtain a fresh one.
+- **Session lifetime.** An authenticated session is idle for 15 minutes and then ends. The dashboard's own idle clock restarts only when the listener starts, on a successful bootstrap and on an authenticated Switch; read polling does not touch it. After 15 idle minutes the listener closes and the plugin removes `dashboard-launch.html`, so the dashboard is gone rather than suspended. Run a plugin reload (`/reload`) to start a new listener and get a fresh launcher; reopening the old file does nothing once it is gone.
+- **Manual switching.** Switch activates another already-connected profile and nothing else — it starts no prompt. Switch and resume activates the profile and continues the interrupted turn, but only for a unique eligible interruption; otherwise it behaves like Switch. The eligibility conditions are the ones in [Behaviour](#behaviour).
+- **Read-only views.** The dashboard shows live status and the log and error views described under [Data and reporting](#data-and-reporting); those views change nothing.
+
 ## Data and reporting
 
-Local reporting is automatic, not configurable, and is **off on Windows** and on any host where the required POSIX protections are unavailable — owner-only permissions, no-follow opens and atomic temp-plus-rename writes. Where those protections cannot be guaranteed, nothing is written: `rotation.log`, `usage.json` and `usage.html` do not exist. Rotation, exclusions, continuation and quota detection run independently of this and are unaffected. No variable enables or disables reporting, and `OPENAI_OAUTH_PATCHES` does not affect it.
+Local reporting is automatic, not configurable, and is **off on Windows** and on any host where the required POSIX protections are unavailable — owner-only permissions, no-follow opens and atomic temp-plus-rename writes. Where those protections cannot be guaranteed, nothing is written: `rotation.log`, `error-history.json`, `usage.json` and `usage.html` do not exist. Rotation, exclusions, continuation and quota detection run independently of this and are unaffected. No variable enables or disables reporting, and `OPENAI_OAUTH_PATCHES` does not affect it.
 
 On supported systems, `OpenCodeRotation` lives in the platform state/log location; the root guide describes how it is resolved.
 
 | File | Contents |
 |---|---|
 | `rotation.log` | switches and suppression reasons; rolled to `rotation.log.1` at 256 KB |
+| `error-history.json` | the latest 100 sanitized errors and alerts, bounded and private, separate from `rotation.log` |
 | `usage.json` | per-profile counters: numbers `#N`, requests, errors, tokens. Credential ids are stored as SHA-256 with a local salt |
-| `usage.html` | static panel rendered from `usage.json`, no JavaScript |
+| `usage.html` | passive static panel rendered from `usage.json` and the error history: at most 8 profiles and 10 combined log rows per page, no JavaScript and no controls |
+| `dashboard-launch.html` | private browser launcher for the opt-in dashboard; holds the one-use 60-second link described under [Dashboard](#dashboard) |
 
-No tokens, email addresses or raw credential ids are written to these files. Profile numbers `#N` are stable across upgrades on supported systems.
+No tokens, email addresses or raw credential ids are written to these files. Profile numbers `#N` are stable across upgrades on supported systems. `dashboard-launch.html` is a live access link, not a report: anyone who can read it can act on the dashboard while the link is valid.
 
 ## Limitations
 
 - Only the `openai` provider is handled.
 - Token-sharing account limits are not exposed by the API, so the plugin reacts to the error, not to remaining quota.
-- When every profile is excluded, rotation stops and waits for an exclusion to expire. There is no manual switch.
+- When every profile is excluded, automatic rotation stops and waits for an exclusion to expire. A manual switch is available only through the opt-in dashboard.
 - On Windows and where the required POSIX protections are unavailable, no report or statistics files are produced, so `#N` numbering and usage history are unavailable there; rotation itself still works.
 - Statistics are derived from OpenCode events, an estimate rather than OpenAI billing data; some requests land in `unattributed`.
 - Internal event and API names may change between OpenCode versions.

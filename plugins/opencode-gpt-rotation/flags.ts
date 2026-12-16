@@ -33,6 +33,22 @@ function envValue(name: string): string | undefined {
 }
 
 /**
+ * Raw env value exactly as the process received it, or `undefined` when absent
+ * or unreadable. No trimming and no case folding.
+ */
+function rawEnvValue(name: string): string | undefined {
+  try {
+    const runtime = Reflect.get(globalThis, 'process') as
+      | { env?: Record<string, string | undefined> }
+      | undefined
+    const raw = runtime?.env?.[name]
+    return typeof raw === 'string' ? raw : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * One flag: an absent or empty value keeps `defaultOn`, `0` or `false`
  * disables it, and anything else enables it.
  */
@@ -93,6 +109,24 @@ export function preferTokenSharingEnabled(): boolean {
  */
 export function syntheticUserEnabled(): boolean {
   return patchFlag('OPENAI_OAUTH_SYNTHETIC_USER', false)
+}
+
+/** Opt-in loopback dashboard flag; off unless explicitly enabled. */
+const DASHBOARD_ENV = 'OPENAI_OAUTH_DASHBOARD'
+
+/**
+ * Opt-in authenticated loopback dashboard. Off by default: it is enabled only
+ * when the raw master patch switch `OPENAI_OAUTH_PATCHES` is exactly `1` and
+ * the dashboard value (the explicit argument used by tests, otherwise the raw
+ * `OPENAI_OAUTH_DASHBOARD`) is exactly `1`. No trimming, no case folding:
+ * anything else — absent, empty, `0`, `false`, `true`, whitespace or a
+ * different word — keeps the dashboard, its listener and its launcher file
+ * absent.
+ */
+export function dashboardEnabled(value?: string): boolean {
+  if (rawEnvValue(MASTER_ENV) !== '1') return false
+  const raw = value === undefined ? rawEnvValue(DASHBOARD_ENV) : value
+  return raw === '1'
 }
 
 /**
