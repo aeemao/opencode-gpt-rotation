@@ -1,0 +1,212 @@
+# opencode-gpt-rotation — rotación de perfiles OAuth de OpenAI en OpenCode
+
+Plugin para OpenCode V2 en macOS: cuando OpenAI devuelve un error explícito de límite de ChatGPT agotado, el plugin cambia el perfil OAuth de OpenAI activo global por el siguiente y hace un único intento de mejor esfuerzo por continuar el trabajo interrumpido.
+
+[English](README.md) · [Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
+Repositorio: <https://github.com/aeemao/opencode-gpt-rotation>
+
+## Qué hace el plugin
+
+- Reacciona solo a los errores explícitos de límite que OpenCode marca como `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit`, y solo para el proveedor `openai`.
+- Cambia el perfil activo con la API habitual de activación de un perfil ya conectado: no se leen tokens y no hace falta volver a iniciar sesión.
+- Tras una activación confirmada, hace un único intento de mejor esfuerzo por continuar el trabajo interrumpido: `/goal resume` si el goal se pausó a causa de este fallo, y si no, un mensaje pidiendo que continúe la respuesta.
+- Escribe un registro local, estadísticas y un panel HTML en `~/Library/Logs/OpenCodeRotation/`.
+- Muestra una notificación de macOS solo después de que el nuevo perfil se confirma como activo.
+
+## Requisitos
+
+- OpenCode V2 para macOS (aplicación de escritorio con servidor local, o CLI).
+- Dos o más perfiles OAuth de OpenAI ya conectados.
+- Los perfiles deben estar conectados mediante OAuth. Los perfiles con clave de API, con error de inicio de sesión y los que requieren volver a iniciar sesión no participan en la rotación.
+
+El plugin se apoya en API y eventos internos de OpenCode V2, por lo que no se garantiza su comportamiento en otras versiones.
+
+## Instalación en macOS
+
+> **Si antes tenías `openai-oauth-rotation`, actualiza primero y luego instala.** No mantengas las dos versiones en `~/.config/opencode/plugins/`: comparten claves de bloqueo internas, no se aíslan entre sí y se activarán dos veces ante el mismo error de límite. El orden de los pasos está en la sección «Actualización desde openai-oauth-rotation».
+
+```bash
+git clone https://github.com/aeemao/opencode-gpt-rotation.git
+mkdir -p ~/.config/opencode/plugins
+cp -R opencode-gpt-rotation/plugins/opencode-gpt-rotation ~/.config/opencode/plugins/
+```
+
+Solo hay que instalar el subdirectorio `plugins/opencode-gpt-rotation`: el resto del repositorio son fuentes, pruebas y documentación. No hace falta escribir en `opencode.json`; los plugins globales de `~/.config/opencode/plugins/` se cargan automáticamente.
+
+Si OpenCode ya está en ejecución, normalmente recarga los plugins por sí mismo. Si no ha ocurrido, ejecuta `/reload` en OpenCode. No hace falta reiniciar la aplicación.
+
+## Actualización desde openai-oauth-rotation
+
+La regla es una sola: no debe quedar ninguna copia de la versión antigua en el directorio de plugins.
+
+1. Localiza el plugin antiguo por su identificador, no por el nombre del directorio. La versión antigua declara `id: 'openai-oauth-rotation'`; esta declara `id: 'opencode-gpt-rotation'`; un directorio renombrado a mano sigue siendo la versión antigua.
+
+```bash
+grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
+```
+
+2. Saca el directorio encontrado del descubrimiento: muévelo fuera de `~/.config/opencode/plugins/`:
+
+```bash
+mkdir -p ~/Desktop/opencode-plugins-old
+mv ~/.config/opencode/plugins/openai-oauth-rotation ~/Desktop/opencode-plugins-old/
+```
+
+Si en el paso 1 apareció otra ruta, sustitúyela en `mv`.
+
+3. Instala la versión nueva y comprueba que la antigua ya no está en el descubrimiento:
+
+```bash
+cp -R opencode-gpt-rotation/plugins/opencode-gpt-rotation ~/.config/opencode/plugins/
+grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
+```
+
+El segundo `grep` no debe mostrar nada. Después, `/reload`. El directorio `~/Library/Logs/OpenCodeRotation/` es común a ambas versiones: el registro y las estadísticas se conservan y los números de perfil no cambian.
+
+## Rotación de perfiles
+
+Ante un error explícito de límite, el plugin:
+
+1. determina el perfil en el que se produjo el fallo y confirma que sigue activo;
+2. elige el siguiente perfil apto en orden circular después del actual, omitiendo los perfiles ya agotados en esta cadena;
+3. fija la elección, activa el perfil y verifica que el activo sea exactamente ese;
+4. escribe la confirmación en el registro e inicia el intento de continuar el trabajo.
+
+El orden de recorrido lo determinan los números permanentes de perfil del panel: los perfiles van en orden ascendente de número, en círculo, empezando estrictamente después del actual, de modo que cada perfil conserva su lugar con independencia del orden en que OpenCode devolvió la lista de conexiones. Los perfiles cuyo número aún no se conoce van después de los numerados, en el orden de los códigos de sus identificadores. Si los números no están disponibles o la proyección es incorrecta (tamaño equivocado, repetido, no entero), se descarta el orden completo y el recorrido usa ese mismo orden determinista de identificadores. El orden se calcula una vez por conmutación, no hay aleatoriedad y el perfil actual nunca se vuelve a elegir.
+
+Cada perfil se prueba como máximo una vez por cadena secuencial de fallos. Cuando no quedan perfiles aptos en la cadena, la conmutación se detiene. La memoria de la cadena se reinicia tras un paso correcto confirmado en el perfil actual, tras un cambio manual de perfil y 120 segundos después de la última conmutación; a partir de ahí todos los perfiles aptos vuelven a estar disponibles. El intervalo mínimo entre conmutaciones es de 60 segundos; se hace una excepción para un error en el perfil que acaba de confirmarse tras la conmutación, porque de lo contrario la cadena no podría continuar.
+
+El cambio de perfil es global: afecta a todas las sesiones de OpenCode, no solo a la que falló. Los identificadores duplicados en la lista de conexiones y una respuesta de la API incompleta o incomprensible se interpretan como «no se puede conmutar»: el plugin prefiere no cambiar el perfil antes que elegir el equivocado.
+
+## Recuperación de la sesión y reanudación del goal
+
+La continuación solo se ejecuta en la sesión raíz sin fork, con el mismo agente y el mismo modelo, y solo si el último mensaje es exactamente esa respuesta del asistente que falló con el error y justo antes está el mensaje original del usuario.
+
+1. Primero se comprueba el goal. Si se pausó precisamente por este fallo (motivo `The session failed: …` o `The goal stopped after an error`), se llama a `/goal resume`.
+2. En caso contrario, no antes de 500 ms después del fallo y antes de que transcurran 5 segundos, se envía a la cola un único mensaje visible: «Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.» (en español: continúa la respuesta sin terminar dentro de la solicitud original y no repitas las acciones ya realizadas).
+
+El intento es único: se registra antes del envío y no hay reintentos ni ruta alternativa si el envío falla. La espera se cancela con una entrada nueva o nueva actividad en la sesión, con un cambio de perfil y al cumplirse 5 segundos. Es una recuperación de mejor esfuerzo: la solicitud original no se reinicia y no hay garantía de que las herramientas ya ejecutadas no se ejecuten otra vez; el modelo puede repetir una acción, así que conviene revisar el resultado.
+
+## Registro y panel de uso
+
+Los archivos no aparecen a la vez:
+
+- `~/Library/Logs/OpenCodeRotation/usage.json` — estadísticas locales, se crea en el primer arranque del plugin;
+- `~/Library/Logs/OpenCodeRotation/usage.html` — panel, se actualiza cada 10 segundos y se crea en el mismo sitio;
+- `~/Library/Logs/OpenCodeRotation/rotation.log` — conmutaciones confirmadas y motivos por los que se descartó una conmutación. Se crea con el primer evento registrado, así que antes de la primera conmutación o del primer rechazo puede no existir; es normal. Al superar 256 KiB el archivo pasa a `rotation.log.1`.
+
+```bash
+open ~/Library/Logs/OpenCodeRotation/usage.html
+tail -n 20 ~/Library/Logs/OpenCodeRotation/rotation.log
+```
+
+Ejemplos de líneas:
+
+```text
+2026-01-01T10:00:00.000Z quota activated from=#1 to=#2 verified=#2
+2026-01-01T10:00:30.000Z quota suppressed reason=cooldown
+```
+
+`reason=` acepta los valores de resultado de la rotación y de motivo del rechazo: `cooldown`, `busy`, `stale`, `unavailable`, `failed`, `ignored`, `retired`, `quarantine`, `ambiguous`, `unmatched*`. La línea contiene solo la hora, la palabra del resultado y los números de perfil.
+
+Las estadísticas son una estimación a partir de eventos de OpenCode, no datos de facturación de OpenAI. El panel muestra el perfil activo, el número de solicitudes y de errores, la cobertura de datos sobre tokens, el historial de conmutaciones y el contador de solicitudes no atribuidas a ningún perfil.
+
+## Privacidad
+
+- Los tokens, las direcciones de correo, los identificadores de cuenta y el texto de las conversaciones no se copian ni se guardan.
+- En `usage.json` el perfil se guarda como SHA-256 del identificador con una sal aleatoria; la sal está en el mismo archivo. En el registro, el panel, la notificación y el historial de conmutaciones solo aparecen números de perfil.
+- El identificador del mensaje de continuación es un hash calculado a partir de la sesión y los mensajes; el contenido de la conversación no forma parte de él.
+- El directorio `~/Library/Logs/OpenCodeRotation/` se crea con permisos `0700` y los archivos con `0600`. `usage.json` y `usage.html` se escriben de forma atómica mediante un archivo temporal; el registro solo se añade, sin reescritura atómica.
+- El plugin no envía telemetría ni hace peticiones de red, salvo las llamadas habituales a la API local de OpenCode. La notificación se muestra con `osascript`, sin red.
+- Aparte, sobre la continuación de la respuesta: es una solicitud normal de OpenCode, así que el contexto de conversación ya existente puede enviarse al proveedor bajo la nueva cuenta activa. Es una consecuencia del cambio de perfil, no un envío adicional de datos por parte del plugin.
+
+Las líneas del registro no contienen datos personales, así que puedes adjuntarlas a un informe de problema, pero revísalas antes de publicarlas.
+
+## Efectos globales del perfil
+
+- La conmutación cambia el perfil activo global de OpenAI: el nuevo perfil también actúa en otras sesiones, incluidas las que ya están abiertas.
+- Un cambio manual de perfil por parte del usuario reinicia la cadena y se contabiliza en las estadísticas como conmutación manual.
+- El plugin no modifica `opencode.json` ni otros archivos de OpenCode; `/reload` recarga los plugins sin reiniciar la aplicación.
+
+## Desinstalación
+
+```bash
+rm -rf ~/.config/opencode/plugins/opencode-gpt-rotation
+```
+
+Después, `/reload`. Los archivos de `~/Library/Logs/OpenCodeRotation/` se conservan; puedes borrarlos a mano.
+
+## Pruebas
+
+Desde la raíz del repositorio:
+
+```bash
+node --experimental-strip-types --test tests/opencode-gpt-rotation*.test.ts
+```
+
+Se necesita Node 22.15 o posterior en la rama 22.x, o 24 o posterior: sin eso `--experimental-strip-types` no funciona. Las pruebas usan el test runner integrado y no acceden a la red ni a las cuentas.
+
+## Diagnóstico
+
+Empieza por el registro: ya contiene el motivo por el que no hubo conmutación.
+
+```bash
+tail -n 40 ~/Library/Logs/OpenCodeRotation/rotation.log
+grep -c 'quota activated' ~/Library/Logs/OpenCodeRotation/rotation.log
+grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
+```
+
+- `reason=cooldown` — no han pasado 60 segundos desde la conmutación anterior, o el error no vino del perfil recién confirmado.
+- `reason=stale` — la instantánea del error está desactualizada (más de 120 segundos) o el perfil cambió mientras tanto; no hay nada que esperar, repite la solicitud.
+- `reason=unavailable` — no se pueden leer la lista de conexiones o el perfil activo, o no hay ningún perfil apto.
+- `reason=ambiguous`, `reason=unmatched*`, `reason=retired`, `reason=quarantine` — no se pudo asociar sin ambigüedad un evento de OpenCode con la solicitud; el plugin descartó la conmutación.
+- Si no hay ninguna línea, comprueba que el directorio está en `~/.config/opencode/plugins/`, que el antiguo `openai-oauth-rotation` se ha sacado de ahí y ejecuta `/reload`.
+
+El panel `usage.html` se abre en local, sin JavaScript ni recursos externos; sus contadores se actualizan en la siguiente escritura de estado y la página relee el archivo cada 10 segundos.
+
+## FAQ
+
+### ¿Se cambia el perfil ante cualquier 429 o error de red?
+
+No. Solo son aptos `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit` del proveedor `openai`. Un 429 normal, un timeout y un fallo de red se consideran temporales y no activan la rotación.
+
+### ¿El plugin elude los límites de ChatGPT?
+
+No. No aumenta la cuota ni crea cuentas: traslada el trabajo a otro perfil OAuth ya conectado cuando OpenAI informa explícitamente de que el límite está agotado.
+
+### ¿Cómo se elige la siguiente cuenta?
+
+Por los números permanentes del panel: el recorrido va en orden ascendente de número, en círculo, empezando estrictamente después del perfil actual y omitiendo los perfiles ya agotados en la cadena actual. Los perfiles sin número conocido van después de los numerados, en el orden de los identificadores; si los números no están disponibles, todo el recorrido usa ese mismo orden de identificadores. El orden de la lista de conexiones no influye en él y no hay aleatoriedad.
+
+### ¿Por qué no hay continuación de la respuesta tras la conmutación?
+
+La continuación es de mejor esfuerzo y se envía como máximo una vez. Si la sesión sigue ocupada, en el registro aparece `recovery reason=waiting-idle`: el plugin espera a que esté libre y vuelve a comprobar la sesión dentro de los 5 segundos, tras lo cual escribe `recovery reason=expired` y abandona el intento. Las entradas `recovery reason=goal-returned` y `recovery reason=prompt-returned` solo significan que `/goal resume` o el envío del mensaje volvieron sin error; no demuestran que el modelo haya continuado el trabajo. Una respuesta parcialmente lista y los pasos previos del asistente no impiden la continuación; lo importante es que el último mensaje siga siendo esa respuesta que falló. Una entrada nueva, un cambio de perfil o un historial modificado cancelan el intento.
+
+### ¿Puede ejecutarse una herramienta dos veces?
+
+Sí. El plugin no reinicia la solicitud original, sino que pide al modelo que continúe desde el estado actual; no hay garantía fiable de «exactamente una vez», así que revisa el resultado.
+
+### ¿Por qué el número de perfil del registro puede no coincidir con el del panel?
+
+El registro y la notificación imprimen la posición del perfil en la lista de conexiones en el momento de la conmutación, mientras que el recorrido y el panel usan los números permanentes: son magnitudes distintas. El historial de conmutaciones se ve mejor en el panel, donde se aprecia qué número corresponde a qué perfil.
+
+### ¿Dónde se guardan el registro, las estadísticas y el panel?
+
+En `~/Library/Logs/OpenCodeRotation/`: `rotation.log` (`rotation.log.1` tras la rotación), `usage.json`, `usage.html`. Al desinstalar el plugin, estos archivos permanecen.
+
+### ¿Hay que configurar algo en `opencode.json`?
+
+No. Basta con el directorio `plugins/opencode-gpt-rotation` en `~/.config/opencode/plugins/`; si el plugin no se carga, ejecuta `/reload`.
+
+## Licencia
+
+MIT, Copyright (c) 2026 aeemao. El texto completo está en el archivo [MIT](LICENSE).
+
+## Apoyar al autor
+
+Es opcional. Si el plugin te ha resultado útil, puedes enviar Toncoin (TON) en la red The Open Network a la dirección:
+
+```text
+UQC549GT-pEud4eCAzaTPB9mGKye1A5A2gnlNEHSIe3KN1RS
+```

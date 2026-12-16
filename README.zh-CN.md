@@ -1,0 +1,212 @@
+# opencode-gpt-rotation —— 在 OpenCode 中轮换 OpenAI OAuth 配置文件
+
+[English](README.md) · [Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
+这是一个面向 macOS 上 OpenCode V2 的插件：当 OpenAI 返回明确的 ChatGPT 额度耗尽错误时，插件会把全局激活的 OpenAI OAuth 配置文件切换到下一个，并尽最大努力做一次续做尝试，以继续被中断的工作。
+
+仓库：<https://github.com/aeemao/opencode-gpt-rotation>
+
+## 插件做什么
+
+- 只响应 OpenCode 标记为 `provider.chatgpt-limit` 和 `provider.chatgpt-workspace-limit` 的明确额度错误，且只针对 `openai` 提供方。
+- 用内置的激活 API 切换已连接配置文件的激活状态：不读取令牌，也不需要重新登录。
+- 在激活确认之后，做一次 best-effort 的续做尝试：如果 goal 正是因为这次故障被暂停，则调用 `/goal resume`；否则发送一条消息请模型继续回答。
+- 在 `~/Library/Logs/OpenCodeRotation/` 下写入本地日志、统计和 HTML 面板。
+- 只有在新配置文件被确认激活之后，才显示 macOS 通知。
+
+## 环境要求
+
+- macOS 上的 OpenCode V2（带本地服务器的桌面应用，或 CLI）。
+- 两个或更多已连接的 OpenAI OAuth 配置文件。
+- 配置文件必须通过 OAuth 连接。使用 API key 的配置文件、登录失败的配置文件以及需要重新登录的配置文件都不参与轮换。
+
+插件依赖 OpenCode V2 的内部 API 和事件，因此在其他版本上不保证行为一致。
+
+## 在 macOS 上安装
+
+> **如果以前装过 `openai-oauth-rotation`，请先升级，再安装。** 不要把两个版本同时放在 `~/.config/opencode/plugins/`：它们共用内部锁键，彼此并不隔离，会对同一个额度错误触发两次。操作顺序见下文「从 openai-oauth-rotation 升级」。
+
+```bash
+git clone https://github.com/aeemao/opencode-gpt-rotation.git
+mkdir -p ~/.config/opencode/plugins
+cp -R opencode-gpt-rotation/plugins/opencode-gpt-rotation ~/.config/opencode/plugins/
+```
+
+只需安装 `plugins/opencode-gpt-rotation` 这个子目录：仓库里的其余内容都是源码、测试和文档。不需要写入 `opencode.json`，`~/.config/opencode/plugins/` 下的全局插件会被自动加载。
+
+如果 OpenCode 已经在运行，它通常会自动重载插件。如果没有，请在 OpenCode 中执行 `/reload`。不需要重启应用。
+
+## 从 openai-oauth-rotation 升级
+
+规则只有一条：插件目录里不能留下任何一份旧版本。
+
+1. 按标识符而不是目录名查找旧插件。旧版本声明 `id: 'openai-oauth-rotation'`，本版本声明 `id: 'opencode-gpt-rotation'`；手动改过名的目录仍然是旧版本。
+
+```bash
+grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
+```
+
+2. 把找到的目录移出发现范围——移到 `~/.config/opencode/plugins/` 之外：
+
+```bash
+mkdir -p ~/Desktop/opencode-plugins-old
+mv ~/.config/opencode/plugins/openai-oauth-rotation ~/Desktop/opencode-plugins-old/
+```
+
+如果第 1 步找到的是别的路径，把它代入 `mv` 命令。
+
+3. 安装新版本，并确认发现范围内不再有旧版本：
+
+```bash
+cp -R opencode-gpt-rotation/plugins/opencode-gpt-rotation ~/.config/opencode/plugins/
+grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
+```
+
+第二个 `grep` 应该没有任何输出。然后执行 `/reload`。`~/Library/Logs/OpenCodeRotation/` 目录由两个版本共用：日志和统计会保留，配置文件编号也不会改变。
+
+## 配置文件轮换
+
+遇到明确的额度错误时，插件会：
+
+1. 确定发生故障的配置文件，并确认它仍然处于激活状态；
+2. 从当前配置文件之后严格开始、按环选择下一个合适的配置文件，跳过本链条中已耗尽额度的配置文件；
+3. 记录选择结果，激活该配置文件，并校验激活的确实是它；
+4. 在日志中写入确认记录，然后发起续做尝试。
+
+遍历顺序由面板中的固定编号决定：按编号升序、成环、从当前配置文件之后严格开始，因此无论 OpenCode 以什么顺序返回连接列表，配置文件都保持自己的位置。编号尚不可知的配置文件排在已编号的之后，按各自标识符的编码顺序。如果编号不可用，或投影不正确（长度不对、重复、不是整数），整个顺序会被丢弃，遍历改用同样的确定性标识符顺序。顺序每次切换只计算一次，没有随机性，当前配置文件也不会被再次选中。
+
+在一次连续的故障链条中，每个配置文件最多被尝试一次。当链条中没有合适的配置文件时，切换停止。链条记忆会在以下情况下重置：在当前配置文件上确认了一次成功步骤之后、用户手动切换配置文件之后，以及最后一次切换之后 120 秒——此后所有合适的配置文件重新可用。两次切换之间的最小间隔是 60 秒；例外是刚刚在切换后被确认的配置文件上又出现的错误，否则链条无法继续。
+
+配置文件切换是全局的：对所有 OpenCode 会话生效，而不只是发生故障的那个会话。连接列表中出现重复标识符、API 返回不完整或无法解释时，按「不允许切换」处理：插件宁愿不切换，也不愿选错。
+
+## 会话恢复与 Goal 恢复
+
+续做只在没有分叉的根会话中进行，且使用相同的 agent 和相同的模型，并且仅当最后一条消息正是那个失败的助手回答（带错误）、其前面是原始的用户消息时才执行。
+
+1. 先检查 goal。如果它正是由于这次故障被暂停（原因 `The session failed: …` 或 `The goal stopped after an error`），则调用 `/goal resume`。
+2. 否则，在故障发生至少 500 毫秒之后、5 秒之内，向队列发送一条可见消息（俄语原文：«Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.»），意思是：请在原始请求范围内继续未完成的回答，不要重复已经执行过的操作。
+
+尝试只有一次：发送之前就已登记，发送失败时不重试，也没有备用路径。等待会在以下情况下取消：出现新的输入或会话中有新的活动、配置文件发生切换、以及 5 秒超时。这是 best-effort 恢复：原始请求不会重新开始，也无法保证已经执行过的工具不会再次执行——模型可能重复某个动作，因此结果需要自行检查。
+
+## 日志与面板
+
+这些文件不会同时出现：
+
+- `~/Library/Logs/OpenCodeRotation/usage.json` —— 本地统计，插件首次运行时创建；
+- `~/Library/Logs/OpenCodeRotation/usage.html` —— 面板，每 10 秒刷新，同样在此创建；
+- `~/Library/Logs/OpenCodeRotation/rotation.log` —— 确认的切换和拒绝切换的原因。在第一条事件被写入时创建，因此在第一次切换或拒绝之前文件可能不存在，这是正常的；超过 256 KiB 时文件轮转为 `rotation.log.1`。
+
+```bash
+open ~/Library/Logs/OpenCodeRotation/usage.html
+tail -n 20 ~/Library/Logs/OpenCodeRotation/rotation.log
+```
+
+示例行：
+
+```text
+2026-01-01T10:00:00.000Z quota activated from=#1 to=#2 verified=#2
+2026-01-01T10:00:30.000Z quota suppressed reason=cooldown
+```
+
+`reason=` 的取值为轮换的结果和拒绝的原因：`cooldown`、`busy`、`stale`、`unavailable`、`failed`、`ignored`、`retired`、`quarantine`、`ambiguous`、`unmatched*`。一行里只有时间、结果词和配置文件编号。
+
+统计是基于 OpenCode 事件的估算，不是 OpenAI 的账单数据。面板显示当前激活的配置文件、请求数与错误数、令牌数据的覆盖情况、切换历史，以及未能归到具体配置文件的请求计数。
+
+## 隐私
+
+- 令牌、邮箱地址、账号标识和对话内容都不会被复制或保存。
+- 在 `usage.json` 中，配置文件以标识符加随机盐的 SHA-256 形式存储；盐就在同一个文件里。在日志、面板、通知和切换历史中只出现配置文件编号。
+- 续做消息的标识符是由会话和消息计算出的哈希；对话内容不会进入该哈希。
+- `~/Library/Logs/OpenCodeRotation/` 目录以 `0700` 权限创建，文件为 `0600`。`usage.json` 和 `usage.html` 通过临时文件原子写入；日志只做追加，没有原子重写。
+- 插件不发送遥测，也不发起网络请求，除对本地 OpenCode API 的常规调用之外。通知通过 `osascript` 输出，不联网。
+- 关于续做回答需要单独说明：它是一次普通的 OpenCode 请求，因此已有的对话上下文可能会在新的激活账号下被发送给提供方。这是切换配置文件的后果，而不是插件额外发送了数据。
+
+日志行不含个人数据，因此可以附在问题报告里——但发布前请先自行检查。
+
+## 全局影响
+
+- 切换会改变全局激活的 OpenAI 配置文件：新配置文件在其他会话中同样生效，包括已经打开的会话。
+- 用户手动切换配置文件会重置链条，并在统计中记为一次手动切换。
+- 插件不会修改 `opencode.json` 或其他 OpenCode 文件；`/reload` 会在不重启应用的情况下重载插件。
+
+## 卸载
+
+```bash
+rm -rf ~/.config/opencode/plugins/opencode-gpt-rotation
+```
+
+然后执行 `/reload`。`~/Library/Logs/OpenCodeRotation/` 中的文件会保留，可以手动删除。
+
+## 测试
+
+在仓库根目录执行：
+
+```bash
+node --experimental-strip-types --test tests/opencode-gpt-rotation*.test.ts
+```
+
+需要 Node 22.15 或 22.x 分支上更新的版本，或者 24 及以上：否则 `--experimental-strip-types` 无法工作。测试运行内置的 test runner，不访问网络和账号。
+
+## 故障排查
+
+从日志开始：不切换的原因已经写在那里。
+
+```bash
+tail -n 40 ~/Library/Logs/OpenCodeRotation/rotation.log
+grep -c 'quota activated' ~/Library/Logs/OpenCodeRotation/rotation.log
+grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
+```
+
+- `reason=cooldown` —— 距上次切换不足 60 秒，或错误不是来自刚刚确认的配置文件。
+- `reason=stale` —— 错误快照已过期（超过 120 秒），或配置文件已被切换；无需等待，重试请求即可。
+- `reason=unavailable` —— 连接列表或激活的配置文件读不到，或者没有合适的配置文件。
+- `reason=ambiguous`、`reason=unmatched*`、`reason=retired`、`reason=quarantine` —— 无法把 OpenCode 事件与某个请求唯一对应；插件放弃切换。
+- 完全没有日志行 —— 确认目录位于 `~/.config/opencode/plugins/`，旧的 `openai-oauth-rotation` 已从那里移除，然后执行 `/reload`。
+
+`usage.html` 面板在本地打开，不使用 JavaScript 和外部资源；它的计数在下一次状态写入时更新，页面每 10 秒重新读取文件。
+
+## 常见问题
+
+### 任何 429 或网络错误都会触发切换吗？
+
+不会。只有来自 `openai` 提供方的 `provider.chatgpt-limit` 和 `provider.chatgpt-workspace-limit` 才符合条件。普通 429、超时和网络故障被视为临时问题，不会触发轮换。
+
+### 插件能绕过 ChatGPT 的额度限制吗？
+
+不能。它不会提高配额，也不会创建账号；它只是在 OpenAI 明确报告额度耗尽时，把工作转移到另一个已连接的 OAuth 配置文件上。
+
+### 下一个账号如何选择？
+
+依据面板中的固定编号：按编号升序、成环、从当前配置文件之后严格开始，并跳过当前链条中已耗尽额度的配置文件。没有已知编号的配置文件按标识符顺序排在已编号的之后；如果编号不可用，整个遍历都使用同样的标识符顺序。连接列表的顺序不影响它，也没有随机性。
+
+### 为什么切换之后没有续做回答？
+
+续做是 best-effort，最多发送一次。如果会话仍然繁忙，日志中会出现 `recovery reason=waiting-idle`：插件等待空闲，并在 5 秒内重新检查会话，之后写入 `recovery reason=expired` 并停止尝试。`recovery reason=goal-returned` 和 `recovery reason=prompt-returned` 只表示 `/goal resume` 或消息发送调用返回时没有报错；它们不能证明模型真的继续了工作。部分完成的回答和之前的助手步骤不会妨碍续做——重要的是最后一条消息仍是那个失败的助手回答。新的输入、切换配置文件或发生变化的历史都会取消这次尝试。
+
+### 工具会不会被执行两次？
+
+会。插件不重新开始原始请求，而是请模型从当前状态继续；「恰好执行一次」没有可靠保证，因此请检查结果。
+
+### 为什么日志和面板中的配置文件编号可能不一致？
+
+日志和通知打印的是切换瞬间该配置文件在连接列表中的位置，而遍历和面板使用固定编号——这是两个不同的量。查看切换历史更方便看面板：在那里可以看出哪个编号对应哪个配置文件。
+
+### 日志、统计和面板保存在哪里？
+
+在 `~/Library/Logs/OpenCodeRotation/`：`rotation.log`（轮转后为 `rotation.log.1`）、`usage.json`、`usage.html`。卸载插件后这些文件仍然保留。
+
+### 需要在 `opencode.json` 里写什么吗？
+
+不需要。只要 `~/.config/opencode/plugins/` 下有 `plugins/opencode-gpt-rotation` 目录即可；如果插件没有被加载，请执行 `/reload`。
+
+## 许可证
+
+MIT，Copyright (c) 2026 aeemao。完整文本见 [MIT](LICENSE) 文件。
+
+## 支持作者
+
+可选。如果这个插件对你有帮助，可以发送 Toncoin（TON），网络为 The Open Network，地址为：
+
+```text
+UQC549GT-pEud4eCAzaTPB9mGKye1A5A2gnlNEHSIe3KN1RS
+```
