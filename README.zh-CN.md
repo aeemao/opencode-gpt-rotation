@@ -8,7 +8,7 @@
 
 OpenCode V2 · [MIT](LICENSE)
 
-快速链接：[快速开始](#quick-start) · [使用](#usage) · [统计](#stats) · [故障排查](#troubleshooting) · [常见问题](#faq)
+快速链接：[快速开始](#quick-start) · [使用](#usage) · [统计](#stats) · [面板](#dashboard) · [故障排查](#troubleshooting) · [常见问题](#faq)
 
 仓库：<https://github.com/aeemao/opencode-gpt-rotation>
 
@@ -67,7 +67,7 @@ grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
 <a id="usage"></a>
 ## 使用
 
-插件只响应 OpenCode 标记为 `provider.chatgpt-limit` 和 `provider.chatgpt-workspace-limit` 的明确额度错误，且只针对 `openai` 提供方。切换用内置的激活 API 改变已连接配置文件的激活状态：不读取令牌，也不需要重新登录；只有在新配置文件被确认激活之后，才通过 `osascript` 显示通知（如可用）。
+插件只针对 `openai` 提供方响应明确的额度证据：`provider.chatgpt-limit` 或 `provider.chatgpt-workspace-limit` 这类精确的额度错误，以及 `provider.auth` 且同一错误中嵌套的 `needs_auth` 与当前配置文件匹配、快照仍然新鲜的情况；另外只接受一份固定的受支持错误码清单。普通 429、地域限制、网络故障和 5xx 都不触发切换，一律停止。切换用内置的激活 API 改变已连接配置文件的激活状态：不读取令牌，也不需要重新登录；只有在新配置文件被确认激活之后，才通过 `osascript` 显示通知（如可用）。
 
 遇到这类错误时，插件会：
 
@@ -86,7 +86,7 @@ grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
 
 遍历顺序由面板中的固定编号决定：按编号升序、成环、从当前配置文件之后严格开始，因此无论 OpenCode 以什么顺序返回连接列表，配置文件都保持自己的位置。编号尚不可知的配置文件排在已编号的之后，按各自标识符的编码顺序。如果编号不可用，或投影不正确（长度不对、重复、不是整数），整个顺序会被丢弃，遍历改用同样的确定性标识符顺序。顺序每次切换只计算一次，没有随机性，当前配置文件也不会被再次选中。
 
-在一次连续的故障链条中，每个配置文件最多被尝试一次。当链条中没有合适的配置文件时，切换停止。链条记忆会在以下情况下重置：在当前配置文件上确认了一次成功步骤之后、用户手动切换配置文件之后，以及最后一次切换之后 120 秒——此后所有合适的配置文件重新可用。两次切换之间的最小间隔是 60 秒；例外是刚刚在切换后被确认的配置文件上又出现的错误，否则链条无法继续。
+在一次连续的故障链条中，每个配置文件最多被尝试一次，一轮遍历内的耗尽标记也只写一次。当链条中没有合适的配置文件时，切换停止。链条记忆会在以下情况下重置：在当前配置文件上确认了一次成功步骤之后、用户手动切换配置文件之后，以及最后一次切换之后 120 秒——此后所有合适的配置文件重新可用。两次切换之间的最小间隔是 60 秒；例外是刚刚在切换后被确认的配置文件上又出现的错误，否则链条无法继续。
 
 连接列表中出现重复标识符、API 返回不完整或无法解释时，按「不允许切换」处理：插件宁愿不切换，也不愿选错。
 
@@ -116,7 +116,8 @@ grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
 | 最后一次切换之后链条记忆保持的时间 | 120 秒 |
 | 续做消息的发送窗口 | 故障后 500 毫秒至 5 秒 |
 | `rotation.log` 轮转阈值 | 256 KiB，轮转为 `rotation.log.1` |
-| 面板刷新间隔 | 10 秒 |
+| `usage.html` 刷新间隔 | 10 秒 |
+| `dashboard-launch.html` 打开的面板刷新间隔 | 2 秒，只在页面可见时 |
 | 日志目录与文件权限 | 目录 `0700`，文件 `0600` |
 
 ### 卸载
@@ -130,12 +131,14 @@ rm -rf ~/.config/opencode/plugins/opencode-gpt-rotation
 <a id="stats"></a>
 ## 统计
 
-三个文件都写在 `~/Library/Logs/OpenCodeRotation/`，但不会同时出现：
+这些文件都写在 `~/Library/Logs/OpenCodeRotation/`，但不会同时出现：
 
 | 文件 | 内容 | 何时创建 |
 |---|---|---|
 | `usage.json` | 本地统计 | 插件首次运行时 |
-| `usage.html` | 面板，每 10 秒重新读取文件 | 同上 |
+| `usage.html` | 静态汇总面板，每 10 秒重新读取文件 | 同上 |
+| `error-history.json` | 最近 100 条错误记录 | 第一条错误被记录时 |
+| `dashboard-launch.html` | 临时的私有启动页：一次性链接，仅在监听器存活期间可用 | 面板运行时 |
 | `rotation.log` | 确认的切换和拒绝切换的原因；超过 256 KiB 轮转为 `rotation.log.1` | 第一条事件被写入时，因此在第一次切换或拒绝之前可能不存在 |
 
 ```bash
@@ -152,7 +155,29 @@ tail -n 20 ~/Library/Logs/OpenCodeRotation/rotation.log
 
 一行里只有时间、结果词和配置文件编号。`reason=` 的取值为轮换的结果和拒绝的原因：`cooldown`、`busy`、`stale`、`unavailable`、`failed`、`ignored`、`retired`、`quarantine`、`ambiguous`、`unmatched*`。
 
-统计是基于 OpenCode 事件的估算，不是 OpenAI 的账单数据。面板显示当前激活的配置文件、请求数与错误数、令牌数据的覆盖情况、切换历史，以及未能归到具体配置文件的请求计数。面板在本地打开，不使用 JavaScript 和外部资源；它的计数在下一次状态写入时更新。
+统计是基于 OpenCode 事件的估算，不是 OpenAI 的账单数据。`usage.html` 显示当前激活的配置文件、请求数与错误数、令牌数据的覆盖情况、切换历史，以及未能归到具体配置文件的请求计数。它在本地打开，不使用 JavaScript 和外部资源；它的计数在下一次状态写入时更新。交互式面板见下一节。
+
+<a id="dashboard"></a>
+## 面板
+
+`dashboard-launch.html` 是临时文件：它只含一次性的私有链接，仅在监听器存活期间有效，不要把链接存起来复用。打开面板需要两项环境变量，且两者都必须在 OpenCode 服务器启动之前以字面量 `1` 存在于服务器进程的环境里；它们是面板本身的开关，不是旧版补丁的别名或遗留开关。只在启动面板的浏览器里设置无效：
+
+```bash
+OPENAI_OAUTH_PATCHES=1 OPENAI_OAUTH_DASHBOARD=1 opencode
+```
+
+面板的行为：
+
+- 有页头，列出当前激活的配置文件、连接总数与事件计数。
+- 主题跟随系统：系统处于深色模式时自动使用深色主题，没有手动开关。
+- 列出全部配置文件，而不只是当前链条中仍然可用的那些。
+- 事件列表每页 10 条。
+- 只显示安全标签加 `#N` 编号，不出现标识符、邮箱或令牌。
+- 读取 `error-history.json` 中最新的 100 条错误。
+- 每 2 秒刷新一次，且只在页面可见时刷新；`usage.html` 仍是固定的 10 秒。
+- 启动链接只绑定 `localhost`，一次性有效，60 秒后过期。
+- 面板空闲 15 分钟后退出；同时最多保留四个，第五个会替换最近最少使用的那一个。
+- 可以手动切换配置文件，并按[使用](#usage)中的同一套规则，对符合条件的单个会话做一次可选的续做——单条聊天或 Goal，最多一次。
 
 <a id="privacy"></a>
 ## 隐私
@@ -191,7 +216,7 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 <details>
 <summary>任何 429 或网络错误都会触发切换吗？</summary>
 
-不会。只有来自 `openai` 提供方的 `provider.chatgpt-limit` 和 `provider.chatgpt-workspace-limit` 才符合条件。普通 429、超时和网络故障被视为临时问题，不会触发轮换。
+不会。只有两类证据符合条件：`openai` 提供方的精确额度错误（`provider.chatgpt-limit`、`provider.chatgpt-workspace-limit`），或 `provider.auth` 且同一错误中嵌套的 `needs_auth` 与当前配置文件匹配且快照新鲜；此外只有一份固定的受支持错误码清单。普通 429、地域限制、超时、网络故障和 5xx 不会触发切换，轮换就此停止。
 
 </details>
 
@@ -233,7 +258,7 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 <details>
 <summary>日志、统计和面板保存在哪里？</summary>
 
-在 `~/Library/Logs/OpenCodeRotation/`：`rotation.log`（轮转后为 `rotation.log.1`）、`usage.json`、`usage.html`。卸载插件后这些文件仍然保留。
+在 `~/Library/Logs/OpenCodeRotation/`：`rotation.log`（轮转后为 `rotation.log.1`）、`usage.json`、`usage.html`、`error-history.json`。`dashboard-launch.html` 只在面板运行时存在，是一次性私有链接，仅在监听器存活期间可用，链接过期或监听器停止后就不能再用。面板要求 `OPENAI_OAUTH_PATCHES=1` 和 `OPENAI_OAUTH_DASHBOARD=1` 两项都以字面量 `1` 在服务器启动前设置好——它们是面板自身的开关，不是旧版补丁的遗留开关。卸载插件后其余文件仍然保留。
 
 </details>
 

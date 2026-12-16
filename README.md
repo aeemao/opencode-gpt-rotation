@@ -4,11 +4,11 @@
 
 # opencode-gpt-rotation
 
-An OpenCode V2 plugin: when OpenAI returns an explicit ChatGPT limit-exhausted error, the plugin switches the globally active OpenAI OAuth profile to the next eligible one and makes a single best-effort attempt to continue the interrupted work.
+An OpenCode V2 plugin: when OpenAI returns one of the supported failures (an explicit limit-exhausted error, a `provider.auth` failure with a fresh nested `needs_auth`, or a strict supported error code), the plugin switches the globally active OpenAI OAuth profile to the next eligible one and makes a single best-effort attempt to continue the interrupted work.
 
 OpenCode V2 · [MIT](LICENSE)
 
-[Quick start](#quick-start) · [Usage](#usage) · [Stats](#stats) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
+[Quick start](#quick-start) · [Usage](#usage) · [Stats](#stats) · [Dashboard](#dashboard) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
 
 <a id="quick-start"></a>
 ## Quick start
@@ -28,7 +28,7 @@ mkdir -p ~/.config/opencode/plugins
 cp -R opencode-gpt-rotation/plugins/opencode-gpt-rotation ~/.config/opencode/plugins/
 ```
 
-Install only the `plugins/opencode-gpt-rotation` subdirectory: the rest of the repository is sources, tests and documentation. Nothing needs to be written to `opencode.json`; global plugins in `~/.config/opencode/plugins/` load automatically.
+Install only the `plugins/opencode-gpt-rotation` subdirectory: the rest of the repository is sources, tests and documentation. Nothing needs to be written to `opencode.json`; global plugins in `~/.config/opencode/plugins/` load automatically. The dashboard and the patches stay off until their two environment variables are set; see [Configuration](#configuration).
 
 If OpenCode is already running, it normally reloads plugins by itself. If that did not happen, run `/reload` in OpenCode. No app restart is needed.
 
@@ -66,7 +66,7 @@ The second `grep` should print nothing. Then `/reload`. The `~/Library/Logs/Open
 
 What the plugin does:
 
-- Reacts only to the explicit limit errors that OpenCode marks as `provider.chatgpt-limit` and `provider.chatgpt-workspace-limit`, and only for the `openai` provider.
+- Reacts only for the `openai` provider, and only to three supported failure classes: an exact quota exhaustion (`provider.chatgpt-limit`, `provider.chatgpt-workspace-limit`), an auth failure OpenCode marks `provider.auth` when a matching fresh nested `needs_auth` for the same profile is present, or one of the strict supported error codes. A generic 429, a geo block, a network failure and a 5xx response are outside that set and stop rotation.
 - Switches the active profile through the usual activation API of an already connected profile: no tokens are read and no new sign-in is required.
 - After a confirmed activation, makes a single best-effort attempt to continue the interrupted work: `/goal resume` if the goal was paused because of this failure, otherwise a message asking the model to continue the answer.
 - Writes a local log, statistics and an HTML dashboard to `~/Library/Logs/OpenCodeRotation/`.
@@ -74,7 +74,7 @@ What the plugin does:
 
 ### Rotation
 
-On an explicit limit error, the plugin:
+On a supported failure, the plugin:
 
 1. determines the profile the failure occurred on and confirms it is still active;
 2. chooses the next eligible profile in circular order after the current one, skipping profiles already exhausted in this chain;
@@ -92,7 +92,7 @@ profiles #1 #2 #3 · limit error on #1
 
 Traversal order is set by the permanent profile numbers shown in the dashboard: profiles go in ascending number order, circularly, starting strictly after the current one, so every profile keeps its place regardless of the order in which OpenCode returned the connection list. Profiles whose number is not yet known go after the numbered ones, in the order of their identifier codes. If the numbers are unavailable or the projection is invalid (wrong size, repeated, not an integer), the whole ordering is discarded and traversal uses that same deterministic identifier order. Order is computed once per switch, there is no randomness, and the current profile is never chosen again.
 
-Each profile is tried at most once per sequential failure chain. When no eligible profiles remain in the chain, switching stops. Chain memory is reset after one confirmed successful step on the current profile, after a manual profile change, and 120 seconds after the last switch; from that point all eligible profiles are available again. The minimum interval between switches is 60 seconds; an exception is made for a failure on the profile that was just confirmed after the switch, since otherwise the chain could not continue.
+Each profile is tried at most once per sequential failure chain. When no eligible profiles remain in the chain, switching stops. Chain memory is reset after one confirmed successful step on the current profile, after a manual profile change, and 120 seconds after the last switch; from that point all eligible profiles are available again. The minimum interval between switches is 60 seconds; an exception is made for a failure on the profile that was just confirmed after the switch, since otherwise the chain could not continue. One lap is exhausted once: after every eligible profile has failed in the chain, rotation stops and does not start a second lap.
 
 The profile change is global: it affects all OpenCode sessions, not only the one that failed. Duplicate identifiers in the connection list and an incomplete or unparseable API response are treated as “cannot switch”: the plugin prefers not to change the profile rather than pick the wrong one.
 
@@ -113,14 +113,26 @@ The attempt is single: it is logged before sending, and there are no retries and
 
 ### Limitations
 
-- The plugin relies on OpenCode V2 internal APIs and events, so behaviour on other versions is not guaranteed.
+- The plugin relies on OpenCode V2 internal APIs and events, including the `provider.auth` connection metadata and its nested `needs_auth` flag, so behaviour on other versions is not guaranteed. Rotation covers only the supported failure set above; any other failure is left to OpenCode.
 - Recovery is best-effort: the original request is not restarted and there is no guarantee that tools already executed will not run again. The model may repeat an action, so review the result.
 - The plugin does not increase quota or create accounts. It only moves work to another profile that is already connected.
 
 <a id="configuration"></a>
 ## Configuration
 
-Nothing is configured in `opencode.json`. The `plugins/opencode-gpt-rotation` directory in `~/.config/opencode/plugins/` is enough; if the plugin does not load, run `/reload`.
+There are no plugin options in `opencode.json`; the directory in `~/.config/opencode/plugins/` is enough and `/reload` is all a load fix needs. Two environment variables gate the optional patches and the dashboard; further options, if any, are listed in the plugin README:
+
+| Variable | Enables |
+|---|---|
+| `OPENAI_OAUTH_PATCHES` | Master switch for optional patches. Trimmed empty, unset, `0` and `false` count as off; any other value counts as on. |
+| `OPENAI_OAUTH_DASHBOARD=1` | the dashboard entry points; on its own it does not turn the dashboard on |
+
+The variables are read from the environment of the OpenCode server process, so they must be set before it starts; a value changed after the server is up has no effect until it restarts. Dashboard activation is the one exception to the general switch rule: it is enabled only when both variables are the literal `1`, so `OPENAI_OAUTH_DASHBOARD=1` alone is not enough and `true` for either does not enable it.
+
+```bash
+export OPENAI_OAUTH_PATCHES=1
+export OPENAI_OAUTH_DASHBOARD=1
+```
 
 The plugin takes part in rotation only for profiles connected via OAuth. API-key profiles, profiles with a sign-in error and profiles that need a new sign-in are skipped.
 
@@ -141,6 +153,8 @@ The files do not appear at the same time:
 |---|---|---|
 | `~/Library/Logs/OpenCodeRotation/usage.json` | on the plugin's first start | local statistics |
 | `~/Library/Logs/OpenCodeRotation/usage.html` | at the same location, refreshed every 10 seconds | dashboard |
+| `~/Library/Logs/OpenCodeRotation/dashboard-launch.html` | with the dashboard, refreshed every 2 seconds | one-use localhost launcher |
+| `~/Library/Logs/OpenCodeRotation/error-history.json` | — | private file holding up to 100 sanitized error and exhaustion entries |
 | `~/Library/Logs/OpenCodeRotation/rotation.log` | with the first logged event, so it may be missing before the first switch or first rejection | confirmed switches and the reasons a switch was discarded; moves to `rotation.log.1` above 256 KiB |
 
 ```bash
@@ -157,7 +171,19 @@ Example lines:
 
 `reason=` accepts the rotation outcome values and rejection reasons: `cooldown`, `busy`, `stale`, `unavailable`, `failed`, `ignored`, `retired`, `quarantine`, `ambiguous`, `unmatched*`. The line contains only the timestamp, the outcome word and profile numbers.
 
-The dashboard shows:
+<a id="dashboard"></a>
+### Dashboard
+
+Only the interactive dashboard requires both `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, set literally on the server process before it starts. The static `usage.html` report works without them.
+
+- A page header, then all profiles at once, not only the rotating ones. Each profile appears as a safe label with its permanent `#N`; no email address or account identifier is shown.
+- The colour scheme follows the system appearance automatically: dark when the system is dark, with no toggle.
+- Journal events are listed 10 per page. `error-history.json` holds up to 100 sanitized error and exhaustion entries.
+- Refresh: `usage.html` re-reads its state every 10 seconds; `dashboard-launch.html` re-reads every 2 seconds.
+- `dashboard-launch.html` hands out a localhost link that is valid once and expires after 60 seconds. A session idle for 15 minutes is no longer usable, and a fifth launch replaces the least recently used one.
+- A profile can be switched by hand from the dashboard. That switch is counted as manual and resets the chain; optionally, once, it can be followed by a single continuation of the interrupted chat, or by `/goal resume` when the goal is eligible.
+
+Counters:
 
 | Counter | Meaning |
 |---|---|
@@ -199,12 +225,12 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 | `stale` | the error snapshot is out of date (more than 120 seconds) or the profile changed in the meantime; there is nothing to wait for, repeat the request. |
 | `unavailable` | the connection list or the active profile cannot be read, or there is no eligible profile. |
 | `failed` | activation failed, or the profile active after the switch is not the one that was chosen. |
-| `ignored` | the failure is not an explicit ChatGPT limit error, so rotation does not apply. |
+| `ignored` | the failure is not in the supported set, so rotation does not apply. |
 | `ambiguous`, `unmatched*`, `retired`, `quarantine` | an OpenCode event could not be matched to the request unambiguously; the plugin discarded the switch. |
 
 If there is no line at all, check that the directory is in `~/.config/opencode/plugins/`, that the old `openai-oauth-rotation` has been moved out of it, and run `/reload`.
 
-The `usage.html` dashboard opens locally, without JavaScript or external resources; its counters update on the next state write and the page re-reads the file every 10 seconds.
+The `usage.html` dashboard opens locally, without JavaScript or external resources; its counters update on the next state write and the page re-reads the file every 10 seconds. `dashboard-launch.html` re-reads every 2 seconds and hands out a one-use 60-second localhost link. Only the interactive dashboard requires both `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, set literally before the server starts. The static `usage.html` report works without them.
 
 <a id="faq"></a>
 ## FAQ
@@ -212,7 +238,7 @@ The `usage.html` dashboard opens locally, without JavaScript or external resourc
 <details>
 <summary>Does the profile switch on any 429 or network error?</summary>
 
-No. Only `provider.chatgpt-limit` and `provider.chatgpt-workspace-limit` of the `openai` provider qualify. An ordinary 429, a timeout and a network failure are treated as temporary and do not trigger rotation.
+No. Quota rotation needs an exact quota exhaustion (`provider.chatgpt-limit` or `provider.chatgpt-workspace-limit`) on the `openai` provider; auth rotation needs `provider.auth` together with a matching fresh nested `needs_auth` for that same profile; one of the strict supported error codes also qualifies. A generic 429, a geo block, a timeout, a network failure and a 5xx response are treated as temporary: rotation stops and no profile is switched.
 
 </details>
 
@@ -254,14 +280,14 @@ The log and the notification print the profile's position in the connection list
 <details>
 <summary>Where are the log, statistics and dashboard stored?</summary>
 
-In `~/Library/Logs/OpenCodeRotation/`: `rotation.log` (`rotation.log.1` after rotation), `usage.json`, `usage.html`. When the plugin is uninstalled, these files remain.
+In `~/Library/Logs/OpenCodeRotation/`: `rotation.log` (`rotation.log.1` after rotation), `usage.json`, `usage.html`, `dashboard-launch.html`, `error-history.json`. When the plugin is uninstalled, these files remain.
 
 </details>
 
 <details>
 <summary>Is anything configured in <code>opencode.json</code>?</summary>
 
-No. The `plugins/opencode-gpt-rotation` directory in `~/.config/opencode/plugins/` is enough; if the plugin does not load, run `/reload`.
+No plugin options. The `plugins/opencode-gpt-rotation` directory in `~/.config/opencode/plugins/` is enough; if the plugin does not load, run `/reload`. The only switches are the environment variables `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, both literal and set before the server starts ([Configuration](#configuration)).
 
 </details>
 

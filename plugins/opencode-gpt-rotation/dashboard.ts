@@ -60,7 +60,6 @@ const SWITCH_LABELS: Readonly<Record<SwitchKind, string>> = {
   unknown: 'Источник не определён',
 }
 
-const PROFILE_PAGE_SIZE = 8
 const LOG_PAGE_SIZE = 10
 const MAX_SOURCES_PER_ENTRY = 5
 
@@ -175,63 +174,65 @@ const TOKEN_FIELDS: readonly {
 
 const STYLES = `
 :root {
-  color-scheme: light dark;
-  --bg: #f3f6fc;
-  --glow: rgba(37, 99, 235, 0.12);
-  --surface: #ffffff;
-  --surface-2: #f7f9fe;
-  --surface-3: #e9eff9;
-  --text: #172033;
-  --muted: #55617a;
-  --faint: #667085;
-  --line: #dce3f0;
-  --line-strong: #c5d1e8;
-  --accent: #1d4ed8;
-  --accent-strong: #1e3a8a;
-  --accent-soft: #eaf1ff;
-  --accent-line: #a9c2fb;
-  --ok: #0f766e;
-  --ok-soft: #e6f6f3;
-  --warn: #9a4a06;
-  --warn-soft: #fff3df;
-  --warn-line: #f0cf98;
-  --danger: #b42318;
-  --danger-soft: #fdecea;
-  --neutral-soft: #edf1f8;
-  --shadow: 0 1px 2px rgba(23, 32, 51, 0.05), 0 14px 34px -24px rgba(23, 32, 51, 0.28);
-  --radius-lg: 18px;
-  --radius-md: 14px;
-  --radius-sm: 10px;
+  color-scheme: light;
+  --brand-paper: #F7F3E9;
+  --brand-ink: #151411;
+  --brand-accent: #EC4020;
+  --brand-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --bg: var(--brand-paper);
+  --surface: #fffdf6;
+  --surface-2: #f3eddd;
+  --surface-3: #e7dfcb;
+  --text: var(--brand-ink);
+  --muted: #57503f;
+  --faint: #6b6353;
+  --line: #d9cfb7;
+  --line-strong: #bdae8f;
+  --accent: var(--brand-accent);
+  --accent-strong: #a32e12;
+  --accent-soft: #fbe6de;
+  --accent-line: #e0a591;
+  --ok: #1f6b3b;
+  --ok-soft: #e4efe1;
+  --warn: #7d5300;
+  --warn-soft: #f6ead1;
+  --warn-line: #dcc294;
+  --danger: #a3241a;
+  --danger-soft: #f7e4dd;
+  --neutral-soft: #eee7d6;
+  --shadow: none;
+  --radius-lg: 3px;
+  --radius-md: 3px;
+  --radius-sm: 3px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0c1220;
-    --glow: rgba(96, 165, 250, 0.14);
-    --surface: #141d31;
-    --surface-2: #19243c;
-    --surface-3: #243250;
-    --text: #edf2fc;
-    --muted: #a7b3ca;
-    --faint: #8491aa;
-    --line: #2a3857;
-    --line-strong: #3a4c74;
-    --accent: #8fb7ff;
-    --accent-strong: #c4d9ff;
-    --accent-soft: #1a2b4f;
-    --accent-line: #47679f;
-    --ok: #6ee7d0;
-    --ok-soft: #12332f;
-    --warn: #f7c46c;
-    --warn-soft: #3a2a12;
-    --warn-line: #6d5327;
-    --danger: #ffaaa1;
-    --danger-soft: #3d1d1c;
-    --neutral-soft: #222f4b;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 18px 40px -26px rgba(0, 0, 0, 0.7);
+    color-scheme: dark;
+    --bg: var(--brand-ink);
+    --surface: #201e19;
+    --surface-2: #2b2821;
+    --surface-3: #39342a;
+    --text: var(--brand-paper);
+    --muted: #d3c9b5;
+    --faint: #b6aa94;
+    --line: #494235;
+    --line-strong: #81745e;
+    --accent: #ff8264;
+    --accent-strong: #ffa58d;
+    --accent-soft: #42251e;
+    --accent-line: #a75943;
+    --ok: #91d6a5;
+    --ok-soft: #1c3526;
+    --warn: #f0c876;
+    --warn-soft: #392e19;
+    --warn-line: #92733b;
+    --danger: #ff998d;
+    --danger-soft: #40231f;
+    --neutral-soft: #332f26;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; background: var(--bg); }
 body {
   margin: 0;
   min-height: 100vh;
@@ -239,7 +240,7 @@ body {
   font-size: 16px;
   line-height: 1.5;
   color: var(--text);
-  background: radial-gradient(1100px 460px at 8% -12%, var(--glow), transparent 62%), var(--bg);
+  background: var(--bg);
   -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3, h4, p, dl, dd, ol { margin: 0; }
@@ -266,18 +267,97 @@ ol { padding: 0; list-style: none; }
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px 28px;
-  margin-bottom: 20px;
+  gap: 12px 24px;
+  margin-bottom: 18px;
 }
 .hero__copy { flex: 1 1 420px; min-width: min(100%, 280px); }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 8px;
+  color: var(--text);
+}
+.brand__wordmark {
+  font-family: var(--brand-mono);
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+/*
+ * Stepped return mark, redrawn from assets/rotation.svg with CSS clip paths:
+ * the two ink steps share a 30 x 33 box and the vermilion square sits at the
+ * mark's top left, exactly as in the banner. Decorative only.
+ */
+.brand-mark {
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 1.05em;
+  aspect-ratio: 30 / 33;
+}
+.brand-mark::before,
+.brand-mark::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.brand-mark::before {
+  background: var(--text);
+  clip-path: polygon(36.667% 0, 100% 0, 100% 57.576%, 70% 57.576%, 70% 78.788%, 23.333% 78.788%, 23.333% 63.636%, 53.333% 63.636%, 53.333% 42.424%, 83.333% 42.424%, 83.333% 15.152%, 36.667% 15.152%);
+}
+.brand-mark__step {
+  position: absolute;
+  inset: 0;
+  background: var(--text);
+  clip-path: polygon(0 42.424%, 30% 42.424%, 30% 21.212%, 76.667% 21.212%, 76.667% 36.364%, 46.667% 36.364%, 46.667% 57.576%, 16.667% 57.576%, 16.667% 84.848%, 86.667% 84.848%, 86.667% 100%, 0 100%);
+}
+.brand-mark::after {
+  background: var(--brand-accent);
+  clip-path: polygon(13.333% 0, 30% 0, 30% 15.152%, 13.333% 15.152%);
+}
 .eyebrow {
   margin-bottom: 6px;
   font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: var(--accent);
+  color: var(--accent-strong);
 }
+.dashboard-nav {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.dashboard-nav__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.3;
+  text-decoration: none;
+}
+.dashboard-nav__link:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.dashboard-nav__link:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+.dashboard-nav .launch { margin-left: auto; }
 h1 {
   font-size: clamp(1.6rem, 2.6vw, 2.25rem);
   font-weight: 800;
@@ -298,9 +378,9 @@ h1 {
   gap: 8px;
   align-self: flex-start;
   margin-top: 4px;
-  padding: 7px 12px;
+  padding: 6px 10px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--muted);
   font-size: 0.8rem;
@@ -320,19 +400,21 @@ h1 {
 .summary {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
+  scroll-margin-top: 14px;
 }
 .stat {
   min-width: 0;
-  padding: 15px 16px 14px;
-  border: 1px solid var(--line);
+  padding: 12px 13px 11px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
   background: var(--surface);
   box-shadow: var(--shadow);
 }
 .stat--active {
   border-color: var(--accent-line);
-  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 82%);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 78%);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .stat__label {
   display: block;
@@ -343,7 +425,7 @@ h1 {
   line-height: 1.35;
   text-transform: uppercase;
 }
-.stat--active .stat__label { color: var(--accent); }
+.stat--active .stat__label { color: var(--accent-strong); }
 .stat__value {
   display: block;
   margin-top: 4px;
@@ -394,7 +476,7 @@ h1 {
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.section { margin-top: 26px; }
+.section { margin-top: 24px; scroll-margin-top: 14px; }
 .section__head {
   display: flex;
   flex-wrap: wrap;
@@ -419,16 +501,16 @@ h1 {
 .profile {
   position: relative;
   min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--line);
+  padding: 13px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow);
 }
 .profile--active {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   background: linear-gradient(180deg, var(--accent-soft), var(--surface) 60%);
-  box-shadow: 0 0 0 1px var(--accent-line), var(--shadow);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 .profile--active::before {
   content: "";
@@ -477,7 +559,7 @@ h1 {
   gap: 5px;
   padding: 3px 8px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.35;
@@ -492,7 +574,7 @@ h1 {
   content: "";
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: 1px;
   background: currentColor;
 }
 .badge--manual {
@@ -518,7 +600,7 @@ h1 {
 }
 .count {
   min-width: 0;
-  padding: 9px 11px 10px;
+  padding: 8px 10px 9px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
@@ -580,7 +662,7 @@ h1 {
   height: 7px;
   margin-top: 7px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--surface-3);
   color: var(--accent);
   accent-color: var(--accent);
@@ -589,15 +671,15 @@ h1 {
   -webkit-appearance: none;
 }
 .coverage progress::-webkit-progress-bar {
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--surface-3);
 }
 .coverage progress::-webkit-progress-value {
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--accent);
 }
 .coverage progress::-moz-progress-bar {
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--accent);
 }
 .coverage__note {
@@ -627,7 +709,7 @@ h1 {
   min-width: 0;
   padding: 7px 9px 8px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
 }
 .token dt {
@@ -703,7 +785,7 @@ h1 {
   min-width: 38px;
   padding: 3px 8px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text);
   font-size: 0.82rem;
@@ -745,7 +827,7 @@ h1 {
   min-width: 30px;
   padding: 3px 9px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
   font-weight: 700;
@@ -760,7 +842,7 @@ h1 {
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
 }
 .alert {
   margin-top: 12px;
@@ -828,13 +910,13 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 14px;
-  border: 1px solid var(--accent);
-  border-radius: 999px;
+  padding: 6px 12px;
+  border: 1px solid var(--brand-ink);
+  border-radius: var(--radius-sm);
   background: var(--accent);
-  color: var(--surface);
-  font-size: 0.82rem;
-  font-weight: 700;
+  color: var(--brand-ink);
+  font-size: 0.8rem;
+  font-weight: 800;
   line-height: 1.2;
   text-decoration: none;
   box-shadow: var(--shadow);
@@ -842,6 +924,7 @@ a:focus-visible {
 .launch:hover {
   border-color: var(--accent-strong);
   background: var(--accent-strong);
+  color: var(--bg);
 }
 .footer {
   margin-top: 30px;
@@ -861,6 +944,9 @@ a:focus-visible {
 }
 @media (max-width: 520px) {
   .hero { margin-bottom: 16px; }
+  .dashboard-nav { gap: 6px; padding: 7px 8px; }
+  .dashboard-nav__link { flex: 1 1 auto; justify-content: center; }
+  .dashboard-nav .launch { flex-basis: 100%; justify-content: center; margin-left: 0; }
   .section { margin-top: 22px; }
   .stat { padding: 13px 13px 12px; }
   .profile { padding: 14px; }
@@ -1312,6 +1398,21 @@ function renderExhaustionAlert(item: ExhaustionLogEntry): string {
       </div>`
 }
 
+/**
+ * In-page section links for the static page. The launch link lives here, so the
+ * hero meta never repeats the anchor and each fragment id appears once.
+ */
+function renderDashboardNavigation(liveAvailable: boolean): string {
+  const launch = liveAvailable
+    ? `\n        <a class="launch" href="dashboard-launch.html">Открыть панель управления</a>`
+    : ''
+  return `<div class="dashboard-nav" role="navigation" aria-label="Разделы панели">
+        <a class="dashboard-nav__link" href="#summary">Статистика</a>
+        <a class="dashboard-nav__link" href="#profiles-section">Профили</a>
+        <a class="dashboard-nav__link" href="#log-section">Журнал</a>${launch}
+      </div>`
+}
+
 export function renderDashboard(
   data: DashboardData,
   options?: DashboardOptions,
@@ -1377,26 +1478,17 @@ export function renderDashboard(
       : 'В списке профилей не найден'
   }
 
-  const profilePages = paginate(profiles, PROFILE_PAGE_SIZE)
+  // Profiles render as one grid: the whole inventory is visible at once, so
+  // there is no profile pagination and no page size to cap the list.
   const profilesMarkup =
-    profilePages.length === 0
+    profiles.length === 0
       ? `<div class="empty">
         <p class="empty__title">Профилей пока нет</p>
         <p class="empty__text">Сводка появится, когда события OpenCode будут привязаны к профилям OpenAI OAuth.</p>
       </div>`
-      : renderPaged(
-          'profiles',
-          'Страницы профилей',
-          profilePages.map(
-            (page, pageIndex) => `<div class="profiles">
-${page
-  .map((profile, index) =>
-    renderProfileCard(profile, pageIndex * PROFILE_PAGE_SIZE + index, active),
-  )
-  .join('\n')}
-        </div>`,
-          ),
-        )
+      : `<div class="profiles">
+${profiles.map((profile, index) => renderProfileCard(profile, index, active)).join('\n')}
+      </div>`
 
   const logPages = paginate(logEntries, LOG_PAGE_SIZE)
   const logMarkup =
@@ -1432,20 +1524,18 @@ ${page.map((item) => renderLogRow(item)).join('\n')}
   <div class="page">
     <header class="hero">
       <div class="hero__copy">
-        <p class="eyebrow">opencode-gpt-rotation · Ротация профилей</p>
+        <p class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-mark__step"></span></span><span class="brand__wordmark">opencode-gpt-rotation</span></p>
+        <p class="eyebrow">Ротация профилей</p>
         <h1>Расход и переключения</h1>
         <p class="lede">Компактная сводка по профилям: запросы, ошибки, токены и история смены активного профиля.</p>
       </div>
       <div class="hero__meta">
-        <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>${
-          liveAvailable
-            ? `\n        <a class="launch" href="dashboard-launch.html">Открыть панель управления</a>`
-            : ''
-        }
+        <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>
       </div>
+      ${renderDashboardNavigation(liveAvailable)}
     </header>
     <main>
-      <section class="summary" aria-label="Ключевые показатели">
+      <section class="summary" id="summary" aria-label="Ключевые показатели">
         <div class="stat${hasActive ? ' stat--active' : ''}">
           <span class="stat__label">Активный профиль</span>
           <span class="stat__value${hasActive ? '' : ' stat__value--text'}">${
@@ -1479,14 +1569,14 @@ ${page.map((item) => renderLogRow(item)).join('\n')}
           <dd class="timeline__value">${timeMarkup(updatedAt, 'Нет данных')}</dd>
         </div>
       </dl>${alertMarkup === '' ? '' : `\n      ${alertMarkup}`}
-      <section class="section" aria-labelledby="profiles-title">
+      <section class="section" id="profiles-section" aria-labelledby="profiles-title">
         <div class="section__head">
           <h2 class="section__title" id="profiles-title">Профили</h2>
           <p class="section__note">Запросы, ошибки и покрытие токенов</p>
         </div>
         ${profilesMarkup}
       </section>
-      <section class="section" aria-labelledby="switches-title">
+      <section class="section" id="log-section" aria-labelledby="switches-title">
         <div class="section__head">
           <h2 class="section__title" id="switches-title">Журнал событий</h2>
           <p class="section__note">Переключения, ошибки и оповещения — сначала новые</p>

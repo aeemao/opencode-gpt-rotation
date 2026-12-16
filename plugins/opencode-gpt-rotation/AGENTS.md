@@ -64,7 +64,7 @@ Violating any of these is a critical bug, even with green tests.
 - One line per failure, quota or not: timestamp, class (`step`, `execution`, `tool`, `compaction`), profile `#N` when attributable, and an allowlisted error type or code. Every `retry scheduled` event gets the same treatment.
 - `error-history.json` is separate from `rotation.log`, private and bounded; it holds the same sanitized shape, keeps the most recent 100 entries and no raw ids.
 - A full traversal and its exhaustion are reported together, once per cycle: one line combining the walk over the eligible profiles and the exhaustion verdict, not one line per profile.
-- The dashboard renders at most eight profiles, and its log views paginate ten rows per page.
+- The dashboard renders all profiles at once, and its log views paginate ten rows per page.
 - Connection labels are derived at runtime for display only.
 
 ## Workflow
@@ -98,7 +98,7 @@ node --experimental-strip-types --test tests/opencode-gpt-rotation*.test.ts
 - Order: numbered profiles ascending from `usage.json`, the rest by id, circular from after the current profile, excluded profiles skipped.
 - Continuation: a switch resumes once inside the window; an expired window or intervening user input does not.
 - Concurrency: a duplicate event during an in-flight rotation produces no second activation.
-- Reporting: `rotation.log`, `error-history.json`, `usage.json` and `usage.html` contain no tokens, emails or raw credential ids; `rotation.log` rolls at 256 KB, the dashboard shows at most eight profiles and ten log rows per page.
+- Reporting: `rotation.log`, `error-history.json`, `usage.json` and `usage.html` contain no tokens, emails or raw credential ids; `rotation.log` rolls at 256 KB, the dashboard shows all profiles at once and ten log rows per page.
 - Flags: unset `OPENAI_OAUTH_PATCHES` reproduces upstream behaviour; numeric parsing rejects empty, non-numeric and non-positive input.
 
 ## Known limitations

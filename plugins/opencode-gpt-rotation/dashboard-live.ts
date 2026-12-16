@@ -53,63 +53,65 @@ function escapeAttribute(value: string): string {
 
 const STYLES = `
 :root {
-  color-scheme: light dark;
-  --bg: #f3f6fc;
-  --glow: rgba(37, 99, 235, 0.12);
-  --surface: #ffffff;
-  --surface-2: #f7f9fe;
-  --surface-3: #e9eff9;
-  --text: #172033;
-  --muted: #55617a;
-  --faint: #667085;
-  --line: #dce3f0;
-  --line-strong: #c5d1e8;
-  --accent: #1d4ed8;
-  --accent-strong: #1e3a8a;
-  --accent-soft: #eaf1ff;
-  --accent-line: #a9c2fb;
-  --ok: #0f766e;
-  --ok-soft: #e6f6f3;
-  --warn: #9a4a06;
-  --warn-soft: #fff3df;
-  --warn-line: #f0cf98;
-  --danger: #b42318;
-  --danger-soft: #fdecea;
-  --neutral-soft: #edf1f8;
-  --shadow: 0 1px 2px rgba(23, 32, 51, 0.05), 0 14px 34px -24px rgba(23, 32, 51, 0.28);
-  --radius-lg: 18px;
-  --radius-md: 14px;
-  --radius-sm: 10px;
+  color-scheme: light;
+  --brand-paper: #F7F3E9;
+  --brand-ink: #151411;
+  --brand-accent: #EC4020;
+  --brand-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --bg: var(--brand-paper);
+  --surface: #fffdf6;
+  --surface-2: #f3eddd;
+  --surface-3: #e7dfcb;
+  --text: var(--brand-ink);
+  --muted: #57503f;
+  --faint: #6b6353;
+  --line: #d9cfb7;
+  --line-strong: #bdae8f;
+  --accent: var(--brand-accent);
+  --accent-strong: #a32e12;
+  --accent-soft: #fbe6de;
+  --accent-line: #e0a591;
+  --ok: #1f6b3b;
+  --ok-soft: #e4efe1;
+  --warn: #7d5300;
+  --warn-soft: #f6ead1;
+  --warn-line: #dcc294;
+  --danger: #a3241a;
+  --danger-soft: #f7e4dd;
+  --neutral-soft: #eee7d6;
+  --shadow: none;
+  --radius-lg: 3px;
+  --radius-md: 3px;
+  --radius-sm: 3px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0c1220;
-    --glow: rgba(96, 165, 250, 0.14);
-    --surface: #141d31;
-    --surface-2: #19243c;
-    --surface-3: #243250;
-    --text: #edf2fc;
-    --muted: #a7b3ca;
-    --faint: #8491aa;
-    --line: #2a3857;
-    --line-strong: #3a4c74;
-    --accent: #8fb7ff;
-    --accent-strong: #c4d9ff;
-    --accent-soft: #1a2b4f;
-    --accent-line: #47679f;
-    --ok: #6ee7d0;
-    --ok-soft: #12332f;
-    --warn: #f7c46c;
-    --warn-soft: #3a2a12;
-    --warn-line: #6d5327;
-    --danger: #ffaaa1;
-    --danger-soft: #3d1d1c;
-    --neutral-soft: #222f4b;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 18px 40px -26px rgba(0, 0, 0, 0.7);
+    color-scheme: dark;
+    --bg: var(--brand-ink);
+    --surface: #201e19;
+    --surface-2: #2b2821;
+    --surface-3: #39342a;
+    --text: var(--brand-paper);
+    --muted: #d3c9b5;
+    --faint: #b6aa94;
+    --line: #494235;
+    --line-strong: #81745e;
+    --accent: #ff8264;
+    --accent-strong: #ffa58d;
+    --accent-soft: #42251e;
+    --accent-line: #a75943;
+    --ok: #91d6a5;
+    --ok-soft: #1c3526;
+    --warn: #f0c876;
+    --warn-soft: #392e19;
+    --warn-line: #92733b;
+    --danger: #ff998d;
+    --danger-soft: #40231f;
+    --neutral-soft: #332f26;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; background: var(--bg); }
 body {
   margin: 0;
   min-height: 100vh;
@@ -117,7 +119,7 @@ body {
   font-size: 16px;
   line-height: 1.5;
   color: var(--text);
-  background: radial-gradient(1100px 460px at 8% -12%, var(--glow), transparent 62%), var(--bg);
+  background: var(--bg);
   -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3, h4, p, dl, dd, ol { margin: 0; }
@@ -148,13 +150,94 @@ ol { padding: 0; list-style: none; }
   margin-bottom: 20px;
 }
 .hero__copy { flex: 1 1 420px; min-width: min(100%, 280px); }
-.eyebrow {
-  margin-bottom: 6px;
-  font-size: 0.75rem;
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 8px;
+  color: var(--text);
+}
+.brand__wordmark {
+  font-family: var(--brand-mono);
+  font-size: 1.02rem;
   font-weight: 700;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  color: var(--accent);
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+/*
+ * Stepped return mark, redrawn from assets/rotation.svg with CSS clip paths:
+ * the two ink steps share a 30 x 33 box and the vermilion square sits at the
+ * mark's top left, exactly as in the banner. Decorative only.
+ */
+.brand-mark {
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 1.05em;
+  aspect-ratio: 30 / 33;
+}
+.brand-mark::before,
+.brand-mark__step,
+.brand-mark::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.brand-mark::before {
+  background: var(--text);
+  clip-path: polygon(36.667% 0, 100% 0, 100% 57.576%, 70% 57.576%, 70% 78.788%, 23.333% 78.788%, 23.333% 63.636%, 53.333% 63.636%, 53.333% 42.424%, 83.333% 42.424%, 83.333% 15.152%, 36.667% 15.152%);
+}
+.brand-mark__step {
+  display: block;
+  background: var(--text);
+  clip-path: polygon(0 42.424%, 30% 42.424%, 30% 21.212%, 76.667% 21.212%, 76.667% 36.364%, 46.667% 36.364%, 46.667% 57.576%, 16.667% 57.576%, 16.667% 84.848%, 86.667% 84.848%, 86.667% 100%, 0 100%);
+}
+.brand-mark::after {
+  background: var(--brand-accent);
+  clip-path: polygon(13.333% 0, 30% 0, 30% 15.152%, 13.333% 15.152%);
+}
+/*
+ * Section jump bar. Its three targets are the sections an authenticated view
+ * always renders, so the links stay useful with an empty inventory and an
+ * empty log. The bar itself stays hidden until the server confirms the
+ * session, which the shell marks by un-hiding the summary section; the notice
+ * and alert live outside this gate, so connection and server messages remain
+ * visible before and after it.
+ */
+.dashboard-nav {
+  display: none;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+body:has(#summary:not([hidden])) .dashboard-nav {
+  display: flex;
+}
+.dashboard-nav__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.3;
+  text-decoration: none;
+}
+.dashboard-nav__link:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.dashboard-nav__link:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
 }
 h1 {
   font-size: clamp(1.6rem, 2.6vw, 2.25rem);
@@ -210,18 +293,20 @@ h1 {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
   gap: 12px;
+  scroll-margin-top: 14px;
 }
 .stat {
   min-width: 0;
   padding: 15px 16px 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
   background: var(--surface);
   box-shadow: var(--shadow);
 }
 .stat--active {
   border-color: var(--accent-line);
-  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 82%);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 78%);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .stat__label {
   display: block;
@@ -232,7 +317,7 @@ h1 {
   line-height: 1.35;
   text-transform: uppercase;
 }
-.stat--active .stat__label { color: var(--accent); }
+.stat--active .stat__label { color: var(--accent-strong); }
 .stat__value {
   display: block;
   margin-top: 4px;
@@ -252,7 +337,7 @@ h1 {
   font-size: 0.78rem;
   line-height: 1.4;
 }
-.section { margin-top: 26px; }
+.section { margin-top: 26px; scroll-margin-top: 14px; }
 .section__head {
   display: flex;
   flex-wrap: wrap;
@@ -286,7 +371,7 @@ h1 {
 .profile--active {
   border-color: var(--accent-line);
   background: linear-gradient(180deg, var(--accent-soft), var(--surface) 60%);
-  box-shadow: 0 0 0 1px var(--accent-line), var(--shadow);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 .profile--active::before {
   content: "";
@@ -462,13 +547,13 @@ h1 {
   color: var(--accent-strong);
 }
 .button--primary {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
   color: var(--surface);
 }
 .button--primary:hover:not(:disabled) {
-  border-color: var(--accent-strong);
-  background: var(--accent-strong);
+  border-color: var(--text);
+  background: var(--text);
   color: var(--surface);
 }
 .button:disabled {
@@ -479,7 +564,7 @@ h1 {
 .pager__step:focus-visible,
 .pager:focus-visible,
 a:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
 .switch-panel {
@@ -542,7 +627,7 @@ a:focus-visible {
   min-width: 38px;
   padding: 3px 8px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text);
   font-size: 0.82rem;
@@ -569,7 +654,7 @@ a:focus-visible {
   appearance: none;
   padding: 4px 10px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
   font: inherit;
@@ -652,6 +737,21 @@ a:focus-visible {
 }
 `
 
+/**
+ * Section jump bar. The three targets are the sections an authenticated view
+ * always renders, so the links stay useful with an empty inventory and an
+ * empty log; CSS keeps the bar hidden until the summary section is un-hidden.
+ */
+function renderLiveNavigation(): string {
+  return (
+    '<div class="dashboard-nav" role="navigation" aria-label="Разделы панели">' +
+    '<a class="dashboard-nav__link" href="#summary">Статистика</a>' +
+    '<a class="dashboard-nav__link" href="#profiles-section">Управление</a>' +
+    '<a class="dashboard-nav__link" href="#log-section">Журнал</a>' +
+    '</div>'
+  )
+}
+
 export function renderLiveShell(nonce: string): string {
   const safeNonce = NONCE_PATTERN.test(nonce)
     ? escapeAttribute(nonce)
@@ -675,11 +775,12 @@ export function renderLiveShell(nonce: string): string {
   <div class="page">
     <header class="hero">
       <div class="hero__copy">
-        <p class="eyebrow">opencode-gpt-rotation · Управление</p>
+        <p class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-mark__step"></span></span><span class="brand__wordmark">opencode-gpt-rotation</span></p>
         <h1>Панель управления ротацией</h1>
         <p class="lede">Переключение профиля и продолжение прерванного хода. Данные профилей существуют только в этой вкладке.</p>
       </div>
       <p class="live live--wait" id="status"><span class="live__dot" aria-hidden="true"></span><span id="status-text">Подключение…</span></p>
+      ${renderLiveNavigation()}
     </header>
     <main>
       <p class="notice" id="notice" role="status">Подключение к локальному серверу… Если сообщение не исчезло, откройте панель заново через приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.</p>
@@ -726,7 +827,7 @@ export function renderLiveShell(nonce: string): string {
       <section class="section" id="launcher-section" aria-labelledby="launcher-title" hidden>
         <div class="empty">
           <p class="empty__title" id="launcher-title">Сессия завершена</p>
-          <p class="empty__text">Ключ панели больше не действует: истёк срок или панель перезапущена. Данные в этой вкладке больше не запрашиваются. Чтобы открыть панель снова, нужен новый одноразовый ключ:</p>
+          <p class="empty__text">Ключ панели больше не действует: истёк срок, панель перезапущена или её заменила другая открытая панель. Данные в этой вкладке больше не запрашиваются. Чтобы открыть панель снова, нужен новый одноразовый ключ:</p>
           <ol class="empty__list">
             <li>Найдите приватный файл <strong>dashboard-launch.html</strong> в папке <strong>OpenCodeRotation</strong>.</li>
             <li>Откройте этот файл в браузере — он выдаст новый ключ и перейдёт в панель.</li>
@@ -748,7 +849,6 @@ export function renderLiveShell(nonce: string): string {
   var POLL_MS = 2000;
   var NOTICE_HOLD_MS = 8000;
   var SESSION_IDLE_MS = 900000;
-  var PROFILE_PAGE_SIZE = 8;
   var LOG_PAGE_SIZE = 10;
   var ROUTES = { bootstrap: '/bootstrap', view: '/view', switching: '/switch' };
   var VIEW_KEYS = ${viewKeys};
@@ -812,7 +912,6 @@ export function renderLiveShell(nonce: string): string {
   var halted = false;
   var view = null;
   var entries = [];
-  var profilePage = 0;
   var logPage = 0;
   var buttons = [];
   var renderedStamp = '';
@@ -1076,7 +1175,7 @@ export function renderLiveShell(nonce: string): string {
         }
         appliedSeq = seq;
         if (reply.status === 401 || reply.status === 403) {
-          halt();
+          haltInactiveSession();
           return;
         }
         if (!reply.ok || !isObject(reply.data)) {
@@ -1142,7 +1241,6 @@ export function renderLiveShell(nonce: string): string {
     noticeHoldUntil = 0;
     view = null;
     entries = [];
-    profilePage = 0;
     logPage = 0;
     buttons = [];
     setStatus('Сессия завершена', 'error');
@@ -1156,6 +1254,20 @@ export function renderLiveShell(nonce: string): string {
     hide('profiles-section');
     hide('log-section');
     show('launcher-section');
+  }
+
+  /**
+   * Terminal teardown when the server no longer recognises this session:
+   * POST /view and POST /switch answer 401/403 once the session expired or a
+   * fifth login replaced the least recently used one. Cleanup is the same
+   * halt(); only the notice names the actual cause.
+   */
+  function haltInactiveSession() {
+    halt();
+    setNotice(
+      'Сессия истекла или была заменена при открытии другой панели. ' +
+        'Откройте dashboard-launch.html заново.'
+    );
   }
 
   function apply(rawView) {
@@ -1507,8 +1619,6 @@ export function renderLiveShell(nonce: string): string {
     clear(host);
     buttons = [];
     var cards = cardList();
-    var pageCount = Math.max(1, Math.ceil(cards.length / PROFILE_PAGE_SIZE));
-    profilePage = clampPage(profilePage, pageCount);
 
     if (cards.length === 0) {
       var empty = node('div', 'empty');
@@ -1524,24 +1634,13 @@ export function renderLiveShell(nonce: string): string {
       return;
     }
 
-    var start = profilePage * PROFILE_PAGE_SIZE;
-    var visible = cards.slice(start, start + PROFILE_PAGE_SIZE);
+    // Every card is rendered: no profile pagination, so no page state, slice
+    // or pager here. The journal below keeps its own ten-row paging.
     var grid = node('div', 'profiles');
-    for (var index = 0; index < visible.length; index += 1) {
-      grid.appendChild(profileCard(visible[index]));
+    for (var index = 0; index < cards.length; index += 1) {
+      grid.appendChild(profileCard(cards[index]));
     }
     host.appendChild(grid);
-    if (pageCount > 1) {
-      host.appendChild(
-        pager(profilePage, pageCount, 'Страницы профилей', goProfilePage)
-      );
-    }
-  }
-
-  function goProfilePage(index) {
-    profilePage = index;
-    renderProfiles();
-    focusPager('profiles-body');
   }
 
   function goLogPage(index) {
@@ -1758,7 +1857,7 @@ export function renderLiveShell(nonce: string): string {
         setBusy(false);
         if (halted) return;
         if (reply.status === 401 || reply.status === 403) {
-          halt();
+          haltInactiveSession();
           return;
         }
         renewIdle();

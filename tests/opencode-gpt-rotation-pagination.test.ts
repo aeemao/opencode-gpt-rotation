@@ -10,11 +10,12 @@
  * - Offline pagination is CSS fragment navigation: every page is present in
  *   the HTML, page one is the default, and each later page is reachable by a
  *   `#<prefix>-page-N` link. No script is involved.
- * - Profiles paginate eight per page and the event log paginates ten rows per
- *   page. Both pages of a two-page view are present, ordered and reachable.
+ * - Profiles render as one unpaginated grid: every profile is present whatever
+ *   the count. The event log paginates ten rows per page, and only the log
+ *   ships paging controls; every log page is present, ordered and reachable.
  * - Rows are ordered newest first; equal timestamps keep their input order, so
  *   ties are stable across renders.
- * - Paging controls are omitted when a view fits a single page.
+ * - Journal paging controls are omitted when the log fits a single page.
  * - The static dashboard stays offline, scriptless and private: no `<script>`,
  *   no remote or absolute resources, CSP `default-src 'none'`, no filesystem
  *   path, no bearer token.
@@ -47,7 +48,6 @@ import type {
   HistoryEntry,
 } from "../plugins/opencode-gpt-rotation/dashboard-history.ts";
 
-const PROFILE_PAGE_SIZE = 8;
 const LOG_PAGE_SIZE = 10;
 const BASE_AT = Date.UTC(2026, 0, 15, 12, 0, 0);
 const HOUR = 3_600_000;
@@ -157,7 +157,7 @@ function alertBlock(html: string): string {
 }
 
 describe("renderDashboard profile summary", () => {
-  test("renders all eight profiles on one page", () => {
+  test("renders all eight profiles without pagination", () => {
     const html = renderDashboard(dashboardData(), EMPTY_OPTIONS);
     const headings = html.match(/Профиль #(\d+)/g) ?? [];
     assert.deepEqual(
@@ -165,33 +165,38 @@ describe("renderDashboard profile summary", () => {
       PROFILE_NUMBERS.map((number) => `Профиль #${number}`),
       "one profile card and heading per numbered profile",
     );
-    assert.equal(cardCount(fragmentById(html, "profiles-page-1")), PROFILE_PAGE_SIZE);
+    assert.equal(cardCount(html), PROFILE_NUMBERS.length, "all eight cards render");
     assert.equal(
-      fragmentById(html, "profiles-page-2"),
-      "",
-      "eight profiles fit exactly one page",
+      (html.match(/<div class="profiles">/g) ?? []).length,
+      1,
+      "the eight profiles share one grid",
     );
-    assert.ok(!/<nav\b/.test(html), "a single profile page has no pager");
+    assert.ok(
+      !/id="profiles-page-|href="#profiles-page-/.test(html),
+      "profiles are not paginated",
+    );
+    assert.ok(!/<nav\b/.test(html), "the profile view ships no pager");
   });
 
-  test("paginates profiles eight per page", () => {
-    const nine = [...PROFILE_NUMBERS, 9].map(profile);
-    const html = renderDashboard(dashboardData(nine), EMPTY_OPTIONS);
-    assert.equal(
-      cardCount(fragmentById(html, "profiles-page-1")),
-      PROFILE_PAGE_SIZE,
-      "the first profile page is full",
+  test("keeps every profile beyond eight in one grid", () => {
+    const many = Array.from({ length: 12 }, (_, index) => profile(index + 1));
+    const html = renderDashboard(dashboardData(many), EMPTY_OPTIONS);
+    assert.equal(cardCount(html), many.length, "every profile renders");
+    assert.deepEqual(
+      html.match(/Профиль #(\d+)/g) ?? [],
+      many.map((item) => `Профиль #${item.number}`),
+      "the cards keep their order without a second page",
     );
     assert.equal(
-      cardCount(fragmentById(html, "profiles-page-2")),
+      (html.match(/<div class="profiles">/g) ?? []).length,
       1,
-      "the ninth profile moves to the second page",
+      "all profiles beyond the first eight stay in the same grid",
     );
-    assert.match(
-      html,
-      /<a\b[^>]*\bhref="#profiles-page-2"/,
-      "the second profile page is reachable by fragment",
+    assert.ok(
+      !/id="profiles-page-|href="#profiles-page-|Страницы профилей/.test(html),
+      "the profile grid has no page fragments and no pager",
     );
+    assert.ok(!/<nav\b/.test(html), "profiles alone contribute no nav landmark");
   });
 });
 
@@ -456,7 +461,7 @@ describe("renderLiveShell", () => {
     assert.ok(!/document\.write\b/.test(html), "no document.write");
   });
 
-  test("ships paging controls", async () => {
+  test("ships paging controls for the journal only", async () => {
     const { renderLiveShell } = await liveModule();
     const html = renderLiveShell("n0nce-page");
     // The pager is built in the client, so the shell is checked for its
@@ -464,6 +469,8 @@ describe("renderLiveShell", () => {
     assert.match(html, /Назад/, "a previous-page control exists");
     assert.match(html, /Вперёд/, "a next-page control exists");
     assert.match(html, /Страница /, "the pager states its position");
+    assert.match(html, /Страницы журнала/, "the journal owns the paging controls");
+    assert.ok(!/Страницы профилей/.test(html), "the profile grid ships no pager");
   });
 
   test("escaping or rejecting a hostile nonce", async () => {
@@ -478,5 +485,440 @@ describe("renderLiveShell", () => {
       html === undefined || !html.includes('data-injected="1'),
       "a quote in the nonce must not break out of the attribute",
     );
+  });
+});
+
+/**
+ * Section navigation contract, from the task acceptance criteria:
+ *
+ * - Both views expose one `<div class="dashboard-nav" role="navigation"
+ *   aria-label="Разделы панели">`. It is a div so the fragment pager keeps
+ *   being the only `<nav>` landmark and single-page views stay `<nav>`-free.
+ * - Each view links `#summary`, `#profiles-section` and `#log-section`, and
+ *   every target id occurs exactly once in the document, so the anchors land
+ *   on one persistent section instead of a per-page or duplicated node.
+ * - The header never contributes a pager: pager navs stay outside it and only
+ *   the fragment pager owns the `.pager` class.
+ * - The offline page names `dashboard-launch.html` exactly once, and only when
+ *   the live view is available; the live shell never links it.
+ * - Both views render a `brand-mark` that is presentation-only
+ *   (`aria-hidden="true"`) and carry the README banner tokens `#F7F3E9`,
+ *   `#151411` and `#EC4020`.
+ * - Every navigation link is a local fragment: no scheme, no query, no token,
+ *   no filesystem path.
+ */
+
+const NAV_TARGETS = ["summary", "profiles-section", "log-section"] as const;
+const NAV_LABEL = "Разделы панели";
+const BRAND_TOKENS = ["#F7F3E9", "#151411", "#EC4020"] as const;
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+/**
+ * Returns the balanced `<div ...>...</div>` whose class list contains
+ * `className`, or `""`. Scanning div depth keeps a navigation block that nests
+ * wrappers inside the block instead of cutting it at the first `</div>`.
+ */
+function divWithClass(html: string, className: string): string {
+  const opener = new RegExp(
+    `<div\\b[^>]*\\bclass="[^"]*\\b${className}\\b[^"]*"[^>]*>`,
+  ).exec(html);
+  if (opener === null) return "";
+
+  const tag = /<div\b[^>]*>|<\/div>/g;
+  let depth = 1;
+  tag.lastIndex = opener.index + opener[0].length;
+  for (let match = tag.exec(html); match !== null; match = tag.exec(html)) {
+    depth += match[0] === "</div>" ? -1 : 1;
+    if (depth === 0) return html.slice(opener.index, match.index + match[0].length);
+  }
+  return html.slice(opener.index);
+}
+
+function headerBlock(html: string): string {
+  const start = html.indexOf("<header");
+  if (start === -1) return "";
+  const end = html.indexOf("</header>", start);
+  return end === -1 ? html.slice(start) : html.slice(start, end + "</header>".length);
+}
+
+function navFragmentLinks(html: string): string[] {
+  const nav = divWithClass(html, "dashboard-nav");
+  return (nav.match(/href="(#[^"]*)"/g) ?? []).map((href) =>
+    href.slice('href="'.length, -1),
+  );
+}
+
+function assertSectionNavigation(html: string, view: string): void {
+  const nav = divWithClass(html, "dashboard-nav");
+  assert.notEqual(nav, "", `${view} renders the dashboard section navigation`);
+  assert.match(nav, /^<div\b/, `${view} uses a div for navigation, not a <nav>`);
+  assert.match(nav, /role="navigation"/, `${view} exposes the navigation role`);
+  assert.match(
+    nav,
+    new RegExp(`aria-label="${NAV_LABEL}"`),
+    `${view} labels the navigation`,
+  );
+
+  const links = navFragmentLinks(html);
+  assert.equal(links.length, NAV_TARGETS.length, `${view} links each section once`);
+  for (const target of NAV_TARGETS) {
+    const href = `#${target}`;
+    assert.equal(
+      links.filter((link) => link === href).length,
+      1,
+      `${view} links ${href} exactly once`,
+    );
+    assert.equal(
+      occurrences(html, `id="${target}"`),
+      1,
+      `${view} renders exactly one #${target} target`,
+    );
+  }
+}
+
+function assertFragmentOnlyLinks(html: string, nav: string, view: string): void {
+  const links = navFragmentLinks(html);
+  for (const link of links) {
+    assert.match(link, /^#[A-Za-z][\w-]*$/, `${view} keeps ${link} a local fragment`);
+    assert.ok(!/[?&=]/.test(link), `${view} adds no query, parameter or token to ${link}`);
+    assert.ok(!/^#.*:/i.test(link), `${view} adds no scheme to ${link}`);
+  }
+  assert.match(nav, /href="#summary"/, `${view} still links the summary section`);
+}
+
+function assertBrand(html: string, view: string): void {
+  const mark = /<[a-z]+\b[^>]*\bclass="[^"]*\bbrand-mark\b[^"]*"[^>]*>/.exec(html);
+  assert.ok(mark !== null, `${view} renders the brand mark`);
+  assert.match(mark[0], /aria-hidden="true"/, `${view} hides the brand mark from readers`);
+  for (const token of BRAND_TOKENS) {
+    assert.ok(html.includes(token), `${view} carries the banner token ${token}`);
+  }
+}
+
+describe("renderDashboard section navigation", () => {
+  test("links three unique persistent sections from one navigation landmark", () => {
+    const html = renderDashboard(dashboardData(), {
+      history: history(12),
+      liveAvailable: false,
+    });
+    assertSectionNavigation(html, "the offline dashboard");
+
+    // `fragmentById` slices until the next fragment opener, so a last fragment
+    // would also swallow the sibling section that starts after its closing
+    // </div>. This assertion needs the exact div span instead.
+    const fragmentDiv = (id: string): string => {
+      const opener = new RegExp(`<div\\b[^>]*\\bid="${id}"[^>]*>`).exec(html);
+      if (opener === null) return "";
+      const tag = /<div\b[^>]*>|<\/div>/g;
+      let depth = 1;
+      tag.lastIndex = opener.index + opener[0].length;
+      for (let match = tag.exec(html); match !== null; match = tag.exec(html)) {
+        depth += match[0] === "</div>" ? -1 : 1;
+        if (depth === 0) {
+          return html.slice(opener.index, match.index + match[0].length);
+        }
+      }
+      return html.slice(opener.index);
+    };
+
+    for (const target of NAV_TARGETS) {
+      assert.equal(
+        occurrences(fragmentDiv("log-page-1"), `id="${target}"`),
+        0,
+        `#${target} stays outside the first log page`,
+      );
+      assert.equal(
+        occurrences(fragmentDiv("log-page-2"), `id="${target}"`),
+        0,
+        `#${target} stays outside the second log page`,
+      );
+      assert.equal(
+        occurrences(divWithClass(html, "profiles"), `id="${target}"`),
+        0,
+        `#${target} stays outside the unpaginated profile grid`,
+      );
+    }
+  });
+
+  test("keeps the header free of pager navigation", () => {
+    const html = renderDashboard(dashboardData(), {
+      history: history(12),
+      liveAvailable: false,
+    });
+    const header = headerBlock(html);
+    assert.notEqual(header, "", "the offline dashboard has a header");
+    assert.ok(!/<nav\b/.test(header), "the header introduces no navigation landmark");
+    assert.ok(!/class="[^"]*\bpager\b/.test(header), "the header owns no pager");
+
+    const navTags = html.match(/<nav\b[^>]*>/g) ?? [];
+    assert.ok(navTags.length > 0, "a two-page log still ships its pager");
+    for (const tag of navTags) {
+      assert.match(tag, /class="pager"/, "every <nav> is the fragment pager");
+      assert.match(
+        tag,
+        /aria-label="Страницы журнала"/,
+        "the surviving pager is the journal pager",
+      );
+    }
+    assert.equal(navTags.length, 1, "only the overflowing journal contributes a pager");
+  });
+
+  test("names dashboard-launch.html once and only with the live view", () => {
+    const live = renderDashboard(dashboardData(), {
+      history: [],
+      liveAvailable: true,
+    });
+    assert.equal(
+      occurrences(live, "dashboard-launch.html"),
+      1,
+      "the offline page names the launch file exactly once while live is available",
+    );
+    assert.equal(
+      (live.match(/href="dashboard-launch\.html"/g) ?? []).length,
+      1,
+      "the single mention is the relative launch link",
+    );
+
+    const offline = renderDashboard(dashboardData(), EMPTY_OPTIONS);
+    assert.equal(
+      occurrences(offline, "dashboard-launch.html"),
+      0,
+      "without the live view the offline page does not mention the launch file",
+    );
+  });
+
+  test("keeps its navigation local and secret-free", () => {
+    const html = renderDashboard(dashboardData(), {
+      history: history(12),
+      liveAvailable: true,
+    });
+    assertFragmentOnlyLinks(html, divWithClass(html, "dashboard-nav"), "the offline dashboard");
+    assert.ok(!/https?:\/\//i.test(html), "no remote resource in the navigation page");
+    assert.ok(!/token=|capability=|secret=/i.test(html), "no secret in a link");
+    assert.ok(!/\/Users\/|file:\/\//i.test(html), "no filesystem path in a link");
+  });
+
+  test("renders the brand mark and banner tokens", () => {
+    const offline = renderDashboard(dashboardData(), EMPTY_OPTIONS);
+    assertBrand(offline, "the offline dashboard");
+    assertBrand(
+      renderDashboard(dashboardData(), { history: [], liveAvailable: true }),
+      "the offline dashboard with the live view",
+    );
+  });
+});
+
+describe("renderLiveShell section navigation", () => {
+  test("links three unique persistent sections from one navigation landmark", async () => {
+    const { renderLiveShell } = await liveModule();
+    const html = renderLiveShell("n0nce-nav01");
+    assertSectionNavigation(html, "the live shell");
+    assert.match(html, /id="summary"/, "the live summary section keeps its id");
+    assert.match(html, /id="profiles-section"/, "the live profile section keeps its id");
+    assert.match(html, /id="log-section"/, "the live log section keeps its id");
+  });
+
+  test("keeps the header free of pager navigation", async () => {
+    const { renderLiveShell } = await liveModule();
+    const header = headerBlock(renderLiveShell("n0nce-nav02"));
+    assert.notEqual(header, "", "the live shell has a header");
+    assert.ok(!/<nav\b/.test(header), "the live header introduces no <nav>");
+    assert.ok(!/class="[^"]*\bpager\b/.test(header), "the live header owns no pager");
+  });
+
+  test("uses local fragments and never links the launch file", async () => {
+    const { renderLiveShell } = await liveModule();
+    const html = renderLiveShell("n0nce-nav03");
+    const nav = divWithClass(html, "dashboard-nav");
+    assertFragmentOnlyLinks(html, nav, "the live shell");
+    assert.equal(
+      (html.match(/href="dashboard-launch\.html/g) ?? []).length,
+      0,
+      "the live shell does not link the private launch file",
+    );
+    assert.ok(!/token=|capability=|secret=/i.test(html), "the live shell leaks no secret");
+    assert.ok(!/\/Users\/|file:\/\//i.test(html), "the live shell leaks no filesystem path");
+  });
+
+  test("renders the brand mark and banner tokens", async () => {
+    const { renderLiveShell } = await liveModule();
+    assertBrand(renderLiveShell("n0nce-nav04"), "the live shell");
+  });
+});
+
+/**
+ * Dark-theme contract, from the user request:
+ *
+ * - Both views advertise `color-scheme` as `light dark` and ship a
+ *   `@media (prefers-color-scheme: dark)` block with the same semantic palette
+ *   once whitespace is normalised.
+ * - Dark mode maps `--bg` to the brand ink, `--text` to the brand paper and
+ *   `--surface` to `#201e19`, and redefines exactly 21 semantic colors.
+ * - The brand constants `#F7F3E9`, `#151411` and `#EC4020` survive, and the
+ *   mark's ink steps follow `--text` while its accent square keeps
+ *   `--brand-accent`, so the mark stays visible on either background.
+ * - Theme work must not regress the existing guarantees: the offline page stays
+ *   scriptless with its ten-second meta refresh, and the live shell stays
+ *   pinned to the caller nonce and free of `innerHTML`.
+ */
+
+function styleBlock(html: string): string {
+  return /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? "";
+}
+
+function darkPalette(html: string): string {
+  const styles = styleBlock(html);
+  const start = styles.indexOf("@media (prefers-color-scheme: dark)");
+  if (start === -1) return "";
+  const open = styles.indexOf("{", start);
+  if (open === -1) return "";
+  let depth = 0;
+  for (let index = open; index < styles.length; index += 1) {
+    if (styles[index] === "{") depth += 1;
+    else if (styles[index] === "}") {
+      depth -= 1;
+      if (depth === 0) return styles.slice(start, index + 1);
+    }
+  }
+  return "";
+}
+
+function normalized(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function declaration(name: string, block: string): string {
+  return new RegExp(`--${name}\\s*:\\s*([^;]+);`).exec(block)?.[1]?.trim() ?? "";
+}
+
+describe("dark theme parity", () => {
+  test("declares a light dark color scheme on both views", async () => {
+    const { renderLiveShell } = await liveModule();
+    const offline = renderDashboard(dashboardData(), EMPTY_OPTIONS);
+    const live = renderLiveShell("n0nce-theme");
+    for (const [view, html] of [
+      ["the offline dashboard", offline],
+      ["the live shell", live],
+    ] as const) {
+      assert.match(
+        html,
+        /<meta name="color-scheme" content="light dark">/,
+        `${view} lets the browser pick the light or dark scheme`,
+      );
+    }
+  });
+
+  test("keeps one normalised dark palette on both views", async () => {
+    const { renderLiveShell } = await liveModule();
+    const offline = normalized(darkPalette(renderDashboard(dashboardData(), EMPTY_OPTIONS)));
+    const live = normalized(darkPalette(renderLiveShell("n0nce-theme")));
+    assert.notEqual(offline, "", "the offline dashboard ships the dark media block");
+    assert.notEqual(live, "", "the live shell ships the dark media block");
+    assert.equal(live, offline, "both views reuse exactly the same dark palette");
+  });
+
+  test("maps dark background, text and surfaces to the brand colors", async () => {
+    const { renderLiveShell } = await liveModule();
+    const views = [
+      ["the offline dashboard", darkPalette(renderDashboard(dashboardData(), EMPTY_OPTIONS))],
+      ["the live shell", darkPalette(renderLiveShell("n0nce-theme"))],
+    ] as const;
+    for (const [view, palette] of views) {
+      assert.equal(
+        declaration("bg", palette),
+        "var(--brand-ink)",
+        `${view} paints the dark background with the brand ink`,
+      );
+      assert.equal(
+        declaration("text", palette),
+        "var(--brand-paper)",
+        `${view} paints dark text with the brand paper`,
+      );
+      assert.equal(
+        declaration("surface", palette),
+        "#201e19",
+        `${view} uses the documented dark surface`,
+      );
+    }
+  });
+
+  test("redefines exactly 21 dark semantic colors on both views", async () => {
+    const { renderLiveShell } = await liveModule();
+    const views = [
+      ["the offline dashboard", darkPalette(renderDashboard(dashboardData(), EMPTY_OPTIONS))],
+      ["the live shell", darkPalette(renderLiveShell("n0nce-theme"))],
+    ] as const;
+    for (const [view, palette] of views) {
+      const names = (palette.match(/--[a-z0-9-]+\s*:/gi) ?? []).map((match) =>
+        match.slice(0, match.indexOf(":")).trim(),
+      );
+      assert.equal(names.length, 21, `${view} redefines 21 semantic colors`);
+      assert.equal(
+        new Set(names).size,
+        names.length,
+        `${view} redefines each semantic color once`,
+      );
+    }
+  });
+
+  test("preserves the brand constants and a theme-aware mark on both views", async () => {
+    const { renderLiveShell } = await liveModule();
+    const views = [
+      ["the offline dashboard", styleBlock(renderDashboard(dashboardData(), EMPTY_OPTIONS))],
+      ["the live shell", styleBlock(renderLiveShell("n0nce-theme"))],
+    ] as const;
+    for (const [view, styles] of views) {
+      assert.match(styles, /--brand-paper:\s*#F7F3E9/i, `${view} keeps the paper constant`);
+      assert.match(styles, /--brand-ink:\s*#151411/i, `${view} keeps the ink constant`);
+      assert.match(styles, /--brand-accent:\s*#EC4020/i, `${view} keeps the accent constant`);
+
+      const inkStep = /\.brand-mark::before\s*\{([\s\S]*?)\}/.exec(styles)?.[1] ?? "";
+      assert.match(
+        inkStep,
+        /background:\s*var\(--text\)/,
+        `${view} inks the mark with the theme text color`,
+      );
+      const accent =
+        /\.brand-mark::after\s*\{[^}]*background:\s*var\(--brand-accent\)/.exec(styles)?.[0] ?? "";
+      assert.match(
+        accent,
+        /background:\s*var\(--brand-accent\)/,
+        `${view} keeps the mark accent on the brand vermilion`,
+      );
+    }
+  });
+
+  test("keeps the offline page scriptless with its ten-second refresh", () => {
+    const html = renderDashboard(dashboardData(), {
+      history: history(2),
+      liveAvailable: true,
+    });
+    assert.ok(!/<script\b/i.test(html), "the static page stays scriptless");
+    assert.match(
+      html,
+      /<meta http-equiv="refresh" content="10">/,
+      "the offline page still refreshes every ten seconds",
+    );
+    assert.match(
+      html,
+      /Content-Security-Policy[^>]*default-src 'none'/,
+      "the offline page still denies every source",
+    );
+  });
+
+  test("keeps the live shell pinned to its nonce", async () => {
+    const { renderLiveShell } = await liveModule();
+    const html = renderLiveShell("n0nce-theme-dark");
+    const scripts = html.match(/<script\b[^>]*>/gi) ?? [];
+    assert.equal(scripts.length, 1, "the theme adds no extra script");
+    assert.match(
+      scripts[0],
+      /\bnonce="n0nce-theme-dark"/,
+      "the only inline script still carries the caller nonce",
+    );
+    assert.ok(!/\.innerHTML\b/.test(html), "the live shell still avoids innerHTML");
   });
 });

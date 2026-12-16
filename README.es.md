@@ -75,11 +75,11 @@ Ante un error explícito de límite, el plugin:
 3. fija la elección, activa el perfil y verifica que el activo sea exactamente ese;
 4. escribe la confirmación en el registro e inicia el intento de continuar el trabajo.
 
-Solo reacciona a los errores explícitos de límite que OpenCode marca como `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit`, y solo para el proveedor `openai`. El cambio se hace con la API habitual de activación de un perfil ya conectado: no se leen tokens y no hace falta volver a iniciar sesión.
+Solo reacciona para el proveedor `openai`, y solo ante una cuota agotada o un fallo de cuenta confirmado: los tipos de cuota `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit`, o un error `provider.auth` que traiga un `needs_auth` anidado reciente correspondiente a ese mismo perfil, o cuyo `code`/`error.code` del JSON de `response.body` sea exactamente `subscription_sharing_invalid_user` o `chatpass_v2_invalid_authorization_context`. Un 429 genérico, un bloqueo geográfico, un fallo de red o un 5xx no son límite agotado y no provocan conmutación. El cambio se hace con la API habitual de activación de un perfil ya conectado: no se leen tokens y no hace falta volver a iniciar sesión.
 
 El orden de recorrido lo determinan los números permanentes de perfil del panel: los perfiles van en orden ascendente de número, en círculo, empezando estrictamente después del actual, de modo que cada perfil conserva su lugar con independencia del orden en que OpenCode devolvió la lista de conexiones. Los perfiles cuyo número aún no se conoce van después de los numerados, en el orden de los códigos de sus identificadores. Si los números no están disponibles o la proyección es incorrecta (tamaño equivocado, repetido, no entero), se descarta el orden completo y el recorrido usa ese mismo orden determinista de identificadores. El orden se calcula una vez por conmutación, no hay aleatoriedad y el perfil actual nunca se vuelve a elegir.
 
-Cada perfil se prueba como máximo una vez por cadena secuencial de fallos. Cuando no quedan perfiles aptos en la cadena, la conmutación se detiene. La memoria de la cadena se reinicia tras un paso correcto confirmado en el perfil actual, tras un cambio manual de perfil y 120 segundos después de la última conmutación; a partir de ahí todos los perfiles aptos vuelven a estar disponibles. El intervalo mínimo entre conmutaciones es de 60 segundos; se hace una excepción para un error en el perfil que acaba de confirmarse tras la conmutación, porque de lo contrario la cadena no podría continuar.
+Cada perfil se prueba como máximo una vez por cadena secuencial de fallos. Cuando se completa una vuelta sin ningún perfil apto, la cadena se detiene y ese agotamiento se cuenta una sola vez, sin repetir la vuelta. Cuando no quedan perfiles aptos en la cadena, la conmutación se detiene. La memoria de la cadena se reinicia tras un paso correcto confirmado en el perfil actual, tras un cambio manual de perfil y 120 segundos después de la última conmutación; a partir de ahí todos los perfiles aptos vuelven a estar disponibles. El intervalo mínimo entre conmutaciones es de 60 segundos; se hace una excepción para un error en el perfil que acaba de confirmarse tras la conmutación, porque de lo contrario la cadena no podría continuar.
 
 Los identificadores duplicados en la lista de conexiones y una respuesta de la API incompleta o incomprensible se interpretan como «no se puede conmutar»: el plugin prefiere no cambiar el perfil antes que elegir el equivocado.
 
@@ -115,7 +115,9 @@ Después, `/reload`. Los archivos de `~/Library/Logs/OpenCodeRotation/` se conse
 
 ## Configuración
 
-No hay nada que configurar. Basta con el directorio `plugins/opencode-gpt-rotation` en `~/.config/opencode/plugins/`; si el plugin no se carga, ejecuta `/reload`. El plugin no modifica `opencode.json` ni otros archivos de OpenCode, y `/reload` recarga los plugins sin reiniciar la aplicación.
+La rotación no necesita configuración: basta con el directorio `plugins/opencode-gpt-rotation` en `~/.config/opencode/plugins/`; si el plugin no se carga, ejecuta `/reload`. El plugin no modifica `opencode.json` ni otros archivos de OpenCode, y `/reload` recarga los plugins sin reiniciar la aplicación.
+
+La única excepción es el panel, que se habilita por entorno y no por `opencode.json`: exige `OPENAI_OAUTH_PATCHES=1` y `OPENAI_OAUTH_DASHBOARD=1` definidas literalmente antes de que arranque el servidor de OpenCode. Si falta una de las dos, el panel no existe; la rotación sigue funcionando igual.
 
 Los perfiles deben estar conectados mediante OAuth. Los perfiles con clave de API, con error de inicio de sesión y los que requieren volver a iniciar sesión no participan en la rotación.
 
@@ -136,6 +138,8 @@ Los archivos viven en `~/Library/Logs/OpenCodeRotation/` y no aparecen a la vez:
 | --- | --- | --- |
 | `usage.json` | Estadísticas locales | En el primer arranque del plugin |
 | `usage.html` | Panel HTML, se relee cada 10 segundos | Se crea junto a `usage.json` |
+| `dashboard-launch.html` | Página de lanzamiento del panel, se relee cada 2 segundos | Solo con el panel habilitado |
+| `error-history.json` | Hasta 100 errores y agotamientos, saneados y sin datos privados | Se escribe en cada error, haya panel o no |
 | `rotation.log` | Conmutaciones confirmadas y motivos por los que se descartó una | Con el primer evento registrado |
 | `rotation.log.1` | Registro anterior | Al superar 256 KiB |
 
@@ -166,6 +170,19 @@ El panel muestra:
 | Solicitudes no atribuidas | Peticiones que no se pudieron asociar a ningún perfil |
 
 Las estadísticas son una estimación a partir de eventos de OpenCode, no datos de facturación de OpenAI.
+
+### Panel
+
+Con `OPENAI_OAUTH_PATCHES=1` y `OPENAI_OAUTH_DASHBOARD=1` definidas literalmente antes de que arranque el servidor, el plugin sirve un panel en `localhost`:
+
+- Cabecera con el estado de la rotación; el tema oscuro sigue automáticamente al tema del sistema.
+- Todos los perfiles conectados, con etiquetas saneadas y su número `#N`.
+- Historial de eventos paginado, 10 eventos por página.
+- Se relee cada 2 segundos; `usage.html` estático se relee cada 10 segundos.
+- `error-history.json` conserva los 100 últimos errores, para consultar el motivo de uno concreto.
+- Permite el cambio manual de perfil y, opcionalmente, una única recuperación apta del chat o del goal, con las mismas condiciones descritas en Uso.
+
+El acceso es local. El enlace de lanzamiento es de un solo uso y caduca a los 60 segundos; es distinto de las sesiones autenticadas del panel. El panel se cierra tras 15 minutos de inactividad. Puede haber como máximo cuatro sesiones autenticadas; el quinto inicio de sesión correcto sustituye a la sesión usada menos recientemente, no al enlace.
 
 <a id="privacy"></a>
 
@@ -209,16 +226,16 @@ Cuando la conmutación se confirma pero no hay continuación, el registro lo exp
 | `expired` | Se cumplieron los 5 segundos; el intento se abandona |
 | `goal-returned`, `prompt-returned` | `/goal resume` o el envío del mensaje volvieron sin error; no demuestran que el modelo haya continuado el trabajo |
 
-El panel `usage.html` se abre en local, sin JavaScript ni recursos externos; sus contadores se actualizan en la siguiente escritura de estado y la página relee el archivo cada 10 segundos.
+`usage.html` se abre en local, sin JavaScript ni recursos externos; sus contadores se actualizan en la siguiente escritura de estado y la página relee el archivo cada 10 segundos. El panel se sirve en `localhost` y se relee cada 2 segundos; `error-history.json` guarda los 100 últimos errores cuando necesitas el motivo de uno concreto.
 
 <a id="faq"></a>
 
 ## Preguntas frecuentes
 
 <details>
-<summary>¿Se cambia el perfil ante cualquier 429 o error de red?</summary>
+<summary>¿Se cambia el perfil ante cualquier 429, un bloqueo geográfico o un error de red?</summary>
 
-No. Solo son aptos `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit` del proveedor `openai`. Un 429 normal, un timeout y un fallo de red se consideran temporales y no activan la rotación.
+No. Solo cuentan las cuotas agotadas y los fallos de cuenta confirmados del proveedor `openai`: los tipos de cuota `provider.chatgpt-limit` y `provider.chatgpt-workspace-limit`, o un error `provider.auth` con un `needs_auth` anidado reciente del mismo perfil o con `code`/`error.code` exactamente `subscription_sharing_invalid_user` o `chatpass_v2_invalid_authorization_context`. Un 429 genérico, un timeout, un fallo de red y un 5xx se consideran temporales y no activan la rotación; un bloqueo geográfico tampoco la activa.
 
 </details>
 

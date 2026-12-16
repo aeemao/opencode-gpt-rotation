@@ -61,7 +61,7 @@ All options are optional environment variables. The continuation and classificat
 
 | Variable | Type | Default | Effect |
 |---|---|---|---|
-| `OPENAI_OAUTH_PATCHES` | exact raw `1` | off | Master switch for the local patches. Enabled only when the raw value is exactly `1`; no trimming and no case folding, so ` 1`, `1 `, `true`, `01` and every other value leave the patches off. Unset or empty is also off. |
+| `OPENAI_OAUTH_PATCHES` | legacy flag | off | Master switch for the local patches. Parsed as a legacy flag: the value is trimmed and lower-cased, and the patches are off only when it is unset, empty, `0` or `false`. ` 1 `, `TRUE` and any other value enable them. |
 | `OPENAI_OAUTH_DASHBOARD` | exact raw `1` | off | Starts the private loopback dashboard. Enabled only when its raw value is exactly `1` **and** `OPENAI_OAUTH_PATCHES` is exactly `1`; `true`, padded or quoted values and every other value leave it off and nothing listens. |
 | `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | positive integer, milliseconds | `5000`, opt-in | Window after a quota failure in which the continuation message is admitted. Capped at `30000`; larger values are clamped. Empty, non-numeric or non-positive falls back to the default. |
 | `OPENAI_OAUTH_SYNTHETIC_USER` | boolean-ish | off | Treats synthetic `<background-result …>` messages as user input, so they close the current turn. Only meaningful with `OPENAI_OAUTH_PATCHES` enabled. |
@@ -75,7 +75,7 @@ export OPENAI_OAUTH_RECOVERY_TIMEOUT_MS=10000
 export OPENAI_OAUTH_SYNTHETIC_USER=1
 ```
 
-`OPENAI_OAUTH_PATCHES` and `OPENAI_OAUTH_DASHBOARD` are compared raw and are read when the plugin starts, so export both as exactly `1` **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted value is treated as off. The continuation and classification options are read per call.
+`OPENAI_OAUTH_PATCHES` is parsed as a legacy flag (trimmed, lower-cased; off only when unset, empty, `0` or `false`), while `OPENAI_OAUTH_DASHBOARD` is compared raw and untrimmed and additionally requires `OPENAI_OAUTH_PATCHES` to be exactly `1`. Both are read when the plugin starts, so export them **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted dashboard value is treated as off. The continuation and classification options are read per call.
 
 ## Dashboard
 
@@ -85,6 +85,9 @@ The dashboard is opt-in: it exists only when `OPENAI_OAUTH_DASHBOARD` and `OPENA
 - **Authenticated.** Every request carries a token; unauthenticated requests are rejected. The page shows no tokens, credentials or raw credential ids — only runtime-derived connection labels, kept in memory and never persisted.
 - **Opening it.** The plugin writes a private `dashboard-launch.html` into the `OpenCodeRotation` directory. Open that file in a browser; it carries a one-use link.
 - **The link is sensitive.** The link is valid for 60 seconds and only once. Anyone holding it can act on the dashboard while it is valid, so do not copy or share the file. When the link expires or has been used, reopen `dashboard-launch.html` to obtain a fresh one.
+- **Profile capacity.** The dashboard shows all profiles at once; four connected logins are kept, and a fifth valid login replaces the least recently used of the four.
+- **Navigation.** Views are reached from the header navigation.
+- **Dark mode.** Appearance follows the operating system's dark-mode setting.
 - **Session lifetime.** An authenticated session is idle for 15 minutes and then ends. The dashboard's own idle clock restarts only when the listener starts, on a successful bootstrap and on an authenticated Switch; read polling does not touch it. After 15 idle minutes the listener closes and the plugin removes `dashboard-launch.html`, so the dashboard is gone rather than suspended. Run a plugin reload (`/reload`) to start a new listener and get a fresh launcher; reopening the old file does nothing once it is gone.
 - **Manual switching.** Switch activates another already-connected profile and nothing else — it starts no prompt. Switch and resume activates the profile and continues the interrupted turn, but only for a unique eligible interruption; otherwise it behaves like Switch. The eligibility conditions are the ones in [Behaviour](#behaviour).
 - **Read-only views.** The dashboard shows live status and the log and error views described under [Data and reporting](#data-and-reporting); those views change nothing.
@@ -100,7 +103,7 @@ On supported systems, `OpenCodeRotation` lives in the platform state/log locatio
 | `rotation.log` | switches and suppression reasons; rolled to `rotation.log.1` at 256 KB |
 | `error-history.json` | the latest 100 sanitized errors and alerts, bounded and private, separate from `rotation.log` |
 | `usage.json` | per-profile counters: numbers `#N`, requests, errors, tokens. Credential ids are stored as SHA-256 with a local salt |
-| `usage.html` | passive static panel rendered from `usage.json` and the error history: at most 8 profiles and 10 combined log rows per page, no JavaScript and no controls |
+| `usage.html` | passive static panel rendered from `usage.json` and the error history: every profile at once and 10 combined log rows per page, no JavaScript and no controls |
 | `dashboard-launch.html` | private browser launcher for the opt-in dashboard; holds the one-use 60-second link described under [Dashboard](#dashboard) |
 
 No tokens, email addresses or raw credential ids are written to these files. Profile numbers `#N` are stable across upgrades on supported systems. `dashboard-launch.html` is a live access link, not a report: anyone who can read it can act on the dashboard while the link is valid.

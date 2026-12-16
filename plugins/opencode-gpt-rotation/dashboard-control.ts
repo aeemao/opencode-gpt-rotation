@@ -817,7 +817,7 @@ async function serveBootstrap(
     sendError(res, 403, 'forbidden')
     return
   }
-  if (now > current.expiresAt) {
+  if (now >= current.expiresAt) {
     state.launch = undefined
     void rotateLaunch(state)
     sendError(res, 403, 'forbidden')
@@ -836,18 +836,25 @@ async function serveBootstrap(
     sendError(res, 400, 'bad-request')
     return
   }
-  if (state.launch !== current || Date.now() > current.expiresAt) {
+  const committedAt = Date.now()
+  if (state.launch !== current || committedAt >= current.expiresAt) {
     sendError(res, 403, 'forbidden')
     return
   }
-  pruneSessions(state, now)
-  if (state.sessions.length >= MAX_SESSIONS) {
-    sendError(res, 503, 'unavailable')
-    return
-  }
-  state.launch = undefined
   const sessionToken = randomBytes(TOKEN_BYTES).toString('base64url')
-  state.sessions.push({ digest: digest(sessionToken), lastSeen: now })
+  const sessionDigest = digest(sessionToken)
+  pruneSessions(state, committedAt)
+  state.launch = undefined
+  if (state.sessions.length >= MAX_SESSIONS) {
+    let oldestIndex = 0
+    for (let index = 1; index < state.sessions.length; index += 1) {
+      if (state.sessions[index].lastSeen < state.sessions[oldestIndex].lastSeen) {
+        oldestIndex = index
+      }
+    }
+    state.sessions.splice(oldestIndex, 1)
+  }
+  state.sessions.push({ digest: sessionDigest, lastSeen: committedAt })
   scheduleIdleShutdown(state)
   sendJson(res, 200, { token: sessionToken })
   void rotateLaunch(state)
@@ -865,6 +872,11 @@ async function serveView(
   }
   if (!isExactObject(body.value, [])) {
     sendError(res, 400, 'bad-request')
+    return
+  }
+  const now = Date.now()
+  if (state.closed || !authenticate(state, req, now, false)) {
+    sendError(res, 403, 'forbidden')
     return
   }
   let view: LiveView | undefined
@@ -893,6 +905,11 @@ async function serveSwitch(
   const request = parseSwitchRequest(body.value)
   if (request === undefined) {
     sendError(res, 400, 'bad-request')
+    return
+  }
+  const now = Date.now()
+  if (state.closed || !authenticate(state, req, now, false)) {
+    sendError(res, 403, 'forbidden')
     return
   }
   let reply: SwitchReply | undefined

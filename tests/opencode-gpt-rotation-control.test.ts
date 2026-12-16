@@ -1812,3 +1812,581 @@ describe("policy.activateManual", () => {
     },
   );
 });
+
+/* ------------------------------------------------------------------ */
+/* session capacity                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The surface keeps at most four sessions. A fifth successful exchange must
+ * replace the session with the minimum `lastSeen`, an exact `lastSeen` tie must
+ * go to the earliest inserted session, and only a successful exchange may
+ * displace a session: an invalid, expired, replayed or malformed launch is
+ * refused and leaves every live session intact. Only `/switch` renews a
+ * session, so `/view` can probe a token without changing the replacement order.
+ *
+ * `Date.now` is replaced for the duration of a case, so the 60 second launch
+ * TTL and the 15 minute idle window are exercised with controlled timestamps
+ * rather than sleeps; real timers stay intact because the launcher rotation and
+ * the request round trips still have to complete.
+ */
+const LAUNCH_TTL_MS = 60_000;
+const BASE_TIME = 1_700_000_000_000;
+const STEP_MS = 10_000;
+
+type FakeClock = Readonly<{ advance: (ms: number) => void }>;
+
+/** Freeze `Date.now` before the dashboard starts, then always restore it. */
+async function withDashboardAt(
+  start: number,
+  run: (flow: Flow, clock: FakeClock) => Promise<void>,
+): Promise<void> {
+  const realNow = Date.now;
+  let current = start;
+  Date.now = () => current;
+  try {
+    await withDashboard((flow) =>
+      run(flow, {
+        advance(ms: number): void {
+          current += ms;
+        },
+      }),
+    );
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+type ControlSession = Readonly<{ token: string; spentLaunch: string }>;
+
+/** Exchange the current capability, then wait for the rotated launcher. */
+async function openSession(directory: string): Promise<ControlSession> {
+  const { launchToken } = readLauncher(directory);
+  const { token } = await bootstrap(directory);
+  await waitForNewLauncher(directory, launchToken);
+  return { token, spentLaunch: launchToken };
+}
+
+/** `/view` is a read: it never renews, so a probe keeps the order unchanged. */
+async function viewStatus(origin: string, token: string): Promise<number> {
+  const response = await send(origin, {
+    method: "POST",
+    path: "/view",
+    headers: { ...trustedHeaders(origin), Authorization: `Bearer ${token}` },
+    body: "{}",
+  });
+  return response.status;
+}
+
+/** One exchange attempt reported as a status; the token is never printed. */
+async function attemptBootstrap(
+  origin: string,
+  launchToken: string,
+  body = "{}",
+): Promise<{ status: number; token?: string }> {
+  const response = await send(origin, {
+    method: "POST",
+    path: "/bootstrap",
+    headers: {
+      ...trustedHeaders(origin),
+      Authorization: `Bearer ${launchToken}`,
+    },
+    body,
+  });
+  if (response.status !== 200) return { status: response.status };
+  const parsed = JSON.parse(response.body) as { token?: unknown };
+  const token = typeof parsed.token === "string" ? parsed.token : undefined;
+  return { status: 200, token };
+}
+
+/** Assert one session's availability without disclosing its token. */
+async function assertSessionStatus(
+  origin: string,
+  label: string,
+  token: string,
+  expected: number,
+): Promise<void> {
+  assert.equal(
+    await viewStatus(origin, token),
+    expected,
+    `${label} must be ${expected === 200 ? "served" : "refused"} by /view`,
+  );
+}
+
+/** A refused exchange must leave every live session served. */
+async function assertEverySessionServed(
+  origin: string,
+  sessions: readonly ControlSession[],
+  label: string,
+): Promise<void> {
+  for (const [index, session] of sessions.entries()) {
+    assert.equal(
+      await viewStatus(origin, session.token),
+      200,
+      `${label} must not displace session ${index + 1}`,
+    );
+  }
+}
+
+type HeldPost = Readonly<{
+  response: Promise<RawResponse>;
+  flushed: Promise<void>;
+  deniedBeforeBody: () => boolean;
+  finish: () => void;
+}>;
+
+/**
+ * Open an authenticated `POST` and hold its body back. The server reads and
+ * authenticates the headers, then waits for the rest, so the completion window
+ * is explicit. `deniedBeforeBody()` reports whether a response arrived while the
+ * body was still held, which lets a case prove that the request really was
+ * authenticated before its body was completed instead of assuming it.
+ */
+function holdProtectedPost(
+  origin: string,
+  path: string,
+  token: string,
+  body: string,
+  splitAt: number,
+): HeldPost {
+  const url = new URL(path, origin);
+  const payload = Buffer.from(body, "utf8");
+  let completed = false;
+  let early = false;
+  let request!: http.ClientRequest;
+  let markFlushed: () => void = () => {};
+  const flushed = new Promise<void>((resolve) => {
+    markFlushed = resolve;
+  });
+  const response = new Promise<RawResponse>((resolve, reject) => {
+    request = http.request(
+      {
+        host: url.hostname,
+        port: Number(url.port),
+        path: url.pathname,
+        method: "POST",
+        headers: {
+          ...trustedHeaders(origin),
+          Authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "Content-Length": String(payload.length),
+        },
+        agent: false,
+        timeout: 3_000,
+      },
+      (res) => {
+        early = !completed;
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    request.on("timeout", () =>
+      request.destroy(new Error("held control request timed out")),
+    );
+    request.on("error", reject);
+    request.write(payload.subarray(0, splitAt), () => markFlushed());
+  });
+  return {
+    response,
+    flushed,
+    deniedBeforeBody: () => early,
+    finish(): void {
+      completed = true;
+      request.write(payload.subarray(splitAt));
+      request.end();
+    },
+  };
+}
+
+/** Let the loop deliver held bytes to the server: a yield, never a sleep. */
+async function yieldToServer(turns = 3): Promise<void> {
+  for (let index = 0; index < turns; index += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+describe("dashboard control session capacity", () => {
+  test(
+    "replaces the minimum lastSeen session on a fifth exchange",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+        const first = await openSession(directory);
+        clock.advance(STEP_MS);
+        const second = await openSession(directory);
+        clock.advance(STEP_MS);
+        const third = await openSession(directory);
+        clock.advance(STEP_MS);
+        const fourth = await openSession(directory);
+        await assertSessionStatus(origin, "the first session", first.token, 200);
+
+        clock.advance(STEP_MS);
+        const fifth = await openSession(directory);
+
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+        await assertSessionStatus(
+          origin,
+          "the minimum lastSeen session",
+          first.token,
+          403,
+        );
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+        assert.deepEqual(calls.switch, [], "replacement must never switch");
+      });
+    },
+  );
+
+  test(
+    "protects a session renewed through /switch from replacement",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+        const first = await openSession(directory);
+        clock.advance(STEP_MS);
+        const second = await openSession(directory);
+        clock.advance(STEP_MS);
+        const third = await openSession(directory);
+        clock.advance(STEP_MS);
+        const fourth = await openSession(directory);
+
+        clock.advance(STEP_MS);
+        const renew = await send(origin, {
+          method: "POST",
+          path: "/switch",
+          headers: {
+            ...trustedHeaders(origin),
+            Authorization: `Bearer ${first.token}`,
+          },
+          body: jsonBody({ target: 3, revision: "r1", resume: false }),
+        });
+        assert.equal(renew.status, 200, "the renewing switch must be served");
+        assert.equal(calls.switch.length, 1, "one renewal reaches the host");
+
+        clock.advance(STEP_MS);
+        const fifth = await openSession(directory);
+
+        await assertSessionStatus(
+          origin,
+          "the session renewed through /switch",
+          first.token,
+          200,
+        );
+        await assertSessionStatus(
+          origin,
+          "the next minimum lastSeen session",
+          second.token,
+          403,
+        );
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+        assert.equal(
+          calls.switch.length,
+          1,
+          "probing a session must never reach the host as a switch",
+        );
+      });
+    },
+  );
+
+  test(
+    "breaks an exact lastSeen tie by earliest insertion",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin }) => {
+        /* One frozen instant: all four sessions carry exactly the same lastSeen. */
+        const first = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+        const fifth = await openSession(directory);
+
+        await assertSessionStatus(
+          origin,
+          "the earliest inserted tied session",
+          first.token,
+          403,
+        );
+        await assertSessionStatus(origin, "the second tied session", second.token, 200);
+        await assertSessionStatus(origin, "the third tied session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth tied session", fourth.token, 200);
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+      });
+    },
+  );
+
+  test(
+    "refuses an invalid, malformed, replayed or expired launch at capacity without displacing a session",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+        const first = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+        const live = [first, second, third, fourth];
+
+        const invalid = await attemptBootstrap(origin, "A".repeat(43));
+        assert.equal(invalid.status, 403, "an unknown capability must be refused");
+        await assertEverySessionServed(origin, live, "an invalid capability");
+
+        const malformed = await attemptBootstrap(
+          origin,
+          readLauncher(directory).launchToken,
+          jsonBody({ extra: 1 }),
+        );
+        assert.equal(malformed.status, 400, "a body other than {} must be refused");
+        await assertEverySessionServed(origin, live, "a malformed launch body");
+
+        const replayed = await attemptBootstrap(origin, fourth.spentLaunch);
+        assert.equal(replayed.status, 403, "a spent capability must stay spent");
+        await assertEverySessionServed(origin, live, "a replayed capability");
+
+        clock.advance(LAUNCH_TTL_MS + 1);
+        const expiredLaunch = readLauncher(directory).launchToken;
+        const expired = await attemptBootstrap(origin, expiredLaunch);
+        assert.equal(expired.status, 403, "a capability older than sixty seconds must be refused");
+        await waitForNewLauncher(directory, expiredLaunch);
+        await assertEverySessionServed(origin, live, "an expired capability");
+        assert.deepEqual(calls.switch, [], "a refused launch must never switch");
+
+        const fifth = await openSession(directory);
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+        await assertSessionStatus(
+          origin,
+          "the earliest tied session",
+          first.token,
+          403,
+        );
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+      });
+    },
+  );
+
+  test(
+    "serves exactly one of two concurrent exchanges of the same capability",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }) => {
+        const first = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+
+        const { launchToken } = readLauncher(directory);
+        const results = await Promise.all([
+          attemptBootstrap(origin, launchToken),
+          attemptBootstrap(origin, launchToken),
+        ]);
+
+        const winners = results.filter((result) => result.status === 200);
+        const losers = results.filter((result) => result.status !== 200);
+        assert.equal(winners.length, 1, "a capability must be exchangeable exactly once");
+        assert.equal(losers.length, 1, "the concurrent loser must be refused");
+        assert.equal(losers[0].status, 403, "the concurrent loser must be unauthenticated");
+        const winner = winners[0].token;
+        assert.equal(typeof winner, "string", "the winning exchange must return a session");
+        assert.match(
+          winner as string,
+          /^[A-Za-z0-9_-]{43}$/,
+          "the winning session must be 256 bits of base64url",
+        );
+
+        await assertSessionStatus(origin, "the earliest tied session", first.token, 403);
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+        await assertSessionStatus(origin, "the winning session", winner as string, 200);
+        assert.deepEqual(calls.switch, [], "a concurrent exchange must never switch");
+      });
+    },
+  );
+
+  test(
+    "denies /switch from a replaced session without activating",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }) => {
+        const replaced = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+        const fifth = await openSession(directory);
+
+        await assertSessionStatus(origin, "the replaced session", replaced.token, 403);
+
+        const live = await send(origin, {
+          method: "POST",
+          path: "/switch",
+          headers: {
+            ...trustedHeaders(origin),
+            Authorization: `Bearer ${fifth.token}`,
+          },
+          body: jsonBody({ target: 3, revision: "r1", resume: false }),
+        });
+        assert.equal(live.status, 200, "a live session must still be able to switch");
+        assert.equal(calls.switch.length, 1);
+
+        const denied = await send(origin, {
+          method: "POST",
+          path: "/switch",
+          headers: {
+            ...trustedHeaders(origin),
+            Authorization: `Bearer ${replaced.token}`,
+          },
+          body: jsonBody({ target: 3, revision: "r1", resume: false }),
+        });
+        assert.equal(denied.status, 403, "a replaced session must be refused");
+        assert.equal(
+          calls.switch.length,
+          1,
+          "a replaced session must never reach activation",
+        );
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+      });
+    },
+  );
+
+  test(
+    "frees an expired session before choosing an eviction victim",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+        /*
+         * Three sessions just inside the fifteen minute idle window and one
+         * well outside it. Every hop under the launch TTL opens directly; the
+         * single long hop is crossed through the documented expiry path, since
+         * the launch is only valid for sixty seconds.
+         */
+        const stale = await openSession(directory);
+        clock.advance(59_000);
+        const second = await openSession(directory);
+        clock.advance(59_000);
+        const third = await openSession(directory);
+        clock.advance(59_000);
+        const fourth = await openSession(directory);
+
+        clock.advance(750_000);
+        const expiredLaunch = readLauncher(directory).launchToken;
+        const refused = await attemptBootstrap(origin, expiredLaunch);
+        assert.equal(refused.status, 403, "the launch must have expired by now");
+        await waitForNewLauncher(directory, expiredLaunch);
+        await assertSessionStatus(origin, "the idle session", stale.token, 403);
+
+        const fifth = await openSession(directory);
+
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+        assert.deepEqual(calls.switch, [], "pruning must never switch");
+      });
+    },
+  );
+
+  test(
+    "denies a protected POST that completes after its session is replaced",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }) => {
+        const first = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+
+        /*
+         * Tied frozen time: the renewing switch cannot lift `first` above its
+         * peers, so `first` stays the earliest inserted session and is exactly
+         * the one the next exchange replaces while its requests are in flight.
+         */
+        const switchBody = jsonBody({ target: 3, revision: "r1", resume: false });
+        const heldSwitch = holdProtectedPost(origin, "/switch", first.token, switchBody, 8);
+        const heldView = holdProtectedPost(origin, "/view", first.token, "{}", 1);
+        await Promise.all([heldSwitch.flushed, heldView.flushed]);
+        await yieldToServer();
+
+        const fifth = await openSession(directory);
+        await assertSessionStatus(origin, "the replaced session", first.token, 403);
+
+        heldSwitch.finish();
+        heldView.finish();
+        const [switchReply, viewReply] = await Promise.all([
+          heldSwitch.response,
+          heldView.response,
+        ]);
+
+        assert.equal(
+          heldSwitch.deniedBeforeBody(),
+          false,
+          "the held switch must be authenticated before its body is completed",
+        );
+        assert.equal(
+          heldView.deniedBeforeBody(),
+          false,
+          "the held view must be authenticated before its body is completed",
+        );
+        assert.equal(
+          switchReply.status,
+          403,
+          "a switch completed by a replaced session must be refused",
+        );
+        assert.equal(
+          viewReply.status,
+          403,
+          "a view completed by a replaced session must be refused",
+        );
+        assert.deepEqual(
+          calls.switch,
+          [],
+          "a completed switch must never reach the host",
+        );
+        assert.equal(calls.view, 0, "a completed view must never reach the host");
+        await assertSessionStatus(origin, "the second session", second.token, 200);
+        await assertSessionStatus(origin, "the third session", third.token, 200);
+        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+        await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+      });
+    },
+  );
+
+  test(
+    "refuses the launch capability at exactly sixty seconds",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+        const first = await openSession(directory);
+        const second = await openSession(directory);
+        const third = await openSession(directory);
+        const fourth = await openSession(directory);
+        const live = [first, second, third, fourth];
+
+        /* The last rotation happened at the tied instant, so this is exactly TTL. */
+        clock.advance(LAUNCH_TTL_MS);
+        const boundary = await attemptBootstrap(
+          origin,
+          readLauncher(directory).launchToken,
+        );
+        assert.equal(
+          boundary.status,
+          403,
+          "a capability must be dead at exactly sixty seconds",
+        );
+        await assertEverySessionServed(origin, live, "a launch at the sixty second boundary");
+        assert.deepEqual(calls.switch, [], "an expired launch must never switch");
+      });
+    },
+  );
+});
