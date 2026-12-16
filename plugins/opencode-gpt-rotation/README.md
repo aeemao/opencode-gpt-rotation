@@ -1,179 +1,130 @@
 # opencode-gpt-rotation
 
-Плагин OpenCode V2, который автоматически переключает активный OpenAI OAuth-профиль при явном исчерпании квоты и продолжает прерванную работу в той же сессии.
+OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request fails with an explicit quota error, then continues the interrupted turn in the same session.
 
-- ID плагина: `opencode-gpt-rotation` (`index.ts:293`).
-- Проверено на OpenCode V2 Desktop 2.5.1. Плагин использует внутренние API и события OpenCode V2, на других версиях поведение не гарантируется.
-- Это объединённая версия: поведение версии друга (ротация, цепочка, кулдауны, продолжение) плюс локальные патчи (пул `codex-pool`, fallback-ротация, защита от злоупотреблений, флаги).
+- Plugin id: `opencode-gpt-rotation`.
+- Built against OpenCode V2 internal APIs and events. Other versions are unverified.
+- Local patches are **off by default**: with `OPENAI_OAUTH_PATCHES` unset, behaviour matches the upstream version. See [Options](#options).
 
-## Требования
+## Requirements
 
-- Windows, macOS или Linux.
-- Аккаунты уже подключены через OAuth в OpenCode. API-ключи и профили, требующие повторного входа, в ротации не участвуют.
-- Плагин не работает с паролями и токенами: он только активирует уже подключённый профиль штатным API (`ctx.credential.activate`).
+- Accounts are already connected through OAuth in OpenCode. API keys and profiles that need a fresh sign-in are not part of rotation.
+- The plugin never handles tokens or secrets. It activates an already connected profile through `ctx.credential.activate` and does nothing else with credentials.
 
-## Установка
+## Install
 
-Папка установки: `~/.config/opencode/plugins/opencode-gpt-rotation`, на Windows `%USERPROFILE%\.config\opencode\plugins\opencode-gpt-rotation`.
+Target directory: `~/.config/opencode/plugins/opencode-gpt-rotation`.
 
 ```bash
 mkdir -p ~/.config/opencode/plugins
 cp -R opencode-gpt-rotation ~/.config/opencode/plugins/opencode-gpt-rotation
 ```
 
-```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\opencode\plugins" | Out-Null
-Copy-Item -Recurse -Force .\opencode-gpt-rotation "$env:USERPROFILE\.config\opencode\plugins\opencode-gpt-rotation"
-```
+No entry in `opencode.json` is needed; everything under `plugins/` is loaded automatically. Restart OpenCode or run `/reload` afterwards.
 
-Запись в `opencode.json` не нужна: всё, что лежит в `plugins/`, подхватывается автоматически. После копирования перезапустите OpenCode или выполните `/reload`.
-
-Проверка:
+Verify:
 
 ```bash
 opencode plugin list
-opencode api get /api/plugin
 ```
 
-В списке должна быть запись `opencode-gpt-rotation` со статусом `active`.
+Expect an `opencode-gpt-rotation` entry with status `active`.
 
-### Обновление со старого `openai-oauth-rotation`
+### Do not run it beside `openai-oauth-rotation`
 
-> **Важно.** Старый плагин имеет в коде другой `id` — `openai-oauth-rotation`. Пока он лежит в каталоге плагинов, оба плагина работают одновременно и мешают друг другу (двойные активации, гонки ротации). Перед установкой этой версии старый плагин нужно **убрать** из каталога плагинов.
+The old plugin has a different id in its source. While its directory is present, both plugins run, activate profiles twice and race each other. Remove the old directory before installing this one:
 
 ```bash
 grep -rl "id: 'openai-oauth-rotation'" ~/.config/opencode/plugins
 mv ~/.config/opencode/plugins/openai-oauth-rotation ~/opencode-plugins-old/
 ```
 
-На Windows — `Move-Item "$env:USERPROFILE\.config\opencode\plugins\openai-oauth-rotation" "$env:USERPROFILE\opencode-plugins-old\"`.
+The `OpenCodeRotation` data directory is shared by both versions and is not deleted on upgrade: on supported systems, profile numbers `#N` and accumulated statistics survive.
 
-Каталог данных `OpenCodeRotation` (журнал, статистика, `guard.json`) общий для обеих версий и при обновлении **не удаляется**: номера профилей `#N` и накопленная статистика сохраняются.
+## Behaviour
 
-### Предусловие для Codex pool (рекомендуется)
+- **Quota only.** Rotation starts only on an exact, attributed error code on provider `openai`: `provider.chatgpt-limit` or `provider.chatgpt-workspace-limit`. Generic `429`, rate-limit, timeout and network errors are not quota and never rotate.
+- **Attribution required.** The error must belong to a specific tracked request and session. Ambiguous, unmatched, duplicated or unattributed events suppress rotation rather than guess (fail closed).
+- **Fixed exclusion.** A profile that hit quota is excluded for 30 minutes (`1_800_000` ms). The window is not configurable, is not extended by repeated failures inside it (the earliest expiry wins), and is not persisted across restarts.
+- **Reset on verified success.** A verified successful activation of a profile clears that profile's exclusion and failure state.
+- **Deterministic order.** Numbered profiles `#N` from `usage.json` (where it is written) are visited first in ascending order, remaining profiles after them ordered by id. Traversal is circular, starts strictly after the current profile and skips excluded profiles.
+- **Continuation.** After a verified switch the interrupted work is resumed in the same session: `/goal resume` when the failure paused a goal, otherwise one recovery message inside the same session, admitted only within the opt-in `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window of the failure. Default `5000` ms; the value is capped at `30000` ms, so a larger setting is clamped.
+- **Persistence is automatic and separate.** On supported systems `rotation.log`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
+- **Deliberately absent:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions and exponential backoff.
 
-`oc-codex-multi-auth` по умолчанию сам перебирает свои аккаунты и может держать запрос до ~10 минут, прежде чем вернуть 429. Чтобы плагин переключался сразу, отключите это в `~/.opencode/openai-codex-auth-config.json` (Windows: `C:\Users\<you>\.opencode\openai-codex-auth-config.json`):
+## Options
 
-```json
-{
-  "retryAllAccountsRateLimited": false
-}
-```
+All options are optional environment variables, read on each call, so a plugin reload applies a change.
 
-После изменения перезапустите OpenCode.
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `OPENAI_OAUTH_PATCHES` | boolean-ish | off | Master switch for the local patches. `0` or `false` (case-insensitive, trimmed) disables them; any other non-empty value enables. |
+| `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | positive integer, milliseconds | `5000`, opt-in | Window after a quota failure in which the continuation message is admitted. Capped at `30000`; larger values are clamped. Empty, non-numeric or non-positive falls back to the default. |
+| `OPENAI_OAUTH_SYNTHETIC_USER` | boolean-ish | off | Treats synthetic `<background-result …>` messages as user input, so they close the current turn. Only meaningful with `OPENAI_OAUTH_PATCHES` enabled. |
 
-## Что делает
-
-- **Ротация по квоте.** Переключает активный OAuth-профиль только при явной ошибке квоты: `provider.chatgpt-limit` и `provider.chatgpt-workspace-limit` на любом профиле `openai`, плюс `provider.rate-limit` — **только** на профиле `codex-pool` (так OpenCode отдаёт `all_accounts_rate_limited` от пула). Прочие 429, таймауты и сетевые ошибки квотой не считаются (`policy.ts:167-256`).
-- **Логическая группировка `codex-pool`.** Все host-креденшелы пула — `codex-multi-*`, `chatgpt-browser`, `chatgpt-headless` — это **один** профиль `codex-pool`; каждый `chatgpt-token-sharing` остаётся отдельным профилем. Тип метода определяется через `ctx.integration.connection.resolve` (не по имени аккаунта).
-- **Детерминированный порядок обхода.** Пронумерованные профили идут по возрастанию своих номеров из `usage.json`, остальные — после них в порядке id; обход круговой, начинается строго после текущего профиля, пропускает исключённые и заблокированные (`policy.ts:338-403`).
-- **Цепочка и кулдауны** (логика версии друга): кулдаун переключений 60 с, свежесть наблюдения 120 с, окно цепочки 120 с. Профиль, только что подтверждённый как активированный, может один раз обойти кулдаун и продолжить цепочку; завершённый ход или ручное переключение сбрасывают цепочку (`policy.ts:113-156`, `index.ts:3382-3403`).
-- **Автопродолжение.** После подтверждённого переключения: `/goal resume`, если был приостановлен goal, вызванный этим сбоем, иначе одно сообщение-восстановление в ту же сессию (`openaiOAuthRecovery` в метаданных). Синтетические сообщения `<background-result …>` считаются пользовательскими и служат границей хода. Окно восстановления — 30 с от сбоя.
-- **Fallback-ротация.** Если сбой не удалось сопоставить с конкретным запросом (ambiguous / unmatched), плагин всё равно ротирует — от текущего активного профиля (`index.ts:3193-3334`).
-- **Транзиентная ошибка пула.** `provider.auth` с текстом `api.responses.write` сразу после активации пула — это не квота: одна проверка-продолжение через ~2 с без ротации, потому что OpenCode ещё перезагружает провайдер пула (`index.ts:3051-3083`, `CODEX_POOL_SETTLE_MS = 2000`).
-- **Автовозврат с пула.** Пока `codex-pool` активен и ошибок нет, повода для ротации нет, поэтому после освобождения сессий (нет активных отслеживаемых OpenAI-сессий) плагин сам активирует первый доступный `chatgpt-token-sharing` профиль: одна активация, без исключений, кулдауна и сообщения о продолжении (`index.ts:2582-2641`).
-- **Совместимость путей.** Windows / macOS / Linux, права «только владелец», атомарная запись.
-
-## Защита от злоупотреблений (anti-abuse)
-
-- **Guard отозванного входа.** Если OpenCode сообщает `provider.auth` со словами «sign-in has expired or was revoked» / «Connect again», id этого креденшела сохраняется в `OpenCodeRotation/guard.json` и исключается из кандидатов примерно на 365 дней, а плагин сразу ротирует на следующий профиль синтетическим сбоем `provider.auth-revoked`. Событие `credential.updated` (свежий вход) снимает блокировку и чистит файл (`index.ts:3091-3128`, `guard.ts`). В `guard.json` только id креденшелов — без почты и токенов.
-- **Экспоненциальная выдержка с джиттером.** Каждый подряд идущий сбой одного профиля увеличивает его окно исключения: 1x, 2x, 4x и дальше плоско (множитель не больше 4), с потолком 24 ч и детерминированным джиттером 0–15 % (хеш от id и момента) (`policy.ts:500-539`).
-- **Кулдаун переключений** 60 с: повторные сбои не превращаются в шторм активаций.
-- **Никакого автовозврата в середине запроса.** Возврат с пула выполняется только когда отслеживаемых OpenAI-сессий не осталось, и никогда при занятом gate (`index.ts:2582-2587`, `3446-3448`).
-- **Ранний expiry не продлевается.** Повторный сбой внутри уже открытого окна не сдвигает срок: сохраняется самый ранний из двух, поэтому преждевременные ретраи не отодвигают реальное время сброса лимита (`policy.ts:739-752`).
-- **Fail closed.** Неизвестные формы данных, дубликаты в инвентаре, гонки и ambiguous-результаты ведут к отказу от ротации, а не к угадыванию.
-
-## Флаги
-
-Все флаги необязательные и по умолчанию **включены**. Значение `0` или `false` (без учёта регистра, с обрезкой пробелов) выключает флаг; отсутствующая или пустая переменная оставляет значение по умолчанию (`flags.ts:27-45`). Мастер-выключатель `OPENAI_OAUTH_PATCHES=0` возвращает поведение версии друга целиком, не трогая её собственные возможности.
-
-| Переменная | По умолчанию | Смысл |
-|---|---|---|
-| `OPENAI_OAUTH_PATCHES` | вкл | мастер-выключатель всех локальных патчей |
-| `OPENAI_OAUTH_CODEX_POOL` | вкл | логический профиль `codex-pool` и активация пула |
-| `OPENAI_OAUTH_FALLBACK_ROTATION` | вкл | ротация от текущего активного профиля при ambiguous/unmatched |
-| `OPENAI_OAUTH_POOL_SCOPE_RECOVERY` | вкл | выдержка 2 с для пула и повтор `provider.auth` + `api.responses.write` |
-| `OPENAI_OAUTH_PREFER_TOKEN_SHARING` | вкл | автовозврат с `codex-pool` на `chatgpt-token-sharing` |
-| `OPENAI_OAUTH_SYNTHETIC_USER` | вкл | `<background-result …>` считается пользовательским сообщением |
-| `OPENAI_OAUTH_ANTIABUSE` | вкл | зонт для двух флагов ниже |
-| `OPENAI_OAUTH_AUTH_GUARD` | вкл | блокировка и обход отозванного входа (`guard.json`) |
-| `OPENAI_OAUTH_BACKOFF` | вкл | экспоненциальное окно исключения с джиттером |
-| `OPENAI_OAUTH_ROTATION_EXCLUSION_MS` | `18000000` (5 ч); при `OPENAI_OAUTH_PATCHES=0` — `1800000` (30 мин) | окно исключения профиля, положительное целое в мс |
-| `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | `30000`; при `OPENAI_OAUTH_PATCHES=0` — `5000` | окно автопродолжения, положительное целое в мс |
-
-Числовые переменные: нечисловое, неположительное или пустое значение заменяется значением по умолчанию. Флаги читаются при каждом вызове, поэтому для смены значения достаточно перезагрузки плагина.
-
-## Журнал, статистика и пути
-
-Каталог `OpenCodeRotation`:
-
-- Windows: `%LOCALAPPDATA%\OpenCodeRotation` (обычно `C:\Users\<you>\AppData\Local\OpenCodeRotation`)
-- macOS: `~/Library/Logs/OpenCodeRotation`
-- Linux: `~/.local/state/OpenCodeRotation` (или `$XDG_STATE_HOME/OpenCodeRotation`)
-
-| Файл | Что внутри |
-|---|---|
-| `rotation.log` | переключения и причины отказов; при 256 КБ уходит в `rotation.log.1` |
-| `usage.json` | статистика по профилям: номера `#N`, запросы, ошибки, токены; id креденшелов хранятся как SHA-256 с локальной солью |
-| `usage.html` | статическая панель (перерисовывается по `usage.json`, без JavaScript) |
-| `guard.json` | id креденшелов с отозванным входом (только id) |
-
-Уведомления о переключении отправляются только в macOS (`osascript`); на Windows и Linux их нет. Номера `#N` постоянные, почты и идентификаторы в журнал не попадают.
-
-## Ограничения
-
-- Работает только с провайдером `openai`.
-- Лимиты token-sharing аккаунтов недоступны через API: плагин реагирует только на факт ошибки, а не на остаток квоты.
-- Если все профили исчерпаны, ротация останавливается и ждёт истечения исключений; ручного переключения плагин не делает.
-- Сразу после активации `codex-pool` возможна преходящая ошибка `provider.auth` про `api.responses.write`: она повторяется через ~2 с без ротации.
-- Статистика — оценка по событиям OpenCode, а не данные биллинга OpenAI; часть запросов попадает в `unattributed`.
-- Внутренние имена событий и API OpenCode V2 могут меняться между версиями.
-
-## Диагностика
-
-```powershell
-Get-Content "$env:LOCALAPPDATA\OpenCodeRotation\rotation.log" -Tail 20
-Start-Process "$env:LOCALAPPDATA\OpenCodeRotation\usage.html"
-```
+Example — enable the patches with a 10 s continuation window:
 
 ```bash
-tail -n 20 ~/Library/Logs/OpenCodeRotation/rotation.log
-open ~/Library/Logs/OpenCodeRotation/usage.html
+export OPENAI_OAUTH_PATCHES=1
+export OPENAI_OAUTH_RECOVERY_TIMEOUT_MS=10000
+export OPENAI_OAUTH_SYNTHETIC_USER=1
 ```
 
-Успешное переключение:
+## Data and reporting
+
+Local reporting is automatic, not configurable, and is **off on Windows** and on any host where the required POSIX protections are unavailable — owner-only permissions, no-follow opens and atomic temp-plus-rename writes. Where those protections cannot be guaranteed, nothing is written: `rotation.log`, `usage.json` and `usage.html` do not exist. Rotation, exclusions, continuation and quota detection run independently of this and are unaffected. No variable enables or disables reporting, and `OPENAI_OAUTH_PATCHES` does not affect it.
+
+On supported systems, `OpenCodeRotation` lives in the platform state/log location; the root guide describes how it is resolved.
+
+| File | Contents |
+|---|---|
+| `rotation.log` | switches and suppression reasons; rolled to `rotation.log.1` at 256 KB |
+| `usage.json` | per-profile counters: numbers `#N`, requests, errors, tokens. Credential ids are stored as SHA-256 with a local salt |
+| `usage.html` | static panel rendered from `usage.json`, no JavaScript |
+
+No tokens, email addresses or raw credential ids are written to these files. Profile numbers `#N` are stable across upgrades on supported systems.
+
+## Limitations
+
+- Only the `openai` provider is handled.
+- Token-sharing account limits are not exposed by the API, so the plugin reacts to the error, not to remaining quota.
+- When every profile is excluded, rotation stops and waits for an exclusion to expire. There is no manual switch.
+- On Windows and where the required POSIX protections are unavailable, no report or statistics files are produced, so `#N` numbering and usage history are unavailable there; rotation itself still works.
+- Statistics are derived from OpenCode events, an estimate rather than OpenAI billing data; some requests land in `unattributed`.
+- Internal event and API names may change between OpenCode versions.
+
+## Diagnostics
+
+Reporting exists only on supported systems; on Windows or without the required POSIX protections there is no log to read and switching must be observed from the session itself.
+
+```bash
+tail -n 20 <OpenCodeRotation>/rotation.log
+```
+
+A successful switch looks like:
 
 ```text
 2026-01-01T10:00:00.000Z quota activated from=#1 to=#2 verified=#2
-2026-01-01T10:00:30.000Z recovery reason=prompt-returned
+2026-01-01T10:00:03.000Z recovery reason=prompt-returned
 ```
 
-| `reason=` | Что значит |
-|---|---|
-| `cooldown` | с прошлого переключения прошло меньше 60 с |
-| `stale` | наблюдение устарело (старше 120 с) или профиль уже сменился |
-| `unavailable` | нет доступного кандидата либо порт не вернул данные |
-| `busy` | параллельная ротация уже идёт |
-| `ambiguous`, `unmatched*`, `retired`, `quarantine` | событие нельзя однозначно сопоставить с запросом; ротация подавлена |
+Common reasons for seeing no switch:
 
-Частые причины отсутствия переключений:
+- All remaining profiles are inside their 30-minute exclusion window.
+- The error was not attributable to a single tracked request, so rotation was suppressed.
+- The error was not `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit` (for example a plain `429` or a timeout).
+- Another rotation was already in progress; concurrent switches are suppressed.
+- The old `openai-oauth-rotation` plugin is still installed. Remove it and run `/reload`.
 
-- В каталоге плагинов остался старый `openai-oauth-rotation` — уберите его и выполните `/reload`.
-- Не выполнено предусловие `retryAllAccountsRateLimited: false` — пул держит запрос до 429 вместо быстрой ошибки.
-- Профиль заблокирован в `guard.json` после отзыва входа: выполните повторный вход в OpenCode (событие снимает блокировку) или удалите `guard.json` при остановленном OpenCode.
-- Ошибки загрузки плагина ищите в `opencode.log` (`.../opencode/log/opencode.log`).
+Plugin load errors are reported in the OpenCode log; see the root guide for its location.
 
-## Удаление
+## Removal
 
-1. Остановите OpenCode.
-2. Удалите папку плагина:
+1. Stop OpenCode.
+2. Delete the plugin directory:
 
 ```bash
 rm -rf ~/.config/opencode/plugins/opencode-gpt-rotation
 ```
 
-```powershell
-Remove-Item -Recurse -Force "$env:USERPROFILE\.config\opencode\plugins\opencode-gpt-rotation"
-```
-
-3. Запустите OpenCode снова. Каталог `OpenCodeRotation` остаётся и удаляется вручную.
+3. Start OpenCode again. On supported systems, the `OpenCodeRotation` directory stays and is removed manually.

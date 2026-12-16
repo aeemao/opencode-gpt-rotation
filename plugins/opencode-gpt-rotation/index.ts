@@ -8,14 +8,12 @@
 import { Plugin } from '@opencode/plugin'
 import {
   asProfile,
-  CODEX_POOL_ID,
   invalidate,
   isExplicitQuota,
   readActive,
   resetChain,
   rotateDetailed,
   SNAPSHOT_TTL_MS,
-  SWITCH_COOLDOWN_MS,
   type Failure,
   type Gate,
   type Port,
@@ -39,22 +37,9 @@ import {
   type RecoveryMessage,
   type RecoverySnapshot,
 } from './continuation.ts'
-import {
-  authGuardEnabled,
-  backoffEnabled,
-  codexPoolEnabled,
-  fallbackRotationEnabled,
-  poolScopeRecoveryEnabled,
-  preferTokenSharingEnabled,
-  syntheticUserEnabled,
-} from './flags.ts'
-import {
-  blockAuthCredential,
-  loadBlockedAuth,
-  unblockAuthCredential,
-} from './guard.ts'
+import { syntheticUserEnabled } from './flags.ts'
 
-const GATE_KEY = Symbol.for('openai-oauth-rotation.v2')
+const GATE_KEY = Symbol.for('openai-oauth-rotation.v1')
 const OPENAI = 'openai'
 const MAX_SESSIONS = 256
 const MAX_RETIRED_SESSIONS = 256
@@ -66,18 +51,80 @@ const MAX_DEFERRED_QUOTA = 256
 const MAX_GOALS = 256
 const MAX_RECOVERY_CLAIMS = 2048
 const RECOVERY_CLAIM_TTL_MS = 10 * 60_000
-/** Longer settle for the Codex pool: the host reloads the provider after activation. */
-const CODEX_POOL_SETTLE_MS = 2000
-/** Transient provider-scope error produced while that reload is still running. */
-const POOL_SCOPE_AUTH_TYPE = 'provider.auth'
-const POOL_SCOPE_SCOPE_MARKER = 'api.responses.write'
 const AUTO_SWITCH_TTL_MS = 30_000
-/** Synthetic failure type dispatched after the host reported a revoked sign-in. */
-const AUTH_REVOKED_TYPE = 'provider.auth-revoked'
-/** Host message that identifies an expired or revoked OpenAI sign-in. */
-const AUTH_REVOKED_MARKER = /sign-in has expired or was revoked|Connect again/i
-/** Placeholder window for a blocked credential: only a fresh sign-in clears it. */
-const BLOCKED_FAR_FUTURE_MS = 365 * 24 * 60 * 60 * 1000
+
+const HISTORICAL_CONTROL = Symbol.for(
+  'openai-oauth-rotation.historical-control.v1',
+)
+
+type HistoricalControl = {
+  owner: object
+  settle?: (safe: boolean) => void
+  timer?: ReturnType<typeof setTimeout>
+}
+
+type HistoricalBarrier = NonNullable<Gate['historicalCheck']> & {
+  [HISTORICAL_CONTROL]?: HistoricalControl
+}
+
+function createHistoricalBarrier(
+  id: string,
+  target: string,
+  epoch: number,
+  owner: object,
+): HistoricalBarrier {
+  let settle!: (value: boolean) => void
+  const settled = new Promise<boolean>((resolve) => {
+    settle = resolve
+  })
+  const control: HistoricalControl = { owner, settle }
+  const barrier: HistoricalBarrier = {
+    id,
+    target,
+    epoch,
+    settled,
+    [HISTORICAL_CONTROL]: control,
+  }
+  return barrier
+}
+
+function armHistoricalTimeout(
+  barrier: HistoricalBarrier,
+  delay: number,
+  run: () => void,
+): void {
+  const control = barrier[HISTORICAL_CONTROL]
+  if (control === undefined) return
+  const existing = control.timer
+  if (existing !== undefined) clearTimeout(existing)
+  const timer = setTimeout(
+    () => {
+      if (control.timer !== timer) return
+      delete control.timer
+      run()
+    },
+    Math.max(0, delay),
+  )
+  control.timer = timer
+}
+
+function settleHistoricalBarrier(
+  barrier: HistoricalBarrier,
+  value: boolean,
+): void {
+  const control = barrier[HISTORICAL_CONTROL]
+  if (control === undefined) return
+  const timer = control.timer
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    delete control.timer
+  }
+  if (!value) delete barrier.resetOnSafe
+  const settle = control.settle
+  if (settle === undefined) return
+  delete control.settle
+  settle(value)
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -87,38 +134,12 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-/** Best-effort message of a provider error object, including one nesting level. */
-function errorText(value: Record<string, unknown>): string {
-  const direct = text(value.message)
-  if (direct.length > 0) return direct
-  for (const key of ['data', 'payload', 'error']) {
-    const nested = value[key]
-    if (isRecord(nested)) {
-      const message = text(nested.message)
-      if (message.length > 0) return message
-    }
-  }
-  return ''
-}
-
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     value !== null &&
     (typeof value === 'object' || typeof value === 'function') &&
     typeof (value as { then?: unknown }).then === 'function'
   )
-}
-
-/**
- * Minimum delay between the observed failure and the first continuation check.
- * The Codex pool needs a longer window because activating it makes OpenCode
- * reload the `oc-codex-multi-auth` provider asynchronously.
- */
-function settleMS(targetConnectionID: string): number {
-  if (!poolScopeRecoveryEnabled()) return GOAL_SETTLE_MS
-  return targetConnectionID === CODEX_POOL_ID
-    ? CODEX_POOL_SETTLE_MS
-    : GOAL_SETTLE_MS
 }
 
 function sharedGate(): Gate {
@@ -139,14 +160,6 @@ function sharedGate(): Gate {
     // Legacy gates without chain metadata only carry the old global
     // exclusions; drop them so the first new chain starts with all profiles.
     if (existing.chainExpiresAt === undefined) gate.excludedUntil.clear()
-    // Gates created before the anti-abuse maps existed get fresh, empty ones:
-    // the shared object is upgraded in place instead of being replaced.
-    if (!(gate.blockedUntil instanceof Map)) {
-      gate.blockedUntil = new Map<string, number>()
-    }
-    if (!(gate.failureCounts instanceof Map)) {
-      gate.failureCounts = new Map<string, number>()
-    }
     return gate
   }
 
@@ -155,8 +168,6 @@ function sharedGate(): Gate {
     epoch: 0,
     cooldownUntil: 0,
     excludedUntil: new Map<string, number>(),
-    blockedUntil: new Map<string, number>(),
-    failureCounts: new Map<string, number>(),
   }
   Reflect.set(globalThis, GATE_KEY, gate)
   return gate
@@ -181,6 +192,7 @@ type StepRecord = {
   agent: string
   providerID: string
   modelID: string
+  readonly observedEpoch: number
   variant?: string
   credentialID?: string
   request?: RequestRecord
@@ -227,9 +239,8 @@ type UsageCohort = {
 }
 
 type Retirement = {
-  expiresAt: number
-  stepIDs: Set<string>
-  uncertain: boolean
+  stepExpiries: Map<string, number>
+  uncertainUntil: number
 }
 
 type Report =
@@ -293,17 +304,13 @@ export default Plugin.define({
   id: 'opencode-gpt-rotation',
   async setup(ctx) {
     const gate = sharedGate()
-    if (authGuardEnabled()) {
-      // Restore the ids whose sign-in was revoked before a previous reload.
-      try {
-        const blocked = await loadBlockedAuth()
-        const until = Date.now() + BLOCKED_FAR_FUTURE_MS
-        for (const id of blocked) gate.blockedUntil!.set(id, until)
-      } catch {
-        // Guard state is best-effort; an unreadable file never breaks setup.
-      }
-    }
+    const observerToken = {}
     let disabled = false
+    const sameCurrentEpoch = (
+      step: StepRecord,
+      request: RequestRecord,
+    ): boolean =>
+      step.observedEpoch === gate.epoch && request.observedEpoch === gate.epoch
     let usage: ReturnType<typeof localUsage> | undefined
     try {
       usage = localUsage()
@@ -311,210 +318,27 @@ export default Plugin.define({
       usage = undefined
     }
 
-    // The Codex plugin owns a whole pool behind a few host OAuth credentials.
-    // Every such credential is one logical `codex-pool` profile; each
-    // token-sharing credential stays a separate logical profile.
-    const CODEX_METHOD_IDS: ReadonlySet<string> = new Set([
-      'chatgpt-browser',
-      'chatgpt-headless',
-    ])
-    const TOKEN_SHARING_METHOD_ID = 'chatgpt-token-sharing'
-    const codexCredentialIDs = new Set<string>()
-    const methodKindCache = new Map<
-      string,
-      'codex' | 'token-sharing' | 'other'
-    >()
-    let codexRepresentativeID: string | undefined
-    let codexInventoryAt = 0
-    /** A codex representative older than this is refreshed before activation. */
-    const CODEX_INVENTORY_TTL_MS = 60_000
-
-    const isCodexMethodID = (value: unknown): boolean =>
-      typeof value === 'string' &&
-      (value.startsWith('codex-multi-') || CODEX_METHOD_IDS.has(value))
-
-    const isTokenSharingMethodID = (value: unknown): boolean =>
-      value === TOKEN_SHARING_METHOD_ID
-
-    const connectionAPI = ctx.integration.connection as unknown as {
-      resolve?: (connection: unknown) => unknown
-    }
-
-    const resolveCredentialMethodID = async (
-      connection: unknown,
-    ): Promise<string | undefined> => {
-      try {
-        const resolve = connectionAPI.resolve
-        if (typeof resolve !== 'function') return undefined
-        const value: unknown = await resolve.call(connectionAPI, connection)
-        if (!isRecord(value)) return undefined
-        const methodID = value.methodID
-        return typeof methodID === 'string' && methodID.length > 0
-          ? methodID
-          : undefined
-      } catch {
-        return undefined
-      }
-    }
-
-    const oauthCredentialID = (value: unknown): string | undefined => {
-      if (!isRecord(value)) return undefined
-      if (value.type !== 'credential') return undefined
-      if (value.method !== 'oauth') return undefined
-      const id = text(value.id)
-      return id.length === 0 ? undefined : id
-    }
-
-    // Resolve the method kind once per credential id: accounts never move
-    // between methods, so the mapping stays valid for the session.
-    const methodKind = async (
-      connection: unknown,
-      id: string,
-    ): Promise<'codex' | 'token-sharing' | 'other' | undefined> => {
-      const cached = methodKindCache.get(id)
-      if (cached !== undefined) return cached
-      const methodID = await resolveCredentialMethodID(connection)
-      if (methodID === undefined) return undefined
-      const kind: 'codex' | 'token-sharing' | 'other' = isCodexMethodID(
-        methodID,
-      )
-        ? 'codex'
-        : isTokenSharingMethodID(methodID)
-          ? 'token-sharing'
-          : 'other'
-      methodKindCache.set(id, kind)
-      return kind
-    }
-
-    const readIntegrationConnections = async (): Promise<readonly unknown[]> => {
-      const result: unknown = await ctx.integration.get({
-        integrationID: 'openai',
-      })
-      if (!isRecord(result)) {
-        throw new Error('Invalid integration response')
-      }
-      const value =
-        'connections' in result
-          ? result.connections
-          : isRecord(result.data)
-            ? result.data.connections
-            : undefined
-      if (!Array.isArray(value)) {
-        throw new Error('Invalid integration connections')
-      }
-      return value
-    }
-
-    // Token-sharing profiles in OpenCode order, then the single synthetic
-    // Codex pool profile, so circular rotation reaches the other mode last.
-    const buildInventory = async (): Promise<readonly unknown[]> => {
-      const connections = await readIntegrationConnections()
-      // Pool patch off: every host credential stays its own profile, as
-      // upstream, and no pool cache is populated.
-      if (!codexPoolEnabled()) return connections
-      const logical: unknown[] = []
-      const foundCodexIDs = new Set<string>()
-      let representativeID: string | undefined
-
-      for (const connection of connections) {
-        const id = oauthCredentialID(connection)
-        if (id === undefined) continue
-        const kind = await methodKind(connection, id)
-        if (kind === undefined) continue
-        if (kind === 'codex') {
-          foundCodexIDs.add(id)
-          if (representativeID === undefined) representativeID = id
-          continue
-        }
-        if (kind !== 'token-sharing') continue
-        // Reuse the policy profile shape so status-flagged (re-login) rows stay
-        // out of the candidate inventory, as before.
-        const profile = asProfile(connection)
-        if (profile === undefined) continue
-        logical.push(profile)
-      }
-
-      codexCredentialIDs.clear()
-      for (const id of foundCodexIDs) codexCredentialIDs.add(id)
-      codexRepresentativeID = representativeID
-      codexInventoryAt = Date.now()
-      if (representativeID !== undefined) {
-        logical.push({
-          type: 'credential',
-          id: CODEX_POOL_ID,
-          method: 'oauth',
-        })
-      }
-      return logical
-    }
-
-    const activateCodexPool = async (): Promise<void> => {
-      const stale =
-        codexRepresentativeID === undefined ||
-        Date.now() - codexInventoryAt > CODEX_INVENTORY_TTL_MS
-      if (stale) {
-        // Missing or stale representative: refresh from the host and take the
-        // first Codex credential in the order OpenCode returns.
-        try {
-          await buildInventory()
-        } catch {
-          // Keep the previous representative, if any.
-        }
-      }
-      const actual = codexRepresentativeID
-      if (actual === undefined) {
-        throw new Error('Codex pool credential is unavailable')
-      }
-      try {
-        await ctx.credential.activate({ credentialID: actual })
-        return
-      } catch (error) {
-        // The representative may have been removed since the last refresh.
-        try {
-          await buildInventory()
-        } catch {
-          throw error
-        }
-        const refreshed = codexRepresentativeID
-        if (refreshed === undefined || refreshed === actual) throw error
-        await ctx.credential.activate({ credentialID: refreshed })
-      }
-    }
-
     const port: Port = {
-      active: async () => {
-        const active: unknown =
-          await ctx.integration.connection.active('openai')
-        // Pool patch off: the raw active connection is reported as upstream.
-        if (!codexPoolEnabled()) return active
-        const id = oauthCredentialID(active)
-        if (id === undefined) return active
-        // A status-flagged active credential is never a usable profile.
-        if (isRecord(active) && active.status !== undefined) return active
-
-        if (codexCredentialIDs.has(id)) {
-          return { type: 'credential', id: CODEX_POOL_ID, method: 'oauth' }
+      active: () => ctx.integration.connection.active('openai'),
+      connections: async () => {
+        const result: unknown = await ctx.integration.get({
+          integrationID: 'openai',
+        })
+        if (!isRecord(result)) {
+          throw new Error('Invalid integration response')
         }
-        const kind = await methodKind(active, id)
-        if (kind === 'codex') {
-          codexCredentialIDs.add(id)
-          if (codexRepresentativeID === undefined) {
-            codexRepresentativeID = id
-          }
-          return { type: 'credential', id: CODEX_POOL_ID, method: 'oauth' }
+        const value =
+          'connections' in result
+            ? result.connections
+            : isRecord(result.data)
+              ? result.data.connections
+              : undefined
+        if (!Array.isArray(value)) {
+          throw new Error('Invalid integration connections')
         }
-        return active
+        return value
       },
-      connections: () =>
-        codexPoolEnabled() ? buildInventory() : readIntegrationConnections(),
-      activate: async (credentialID) => {
-        // Pool patch off: activate the actual id directly, as upstream.
-        if (!codexPoolEnabled() || credentialID !== CODEX_POOL_ID) {
-          await ctx.credential.activate({ credentialID })
-          return
-        }
-        await activateCodexPool()
-      },
+      activate: (id) => ctx.credential.activate({ credentialID: id }),
     }
 
     const sessions = new Map<string, SessionRecord>()
@@ -525,8 +349,6 @@ export default Plugin.define({
     const deferredQuotas = new Map<string, DeferredQuota>()
     let nextRequestID = 1
     let globalQuarantineUntil = 0
-    /** Last automatic return to token-sharing; throttles repeated activations. */
-    let lastPreferReturnAt = 0
     const reporter = localReporter()
 
     const retryKey = (sessionID: string, assistantMessageID: string): string =>
@@ -1350,9 +1172,7 @@ export default Plugin.define({
       if (await routeGoal(sessionID, pending, goals.get(sessionID))) return
       if (pending.recheck) return
       if (!isCurrent()) return
-      if (Date.now() < seed.failureAt + settleMS(seed.targetConnectionID)) {
-        return 'settling'
-      }
+      if (Date.now() < seed.failureAt + GOAL_SETTLE_MS) return 'settling'
 
       let first: Inspection | undefined
       try {
@@ -1653,7 +1473,7 @@ export default Plugin.define({
       }
       let wakeAt = seed.deadline
       if (pending.wait !== 'waiting-goal') {
-        const settleAt = seed.failureAt + settleMS(seed.targetConnectionID)
+        const settleAt = seed.failureAt + GOAL_SETTLE_MS
         if ((settling || now < settleAt) && settleAt < wakeAt) {
           wakeAt = Math.max(now, settleAt)
         }
@@ -1846,16 +1666,10 @@ export default Plugin.define({
 
     const acceptedOAuthID = (value: unknown): string | undefined => {
       if (typeof value !== 'string') return undefined
-      // Real Codex pool credentials are reported as the single logical profile.
-      const normalized =
-        codexPoolEnabled() &&
-        (value === CODEX_POOL_ID || codexCredentialIDs.has(value))
-          ? CODEX_POOL_ID
-          : value
       return asProfile({
         type: 'credential',
         method: 'oauth',
-        id: normalized,
+        id: value,
       })?.id
     }
 
@@ -1974,13 +1788,7 @@ export default Plugin.define({
 
     refreshInventory()
 
-    // `provider.rate-limit` is a tentative quota classification only: the Codex
-    // plugin reports `all_accounts_rate_limited` that way, and the strict check
-    // in policy.ts still requires the observed profile to be the Codex pool.
-    const POOL_QUOTA_TYPE = 'provider.rate-limit'
-
     const isQuotaType = (type: string): boolean =>
-      type === POOL_QUOTA_TYPE ||
       isExplicitQuota({
         providerID: OPENAI,
         type,
@@ -1999,11 +1807,39 @@ export default Plugin.define({
       }
     }
 
+    const retirementDeadline = (retirement: Retirement): number => {
+      let until = retirement.uncertainUntil
+      for (const expiry of retirement.stepExpiries.values()) {
+        if (expiry > until) until = expiry
+      }
+      return until
+    }
+
+    const pruneRetirement = (
+      retirement: Retirement,
+      now: number,
+    ): boolean => {
+      for (const [id, expiry] of retirement.stepExpiries) {
+        if (!Number.isFinite(expiry) || expiry <= now) {
+          retirement.stepExpiries.delete(id)
+        }
+      }
+      if (
+        !Number.isFinite(retirement.uncertainUntil) ||
+        retirement.uncertainUntil <= now
+      ) {
+        retirement.uncertainUntil = 0
+      }
+      return (
+        retirement.stepExpiries.size > 0 || retirement.uncertainUntil > now
+      )
+    }
+
     const pruneRetired = (now: number): void => {
       pruneRetryState(now)
       pruneDeferredQuotas(now)
       for (const [sessionID, retirement] of retired) {
-        if (retirement.expiresAt <= now) {
+        if (!pruneRetirement(retirement, now)) {
           retired.delete(sessionID)
         }
       }
@@ -2014,17 +1850,14 @@ export default Plugin.define({
 
     const quarantineRetired = (sessionID: string, now: number): boolean => {
       const retirement = retired.get(sessionID)
-      return (
-        retirement !== undefined &&
-        retirement.expiresAt > now &&
-        retirement.uncertain
-      )
+      return retirement !== undefined && retirement.uncertainUntil > now
     }
 
     const noteGlobalQuarantine = (extra: number): void => {
       let until = extra
       for (const retirement of retired.values()) {
-        if (retirement.expiresAt > until) until = retirement.expiresAt
+        const deadline = retirementDeadline(retirement)
+        if (deadline > until) until = deadline
       }
       if (globalQuarantineUntil > until) until = globalQuarantineUntil
       globalQuarantineUntil = until
@@ -2036,39 +1869,45 @@ export default Plugin.define({
       uncertain: boolean,
       now: number,
     ): void => {
+      pruneRetired(now)
       const expiry = now + SNAPSHOT_TTL_MS
+      const incoming = new Set(stepIDs)
       const existing = retired.get(sessionID)
-      if (existing !== undefined && existing.expiresAt > now) {
+      if (existing !== undefined) {
         let overflow = false
-        for (const id of stepIDs) {
-          if (existing.stepIDs.has(id)) continue
-          if (existing.stepIDs.size >= MAX_RETIRED_STEP_IDS) {
+        for (const id of incoming) {
+          if (existing.stepExpiries.has(id)) {
+            existing.stepExpiries.set(id, expiry)
+            continue
+          }
+          if (existing.stepExpiries.size >= MAX_RETIRED_STEP_IDS) {
             overflow = true
             break
           }
-          existing.stepIDs.add(id)
+          existing.stepExpiries.set(id, expiry)
         }
         if (overflow) {
           noteGlobalQuarantine(
-            existing.expiresAt > expiry ? existing.expiresAt : expiry,
+            Math.max(expiry, retirementDeadline(existing)),
           )
         }
-        if (existing.uncertain) return
-        existing.uncertain = uncertain
-        if (existing.expiresAt < expiry) existing.expiresAt = expiry
+        if (uncertain && existing.uncertainUntil === 0) {
+          existing.uncertainUntil = expiry
+        }
         return
       }
       if (
         retired.size >= MAX_RETIRED_SESSIONS ||
-        stepIDs.length > MAX_RETIRED_STEP_IDS
+        incoming.size > MAX_RETIRED_STEP_IDS
       ) {
         noteGlobalQuarantine(expiry)
         return
       }
+      const stepExpiries = new Map<string, number>()
+      for (const id of incoming) stepExpiries.set(id, expiry)
       retired.set(sessionID, {
-        expiresAt: expiry,
-        stepIDs: new Set(stepIDs),
-        uncertain,
+        stepExpiries,
+        uncertainUntil: uncertain ? expiry : 0,
       })
     }
 
@@ -2144,6 +1983,7 @@ export default Plugin.define({
     ): void => {
       const candidates = [...session.steps.values()].filter(
         (step) =>
+          sameCurrentEpoch(step, request) &&
           !step.terminal &&
           !step.consumed &&
           step.request === undefined &&
@@ -2166,6 +2006,7 @@ export default Plugin.define({
       if (step.request !== undefined) return
       const candidates = session.requests.filter(
         (request) =>
+          sameCurrentEpoch(step, request) &&
           !request.terminal &&
           request.stepID === undefined &&
           request.agent === step.agent &&
@@ -2255,7 +2096,9 @@ export default Plugin.define({
         ) {
           continue
         }
-        if (marker.epoch !== observedEpoch) continue
+        if (marker.epoch !== observedEpoch || marker.epoch !== gate.epoch) {
+          continue
+        }
         if (observedAt > marker.expiresAt) continue
         if (observedAt < marker.at) continue
         const latest = retryAttempts.get(key)
@@ -2279,6 +2122,7 @@ export default Plugin.define({
         }
         const oldRequest = step.request
         if (oldRequest === undefined || oldRequest.terminal) continue
+        if (!sameCurrentEpoch(step, oldRequest)) continue
         if (
           oldRequest.id !== marker.requestID ||
           oldRequest.observedAt > marker.at + 5 ||
@@ -2455,6 +2299,37 @@ export default Plugin.define({
       }
     }
 
+    const waitForHistoricalBarrier = async (
+      failure: Failure,
+      check: HistoricalBarrier,
+    ): Promise<boolean> => {
+      if (disabled || gate.epoch !== failure.observedEpoch) return false
+      const deadline = failure.observedAt + SNAPSHOT_TTL_MS
+      const remaining = deadline - Date.now()
+      if (!(remaining > 0)) return false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const safe = await Promise.race([
+          check.settled.then(
+            (value) => value === true,
+            () => false,
+          ),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), remaining)
+          }),
+        ])
+        if (!safe) return false
+        if (disabled || gate.epoch !== failure.observedEpoch) return false
+        if (gate.historicalCheck === check) return false
+        if (!(deadline - Date.now() > 0)) return false
+        return true
+      } catch {
+        return false
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+
     const dispatchQuota = async (
       failure: Failure,
       seedBase: RecoverySeedBase | undefined,
@@ -2487,6 +2362,22 @@ export default Plugin.define({
         },
       }
       try {
+        while (gate.historicalCheck !== undefined) {
+          const check = gate.historicalCheck
+          const safe = await waitForHistoricalBarrier(failure, check)
+          if (
+            !safe ||
+            disabled ||
+            gate.epoch !== failure.observedEpoch
+          ) {
+            const result = { outcome: 'stale' as const }
+            if (auto.attempt !== undefined) {
+              observeFinishAuto(auto.attempt, false)
+            }
+            emit({ reason: 'quota', result })
+            return
+          }
+        }
         const result = await rotateDetailed(failure, dispatchPort, gate)
         if (
           result.outcome !== 'activated' &&
@@ -2531,115 +2422,6 @@ export default Plugin.define({
       }
     }
 
-      const dispatchQuotaFromActive = async (
-      errorType: string,
-      seedBase: RecoverySeedBase | undefined,
-      failureAt: number,
-      suppression:
-        | 'ambiguous'
-        | 'unmatched-no-request'
-        | 'unmatched-mismatch'
-        | 'unmatched-epoch',
-    ): Promise<void> => {
-      let activeID: string | undefined
-      try {
-        const active = await port.active()
-        activeID = asProfile(active)?.id
-      } catch {
-        activeID = undefined
-      }
-      if (activeID === undefined) {
-        emit({ reason: suppression })
-        return
-      }
-      await dispatchQuota(
-        {
-          providerID: OPENAI,
-          type: errorType,
-          observedCredentialID: activeID,
-          observedEpoch: gate.epoch,
-          observedAt: failureAt,
-        },
-        seedBase,
-        failureAt,
-      )
-    }
-
-    /** Auto-return switch: `OPENAI_OAUTH_PREFER_TOKEN_SHARING=0` disables it. */
-    const preferTokenSharing = (): boolean => preferTokenSharingEnabled()
-
-    /**
-     * Return from the Codex pool to a token-sharing profile when no quota error
-     * is left to trigger a rotation: once the pool is active and every
-     * token-sharing profile stays out of the picture, nothing would move the
-     * session back on its own.
-     *
-     * One activation only: no exclusion, no cooldown reservation, no quota
-     * dispatch and no recovery message, so the rotation gate stays untouched. A
-     * returned profile that fails immediately is handled by normal rotation,
-     * which then applies the usual exclusion.
-     */
-    const maybeReturnToTokenSharing = async (): Promise<void> => {
-      if (disabled || gate.busy) return
-      if (!preferTokenSharing()) return
-      const now = Date.now()
-      if (now < gate.cooldownUntil) return
-      if (now - lastPreferReturnAt < SWITCH_COOLDOWN_MS) return
-
-      let active: unknown
-      try {
-        active = await port.active()
-      } catch {
-        return
-      }
-      if (disabled || gate.busy) return
-      if (asProfile(active)?.id !== CODEX_POOL_ID) return
-
-      let connections: readonly unknown[] | undefined
-      try {
-        const value: unknown = await port.connections()
-        connections = Array.isArray(value) ? value : undefined
-      } catch {
-        connections = undefined
-      }
-      if (connections === undefined) return
-      if (disabled || gate.busy) return
-
-      const at = Date.now()
-      if (at < gate.cooldownUntil) return
-
-      // First profile in inventory order that is not the pool, not excluded and
-      // not blocked by a revoked sign-in; expired windows are dropped on the way.
-      let candidate: string | undefined
-      for (const connection of connections) {
-        const profile = asProfile(connection)
-        if (profile === undefined) continue
-        if (profile.id === CODEX_POOL_ID) continue
-        const blockedUntil = gate.blockedUntil?.get(profile.id)
-        if (
-          typeof blockedUntil === 'number' &&
-          Number.isFinite(blockedUntil) &&
-          blockedUntil > at
-        ) {
-          continue
-        }
-        if (blockedUntil !== undefined) gate.blockedUntil?.delete(profile.id)
-        const until = gate.excludedUntil.get(profile.id)
-        if (typeof until === 'number' && until > at) continue
-        if (until !== undefined) gate.excludedUntil.delete(profile.id)
-        candidate = profile.id
-        break
-      }
-      if (candidate === undefined) return
-
-      lastPreferReturnAt = at
-      try {
-        await port.activate(candidate)
-      } catch {
-        // A failed return leaves the pool active; a later idle may retry.
-      }
-    }
-
     const chainLiveAt = (at: number): boolean => {
       const deadline = gate.chainExpiresAt
       return (
@@ -2649,35 +2431,88 @@ export default Plugin.define({
       )
     }
 
-    const confirmHistoricalSwitch = async (
-      id: string,
-      switchEpoch: number,
-      generation: number,
-    ): Promise<void> => {
-      const active = await readActive(port)
-      const now = Date.now()
-      if (disabled) return
-      if (gate.epoch !== switchEpoch) return
-      if (!chainLiveAt(now)) return
-      if (!gate.excludedUntil.has(id)) return
-      if (gate.busy || gate.lastActivatedID === undefined) return
-      if (active === undefined) return
-      if (generation !== inventoryGeneration) return
-      if (active === id) resetChain(gate)
-      observeSwitched(active)
-    }
-
-    const handleCredentialSwitched = (data: unknown): void => {
-      if (!isRecord(data) || data.integrationID !== OPENAI) return
-      const now = Date.now()
-      const rawCredentialID = data.credentialID
-      invalidate(gate)
-      const switchEpoch = gate.epoch
+    const invalidateLocalRequests = (now: number): void => {
       clearAllRetryState()
       clearAllDeferredQuotas()
       retireSessions(now)
       inventoryGeneration += 1
-      const generation = inventoryGeneration
+    }
+
+    const invalidateRequests = (now: number): void => {
+      invalidate(gate)
+      invalidateLocalRequests(now)
+    }
+
+    const watchedHistoricalChecks = new WeakSet<object>()
+
+    const watchHistoricalCheck = (barrier: HistoricalBarrier): void => {
+      if (watchedHistoricalChecks.has(barrier)) return
+      watchedHistoricalChecks.add(barrier)
+      const token = inventoryGeneration
+      const onSettled = (safe: boolean): void => {
+        if (safe || disabled) return
+        if (inventoryGeneration !== token) return
+        invalidateLocalRequests(Date.now())
+      }
+      void barrier.settled.then(onSettled, () => onSettled(false))
+    }
+
+    const confirmHistoricalSwitch = async (
+      barrier: HistoricalBarrier,
+    ): Promise<void> => {
+      let safe = false
+      let observe: string | undefined
+      try {
+        const active = await readActive(port)
+        const now = Date.now()
+        if (disabled) return
+        if (gate.historicalCheck !== barrier) return
+        if (gate.epoch !== barrier.epoch) return
+        if (
+          !chainLiveAt(now) ||
+          !gate.excludedUntil.has(barrier.id) ||
+          gate.busy ||
+          barrier.target.length === 0 ||
+          gate.lastActivatedID !== barrier.target
+        ) {
+          invalidate(gate)
+          return
+        }
+        if (active === undefined) {
+          invalidate(gate)
+          return
+        }
+        observe = active
+        if (active === barrier.id) {
+          invalidate(gate)
+          resetChain(gate)
+          return
+        }
+        if (active === barrier.target) {
+          if (barrier.resetOnSafe === true) {
+            delete barrier.resetOnSafe
+            resetChain(gate)
+          }
+          safe = true
+          return
+        }
+        invalidate(gate)
+        return
+      } finally {
+        if (gate.historicalCheck === barrier) delete gate.historicalCheck
+        settleHistoricalBarrier(barrier, safe)
+        if (observe !== undefined && !disabled) observeSwitched(observe)
+      }
+    }
+
+    const handleCredentialSwitched = (
+      data: unknown,
+      envelope?: unknown,
+    ): void => {
+      if (!isRecord(data) || data.integrationID !== OPENAI) return
+      const now = Date.now()
+      const rawCredentialID = data.credentialID
+      const replayEnvelope = isRecord(envelope) ? envelope : undefined
 
       const marker = gate.pendingAutoSwitch
       let ownAutoSwitch = false
@@ -2702,25 +2537,160 @@ export default Plugin.define({
       ) {
         ownAutoSwitch = true
       }
+      const replayEcho =
+        gate.historicalCheck === undefined &&
+        !gate.busy &&
+        replayEnvelope !== undefined &&
+        gate.autoReplay !== undefined &&
+        gate.autoReplay.events.has(replayEnvelope) &&
+        gate.autoReplay.epoch === gate.epoch &&
+        typeof rawCredentialID === 'string' &&
+        rawCredentialID.length > 0 &&
+        gate.autoReplay.target === rawCredentialID &&
+        gate.lastActivatedID === rawCredentialID
+      if (replayEcho) ownAutoSwitch = true
 
-      if (
+      const historicalExcluded =
         !ownAutoSwitch &&
         typeof rawCredentialID === 'string' &&
         rawCredentialID.length > 0 &&
         chainLiveAt(now) &&
         gate.excludedUntil.has(rawCredentialID)
-      ) {
-        // Delayed switch event for a credential already excluded by the live
-        // chain: retain marker/history and confirm the active credential
-        // asynchronously before deciding whether this is a historical switch.
-        void confirmHistoricalSwitch(
-          rawCredentialID,
-          switchEpoch,
-          generation,
-        ).catch(() => {})
+
+      const currentTarget =
+        typeof gate.lastActivatedID === 'string' ? gate.lastActivatedID : ''
+      let invalidatedForPending = false
+      const pending = gate.historicalCheck
+      if (pending !== undefined) {
+        const samePending =
+          historicalExcluded &&
+          typeof rawCredentialID === 'string' &&
+          pending.id === rawCredentialID &&
+          pending.target !== rawCredentialID &&
+          pending.target === currentTarget &&
+          pending.epoch === gate.epoch
+        if (samePending && !gate.busy) {
+          watchHistoricalCheck(pending)
+          return
+        }
+        const replay = gate.autoReplay
+        const replayTarget =
+          replayEnvelope !== undefined &&
+          replay !== undefined &&
+          replay.events.has(replayEnvelope) &&
+          typeof rawCredentialID === 'string' &&
+          rawCredentialID.length > 0 &&
+          replay.epoch === gate.epoch &&
+          replay.target === rawCredentialID &&
+          pending.epoch === gate.epoch &&
+          pending.id !== rawCredentialID &&
+          pending.target === rawCredentialID &&
+          pending.target === currentTarget &&
+          currentTarget === gate.lastActivatedID &&
+          chainLiveAt(now) &&
+          !gate.busy
+        if (replayTarget) {
+          watchHistoricalCheck(pending)
+          return
+        }
+        if (gate.historicalCheck === pending) delete gate.historicalCheck
+        invalidateRequests(now)
+        settleHistoricalBarrier(pending, false)
+        invalidatedForPending = true
+      }
+
+      if (ownAutoSwitch) {
+        if (
+          !invalidatedForPending &&
+          replayEnvelope !== undefined &&
+          typeof rawCredentialID === 'string' &&
+          rawCredentialID.length > 0
+        ) {
+          const replay = gate.autoReplay
+          if (
+            replay !== undefined &&
+            replay.epoch === gate.epoch &&
+            replay.target === rawCredentialID
+          ) {
+            replay.events.add(replayEnvelope)
+          } else {
+            const events = new WeakSet<object>()
+            events.add(replayEnvelope)
+            gate.autoReplay = {
+              epoch: gate.epoch,
+              target: rawCredentialID,
+              events,
+            }
+          }
+        }
+        // Preserve the current epoch and bound observations across duplicate
+        // observers: policy already invalidated at commit, so never rebase.
+        if (!invalidatedForPending) inventoryGeneration += 1
+        const generation = inventoryGeneration
+        if (typeof rawCredentialID !== 'string') {
+          observeSwitched(null)
+          if (!inventoryLoaded) refreshInventory()
+          return
+        }
+        const credentialID = acceptedOAuthID(rawCredentialID)
+        if (credentialID !== undefined && knownCredentialIDs.has(credentialID)) {
+          observeSwitched(credentialID)
+          return
+        }
+        refreshInventory((eligible, activeID, activeConfirmedNonOAuth) => {
+          if (disabled || generation !== inventoryGeneration) return
+          if (
+            credentialID !== undefined &&
+            eligible.has(credentialID) &&
+            activeID === credentialID
+          ) {
+            observeSwitched(credentialID)
+          } else if (activeConfirmedNonOAuth) {
+            observeSwitched(null)
+          }
+        })
         return
       }
-      if (!ownAutoSwitch) resetChain(gate)
+
+      if (historicalExcluded && typeof rawCredentialID === 'string') {
+        if (gate.busy) {
+          if (!invalidatedForPending) invalidateRequests(now)
+          return
+        }
+        if (!invalidatedForPending) inventoryGeneration += 1
+        const barrier = createHistoricalBarrier(
+          rawCredentialID,
+          currentTarget,
+          gate.epoch,
+          observerToken,
+        )
+        gate.historicalCheck = barrier
+        watchHistoricalCheck(barrier)
+        const chainDeadline = gate.chainExpiresAt
+        const chainRemaining =
+          typeof chainDeadline === 'number' && Number.isFinite(chainDeadline)
+            ? chainDeadline - now
+            : SNAPSHOT_TTL_MS
+        armHistoricalTimeout(
+          barrier,
+          Math.min(chainRemaining, SNAPSHOT_TTL_MS),
+          () => {
+            if (disabled) return
+            if (gate.historicalCheck !== barrier) return
+            if (gate.epoch === barrier.epoch) {
+              invalidate(gate)
+            }
+            if (gate.historicalCheck === barrier) delete gate.historicalCheck
+            settleHistoricalBarrier(barrier, false)
+          },
+        )
+        void confirmHistoricalSwitch(barrier).catch(() => {})
+        return
+      }
+
+      if (!invalidatedForPending) invalidateRequests(now)
+      const generation = inventoryGeneration
+      resetChain(gate)
 
       if (typeof rawCredentialID !== 'string') {
         observeSwitched(null)
@@ -2734,41 +2704,16 @@ export default Plugin.define({
       }
       refreshInventory((eligible, activeID, activeConfirmedNonOAuth) => {
         if (disabled || generation !== inventoryGeneration) return
-        // Re-resolve after the refresh: it also warmed the Codex pool cache.
-        const resolvedID = acceptedOAuthID(rawCredentialID) ?? credentialID
         if (
-          resolvedID !== undefined &&
-          eligible.has(resolvedID) &&
-          activeID === resolvedID
+          credentialID !== undefined &&
+          eligible.has(credentialID) &&
+          activeID === credentialID
         ) {
-          observeSwitched(resolvedID)
+          observeSwitched(credentialID)
         } else if (activeConfirmedNonOAuth) {
           observeSwitched(null)
         }
       })
-    }
-
-    const handleCredentialUpdated = (data: unknown): void => {
-      if (!isRecord(data)) return
-      if (data.integrationID !== OPENAI) return
-      try {
-        const raw = text(data.credentialID)
-        if (raw.length === 0) return
-        // A fresh sign-in clears every trace of the revoked state: the shared
-        // blocked/excluded/failure windows, whether or not the guard is on, and
-        // the persisted guard file. The logical Codex pool row is cleared too.
-        const ids = new Set<string>([raw])
-        const mapped = acceptedOAuthID(raw)
-        if (mapped !== undefined) ids.add(mapped)
-        for (const id of ids) {
-          gate.blockedUntil?.delete(id)
-          gate.excludedUntil.delete(id)
-          gate.failureCounts?.delete(id)
-          if (authGuardEnabled()) void unblockAuthCredential(id)
-        }
-      } catch {
-        // A malformed credential event never reaches the caller.
-      }
     }
 
     const handleRetryScheduled = (data: unknown): void => {
@@ -2801,6 +2746,7 @@ export default Plugin.define({
       if (
         oldRequest === undefined ||
         oldRequest.terminal ||
+        !sameCurrentEpoch(step, oldRequest) ||
         oldRequest.sessionID !== sessionID ||
         oldRequest.stepID !== assistantMessageID
       ) {
@@ -2854,8 +2800,6 @@ export default Plugin.define({
       let credentialID: string | undefined
       if (data.credentialID !== undefined) {
         if (typeof data.credentialID !== 'string') return
-        // Raw id is kept here; every logical comparison normalizes it through
-        // acceptedOAuthID, which maps Codex pool rows onto one profile.
         credentialID = data.credentialID
       }
 
@@ -2866,8 +2810,8 @@ export default Plugin.define({
       const retirement = retired.get(sessionID)
       if (
         retirement !== undefined &&
-        retirement.expiresAt > now &&
-        (retirement.uncertain || retirement.stepIDs.has(assistantMessageID))
+        (retirement.uncertainUntil > now ||
+          (retirement.stepExpiries.get(assistantMessageID) ?? 0) > now)
       ) {
         return
       }
@@ -2914,6 +2858,7 @@ export default Plugin.define({
         agent,
         providerID,
         modelID,
+        observedEpoch: gate.epoch,
         terminal: false,
         consumed: false,
         ...(credentialID !== undefined ? { credentialID } : {}),
@@ -2945,7 +2890,7 @@ export default Plugin.define({
         return undefined
       }
       if (request.credentialState !== 'ready') return undefined
-      if (request.observedEpoch !== gate.epoch) return undefined
+      if (!sameCurrentEpoch(step, request)) return undefined
       const age = now - request.observedAt
       if (!(age >= 0 && age <= SNAPSHOT_TTL_MS)) return undefined
       const credentialID = acceptedOAuthID(request.observedCredentialID)
@@ -2983,7 +2928,7 @@ export default Plugin.define({
         }
         if (other.terminal) return undefined
         if (other.credentialState !== 'ready') return undefined
-        if (other.observedEpoch !== gate.epoch) return undefined
+        if (!sameCurrentEpoch(step, other)) return undefined
         const otherAge = now - other.observedAt
         if (!(otherAge >= 0 && otherAge <= SNAPSHOT_TTL_MS)) {
           return undefined
@@ -3048,85 +2993,6 @@ export default Plugin.define({
       }
     }
 
-    /**
-     * A `provider.auth` error about `api.responses.write` is transient: it is
-     * emitted while OpenCode is still reloading the freshly activated pool and
-     * the native provider sends the Codex OAuth token to the plain OpenAI API.
-     * It is not a quota: schedule a same-target continuation without rotating.
-     */
-    const recoverPoolScopeFailure = (
-      errorType: string,
-      error: Record<string, unknown>,
-      seedBase: RecoverySeedBase,
-      failureAt: number,
-    ): boolean => {
-      // Only the Codex pool patch reaches this race, and only when the
-      // pool-scope recovery patch is on.
-      if (!poolScopeRecoveryEnabled() || !codexPoolEnabled()) return false
-      if (errorType !== POOL_SCOPE_AUTH_TYPE) return false
-      if (!errorText(error).includes(POOL_SCOPE_SCOPE_MARKER)) return false
-      void (async () => {
-        try {
-          const active = await port.active()
-          if (disabled) return
-          if (asProfile(active)?.id !== CODEX_POOL_ID) return
-          try {
-            scheduleRecovery(seedBase, CODEX_POOL_ID, failureAt)
-          } catch {
-            // Continuation scheduling is best-effort.
-          }
-        } catch {
-          // The active lookup is best-effort; auth errors never rotate.
-        }
-      })()
-      return true
-    }
-
-    /**
-     * The host reported that the active credential's sign-in expired or was
-     * revoked. Never a quota: remember the credential as blocked, keep it out of
-     * every candidate pool and let the policy rotate away through a synthetic
-     * `provider.auth-revoked` failure. Returns whether the failure was handled.
-     */
-    const recoverRevokedAuthFailure = (
-      errorType: string,
-      error: Record<string, unknown>,
-      seedBase: RecoverySeedBase,
-      failureAt: number,
-    ): boolean => {
-      if (!authGuardEnabled()) return false
-      if (errorType !== POOL_SCOPE_AUTH_TYPE) return false
-      if (!AUTH_REVOKED_MARKER.test(errorText(error))) return false
-      void (async () => {
-        try {
-          const active = await port.active()
-          if (disabled) return
-          const id = asProfile(active)?.id
-          if (id === undefined || id.length === 0) return
-          await blockAuthCredential(id)
-          gate.blockedUntil?.set(id, Date.now() + BLOCKED_FAR_FUTURE_MS)
-          try {
-            await dispatchQuota(
-              {
-                providerID: OPENAI,
-                type: AUTH_REVOKED_TYPE,
-                observedCredentialID: id,
-                observedEpoch: gate.epoch,
-                observedAt: failureAt,
-              },
-              seedBase,
-              failureAt,
-            )
-          } catch {
-            // Rotation away from a revoked credential is best-effort.
-          }
-        } catch {
-          // The active lookup is best-effort; auth errors never raise.
-        }
-      })()
-      return true
-    }
-
     const handleStepFailed = (
       data: unknown,
       failureAtOverride?: number,
@@ -3149,12 +3015,12 @@ export default Plugin.define({
         return
       }
       const retirement = retired.get(sessionID)
-      if (retirement !== undefined && retirement.expiresAt > now) {
-        if (retirement.stepIDs.has(assistantMessageID)) {
+      if (retirement !== undefined) {
+        if ((retirement.stepExpiries.get(assistantMessageID) ?? 0) > now) {
           if (quota) emit({ reason: 'retired' })
           return
         }
-        if (retirement.uncertain) {
+        if (retirement.uncertainUntil > now) {
           if (quota) emit({ reason: 'quarantine' })
           return
         }
@@ -3171,43 +3037,14 @@ export default Plugin.define({
         return
       }
 
-      const buildSeedBase = (): RecoverySeedBase => {
-        const observedGoal = goals.get(sessionID)
-        return {
-          sessionID,
-          assistantMessageID,
-          agent: step.agent,
-          model: {
-            providerID: step.providerID,
-            id: step.modelID,
-            ...(step.variant !== undefined ? { variant: step.variant } : {}),
-          },
-          ...(observedGoal !== undefined
-            ? { goalExpectedID: observedGoal.id }
-            : {}),
-          goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
-          activityMark: activity.get(sessionID) ?? 0,
-        }
-      }
-
       if (session.ambiguous) {
         session.updatedAt = now
         step.consumed = true
         observeStepTerminal(sessionID, session, step, true, data.tokens, now)
-        // Without the fallback-rotation patch an ambiguous session has no
-        // observed credential to rotate from, so it is only reported.
-        const fallback = fallbackRotationEnabled()
-        const seedBase = fallback ? buildSeedBase() : undefined
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
         if (remaining !== undefined) remaining.updatedAt = now
-        if (quota) {
-          if (fallback && seedBase !== undefined) {
-            void dispatchQuotaFromActive(errorType, seedBase, now, 'ambiguous')
-          } else {
-            emit({ reason: 'ambiguous' })
-          }
-        }
+        if (quota) emit({ reason: 'ambiguous' })
         return
       }
 
@@ -3228,7 +3065,7 @@ export default Plugin.define({
           request.stepID !== step.assistantMessageID
         ) {
           suppression = 'unmatched-mismatch'
-        } else if (request.observedEpoch !== gate.epoch) {
+        } else if (!sameCurrentEpoch(step, request)) {
           suppression = 'unmatched-epoch'
         } else if (request.credentialState === 'pending') {
           storeDeferredQuota(
@@ -3258,33 +3095,39 @@ export default Plugin.define({
       observeStepTerminal(sessionID, session, step, true, data.tokens, now)
 
       let failure: Failure | undefined
-      const observedID =
-        request !== undefined
-          ? acceptedOAuthID(request.observedCredentialID)
-          : undefined
-      // Late normalization: the step id may have been stored before the Codex
-      // pool cache was warm, so map it again on the same logical id space.
-      const stepCredentialID =
-        step.credentialID !== undefined
-          ? (acceptedOAuthID(step.credentialID) ?? step.credentialID)
-          : undefined
       if (
         quota &&
         suppression === undefined &&
-        observedID !== undefined &&
         request !== undefined &&
         request.credentialState === 'ready'
       ) {
         failure = {
           providerID: OPENAI,
           type: errorType,
-          observedCredentialID: observedID,
+          observedCredentialID: request.observedCredentialID as string,
           observedEpoch: request.observedEpoch,
           observedAt: request.observedAt,
-          ...(stepCredentialID !== undefined ? { stepCredentialID } : {}),
+          ...(step.credentialID !== undefined
+            ? { stepCredentialID: step.credentialID }
+            : {}),
         }
       }
-      const seedBase = buildSeedBase()
+      const observedGoal = goals.get(sessionID)
+      const seedBase: RecoverySeedBase = {
+        sessionID,
+        assistantMessageID,
+        agent: step.agent,
+        model: {
+          providerID: step.providerID,
+          id: step.modelID,
+          ...(step.variant !== undefined ? { variant: step.variant } : {}),
+        },
+        ...(observedGoal !== undefined
+          ? { goalExpectedID: observedGoal.id }
+          : {}),
+        goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
+        activityMark: activity.get(sessionID) ?? 0,
+      }
 
       detachStep(sessionID, session, assistantMessageID, now)
       const remaining = sessions.get(sessionID)
@@ -3296,41 +3139,13 @@ export default Plugin.define({
         if (quota) emit({ reason: 'quarantine' })
         return
       }
-      if (!quota) {
-        // A revoked sign-in is remembered and rotated away; anything else is at
-        // most the transient pool reload race, which never rotates.
-        if (
-          recoverRevokedAuthFailure(
-            errorType,
-            data.error as Record<string, unknown>,
-            seedBase,
-            now,
-          )
-        ) {
-          return
-        }
-        recoverPoolScopeFailure(errorType, data.error, seedBase, now)
-        return
-      }
+      if (!quota) return
       if (suppression !== undefined) {
-        if (fallbackRotationEnabled()) {
-          void dispatchQuotaFromActive(errorType, seedBase, now, suppression)
-        } else {
-          emit({ reason: suppression })
-        }
+        emit({ reason: suppression })
         return
       }
       if (failure === undefined) {
-        if (fallbackRotationEnabled()) {
-          void dispatchQuotaFromActive(
-            errorType,
-            seedBase,
-            now,
-            'unmatched-mismatch',
-          )
-        } else {
-          emit({ reason: 'unmatched-mismatch' })
-        }
+        emit({ reason: 'unmatched-mismatch' })
         return
       }
       void dispatchQuota(failure, seedBase, now)
@@ -3351,8 +3166,8 @@ export default Plugin.define({
       const retirement = retired.get(sessionID)
       if (
         retirement !== undefined &&
-        retirement.expiresAt > now &&
-        (retirement.uncertain || retirement.stepIDs.has(assistantMessageID))
+        (retirement.uncertainUntil > now ||
+          (retirement.stepExpiries.get(assistantMessageID) ?? 0) > now)
       ) {
         return
       }
@@ -3363,13 +3178,6 @@ export default Plugin.define({
 
       session.updatedAt = now
       const failed = data.finish === 'error'
-      // A completed step proves the credential works again: drop its backoff.
-      if (!failed && backoffEnabled()) {
-        const raw = step.credentialID ?? step.request?.observedCredentialID
-        const id =
-          typeof raw === 'string' ? (acceptedOAuthID(raw) ?? raw) : undefined
-        if (id !== undefined) gate.failureCounts?.delete(id)
-      }
       const request = step.request
       const observedCredentialID =
         request === undefined
@@ -3392,14 +3200,23 @@ export default Plugin.define({
         request.agent === step.agent &&
         request.providerID === step.providerID &&
         request.modelID === step.modelID &&
-        request.observedEpoch === gate.epoch &&
+        sameCurrentEpoch(step, request) &&
         request.credentialState === 'ready' &&
         observedCredentialID !== undefined &&
         observedCredentialID === gate.lastActivatedID &&
         (step.credentialID === undefined ||
           stepCredentialID === observedCredentialID)
       ) {
-        resetChain(gate)
+        const pendingHistorical = gate.historicalCheck
+        if (pendingHistorical === undefined) {
+          resetChain(gate)
+        } else if (
+          pendingHistorical.epoch === gate.epoch &&
+          pendingHistorical.target === observedCredentialID &&
+          pendingHistorical.id !== observedCredentialID
+        ) {
+          pendingHistorical.resetOnSafe = true
+        }
       }
       observeStepTerminal(
         sessionID,
@@ -3437,15 +3254,10 @@ export default Plugin.define({
       clearSessionDeferredQuotas(sessionID)
       const retirement = retired.get(sessionID)
       if (retirement !== undefined) {
-        retirement.uncertain = false
-        if (retirement.stepIDs.size === 0) retired.delete(sessionID)
+        retirement.uncertainUntil = 0
+        if (!pruneRetirement(retirement, now)) retired.delete(sessionID)
       }
       triggerPending(sessionID)
-      // No tracked OpenAI session is left, so switching the credential cannot
-      // pull it out from under an in-flight request.
-      if (sessions.size === 0) {
-        void maybeReturnToTokenSharing().catch(() => undefined)
-      }
     }
 
     const handleEvent = (event: unknown): void => {
@@ -3453,10 +3265,7 @@ export default Plugin.define({
       const data = event.data
       switch (event.type) {
         case 'credential.switched':
-          handleCredentialSwitched(data)
-          return
-        case 'credential.updated':
-          handleCredentialUpdated(data)
+          handleCredentialSwitched(data, event)
           return
         case 'session.step.started':
           handleStepStarted(data)
@@ -3561,6 +3370,17 @@ export default Plugin.define({
       if (!disabled) {
         disabled = true
         invalidate(gate)
+        const pendingHistorical: HistoricalBarrier | undefined =
+          gate.historicalCheck
+        if (
+          pendingHistorical !== undefined &&
+          pendingHistorical[HISTORICAL_CONTROL]?.owner === observerToken
+        ) {
+          if (gate.historicalCheck === pendingHistorical) {
+            delete gate.historicalCheck
+          }
+          settleHistoricalBarrier(pendingHistorical, false)
+        }
         for (const pending of pendingRecoveries.values()) {
           if (pending.timer !== undefined) {
             clearTimeout(pending.timer)
@@ -3601,7 +3421,6 @@ export default Plugin.define({
         signal: controller.signal,
         types: [
           'credential.switched',
-          'credential.updated' as any,
           'session.step.started',
           'session.step.failed',
           'session.step.ended',

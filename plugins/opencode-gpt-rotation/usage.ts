@@ -11,13 +11,12 @@ import {
   mkdir,
   open,
   rename,
-  stat,
   unlink,
   type FileHandle,
 } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { renderDashboard } from './dashboard.ts'
-import { dataDirectory } from './paths.ts'
+import { dataDirectory, privateStorageSupported } from './paths.ts'
 
 export type UsageTokens = {
   input: number
@@ -101,32 +100,28 @@ const FILE_MODE = 0o600
 const PERMISSION_MASK = 0o7777
 const JSON_FILE = 'usage.json'
 const HTML_FILE = 'usage.html'
-const LOCAL_KEY = 'openai-oauth-rotation.usage.v2'
+const LOCAL_KEY = 'openai-oauth-rotation.usage.v1'
 const SWITCH_KINDS: ReadonlySet<string> = new Set([
   'manual',
   'auto',
   'unknown',
 ])
 
-const IS_WIN32 = process.platform === 'win32'
-const NOFOLLOW = IS_WIN32 ? 0 : fsConstants.O_NOFOLLOW
-const NONBLOCK = IS_WIN32 ? 0 : fsConstants.O_NONBLOCK
-
 const DIRECTORY_FLAGS =
   fsConstants.O_RDONLY |
   fsConstants.O_DIRECTORY |
-  NOFOLLOW
+  fsConstants.O_NOFOLLOW
 
 const READ_FLAGS =
   fsConstants.O_RDONLY |
-  NOFOLLOW |
-  NONBLOCK
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
 
 const TEMP_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
   fsConstants.O_EXCL |
-  NOFOLLOW
+  fsConstants.O_NOFOLLOW
 
 const TOP_KEYS = [
   'version',
@@ -515,11 +510,11 @@ function expectedUid(): number | undefined {
 
 function assertSafeDirectory(stats: Stats): void {
   const uid = expectedUid()
-  const win32 = process.platform === 'win32'
   if (
     !stats.isDirectory() ||
-    (!win32 && (uid === undefined || stats.uid !== uid)) ||
-    (!win32 && (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE)
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE
   ) {
     throw new UnsafeStateError('Unsafe usage directory')
   }
@@ -527,12 +522,12 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   const uid = expectedUid()
-  const win32 = process.platform === 'win32'
   if (
     !stats.isFile() ||
-    (!win32 && stats.nlink !== 1) ||
-    (!win32 && (uid === undefined || stats.uid !== uid)) ||
-    (!win32 && (stats.mode & PERMISSION_MASK) !== FILE_MODE)
+    stats.nlink !== 1 ||
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== FILE_MODE
   ) {
     throw new UnsafeStateError('Unsafe usage file')
   }
@@ -576,15 +571,6 @@ async function ensureDirectory(directory: string): Promise<void> {
     }
   }
 
-  if (IS_WIN32) {
-    try {
-      assertSafeDirectory(await stat(directory))
-    } catch {
-      throw new UnsafeStateError('Unsafe usage directory')
-    }
-    return
-  }
-
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
@@ -599,14 +585,6 @@ async function ensureDirectory(directory: string): Promise<void> {
 }
 
 async function assertDirectorySafe(directory: string): Promise<void> {
-  if (IS_WIN32) {
-    try {
-      assertSafeDirectory(await stat(directory))
-    } catch {
-      throw new UnsafeStateError('Unsafe usage directory')
-    }
-    return
-  }
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
@@ -753,6 +731,9 @@ export function createUsage(
   let dir = ''
   let clock: () => number = Date.now
   try {
+    if (!privateStorageSupported(process.platform)) {
+      return disabledObserver()
+    }
     if (
       typeof directory !== 'string' ||
       directory.length === 0 ||
@@ -1312,6 +1293,9 @@ export function createUsage(
 
 export function localUsage(): UsageObserver {
   try {
+    if (!privateStorageSupported(process.platform)) {
+      return disabledObserver()
+    }
     const key = Symbol.for(LOCAL_KEY)
     const existing = Reflect.get(globalThis, key)
     if (isObserver(existing)) return existing

@@ -10,12 +10,11 @@ import {
   mkdir,
   open,
   rename,
-  stat,
   type FileHandle,
 } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
-import { dataDirectory } from './paths.ts'
+import { dataDirectory, privateStorageSupported } from './paths.ts'
 import type { RotationResult } from './policy.ts'
 
 export type RecoveryReason =
@@ -147,33 +146,29 @@ const NOTIFICATION_SCRIPT: readonly string[] = [
 const NOTIFICATION_TIMEOUT_MS = 3_000
 const NOTIFICATION_MAX_OUTPUT = 1_024
 
-const IS_WIN32 = process.platform === 'win32'
-const NOFOLLOW = IS_WIN32 ? 0 : fsConstants.O_NOFOLLOW
-const NONBLOCK = IS_WIN32 ? 0 : fsConstants.O_NONBLOCK
-
 const EXISTING_LOG_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_APPEND |
-  NOFOLLOW |
-  NONBLOCK
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
 
 const NEW_LOG_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
   fsConstants.O_EXCL |
   fsConstants.O_APPEND |
-  NOFOLLOW |
-  NONBLOCK
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
 
 const DIRECTORY_FLAGS =
   fsConstants.O_RDONLY |
   fsConstants.O_DIRECTORY |
-  NOFOLLOW
+  fsConstants.O_NOFOLLOW
 
 const BACKUP_FLAGS =
   fsConstants.O_RDONLY |
-  NOFOLLOW |
-  NONBLOCK
+  fsConstants.O_NOFOLLOW |
+  fsConstants.O_NONBLOCK
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -274,11 +269,11 @@ function expectedUid(): number | undefined {
 
 function assertSafeDirectory(stats: Stats): void {
   const uid = expectedUid()
-  const win32 = process.platform === 'win32'
   if (
     !stats.isDirectory() ||
-    (!win32 && (uid === undefined || stats.uid !== uid)) ||
-    (!win32 && (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE)
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== DIRECTORY_MODE
   ) {
     throw new Error('Unsafe log directory')
   }
@@ -286,12 +281,12 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   const uid = expectedUid()
-  const win32 = process.platform === 'win32'
   if (
     !stats.isFile() ||
-    (!win32 && stats.nlink !== 1) ||
-    (!win32 && (uid === undefined || stats.uid !== uid)) ||
-    (!win32 && (stats.mode & PERMISSION_MASK) !== FILE_MODE)
+    stats.nlink !== 1 ||
+    uid === undefined ||
+    stats.uid !== uid ||
+    (stats.mode & PERMISSION_MASK) !== FILE_MODE
   ) {
     throw new Error('Unsafe log file')
   }
@@ -316,14 +311,8 @@ async function createLogDirectory(directory: string): Promise<boolean> {
   }
 }
 
-async function openLogDirectory(
-  directory: string,
-): Promise<FileHandle | undefined> {
+async function openLogDirectory(directory: string): Promise<FileHandle> {
   const created = await createLogDirectory(directory)
-  if (IS_WIN32) {
-    assertSafeDirectory(await stat(directory))
-    return undefined
-  }
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
@@ -390,6 +379,7 @@ async function rotateLog(logPath: string, backupPath: string): Promise<void> {
 }
 
 async function appendLogLine(directory: string, line: string): Promise<void> {
+  if (!privateStorageSupported(process.platform)) return
   const payload = Buffer.from(`${line}\n`, 'utf8')
   if (payload.length > MAX_LOG_BYTES) {
     throw new Error('Log line too large')
@@ -570,7 +560,7 @@ export function createReporter(io: ReportingIO): Reporter {
     }
 
     return enqueue(async () => {
-      if (directory.length > 0) {
+      if (directory.length > 0 && privateStorageSupported(io.platform)) {
         try {
           await appendLogLine(directory, snapshot.line)
         } catch {
@@ -596,7 +586,9 @@ export function createReporter(io: ReportingIO): Reporter {
 export function localReporter(): Reporter {
   let directory = ''
   try {
-    directory = dataDirectory(process.platform)
+    if (privateStorageSupported(process.platform)) {
+      directory = dataDirectory(process.platform)
+    }
   } catch {
     directory = ''
   }

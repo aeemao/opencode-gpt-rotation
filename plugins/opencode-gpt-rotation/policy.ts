@@ -6,8 +6,7 @@
  * safe successor, and drives exactly one activation through the injected `Port`.
  *
  * Fail-closed rules:
- * - only an exact OpenAI ChatGPT usage-limit failure type qualifies, plus the
- *   generic rate limit observed on the synthetic Codex pool profile;
+ * - only an exact OpenAI ChatGPT usage-limit failure type qualifies;
  * - the failure must be a fresh snapshot of the current epoch, and an optional
  *   step credential id must agree with the observed credential;
  * - one synchronous busy lock per rotation, released in `finally`;
@@ -26,12 +25,7 @@
  *   check, including the no-candidate case, so no rejected rotation mutates the
  *   gate; the commit prunes expired windows and records the new one on the final
  *   clock instant immediately before activation, together with the cooldown
- *   reservation and the epoch invalidation. A still-live window is never
- *   extended: the earliest expiry of the two wins, so premature retries cannot
- *   push an exclusion past the real usage-limit reset;
- * - with the anti-abuse patches a credential whose sign-in was revoked stays out
- *   of the candidate pool until the host reports a fresh login, and consecutive
- *   failures of one credential lengthen its exclusion window deterministically;
+ *   reservation and the epoch invalidation;
  * - the resulting active credential is verified, and an ambiguous result keeps
  *   the cooldown in place;
  * - positions are reported one-based: `from` is the observed credential, `to`
@@ -39,12 +33,6 @@
  *   activation, taken only from that post-activation read;
  * - no retries, and no secret material is retained or returned.
  */
-import {
-  authGuardEnabled,
-  backoffEnabled,
-  codexPoolEnabled,
-  patchesEnabled,
-} from './flags.ts'
 
 export type Profile = Readonly<{
   type: 'credential'
@@ -80,18 +68,25 @@ export type Gate = {
   epoch: number
   cooldownUntil: number
   excludedUntil: Map<string, number>
-  /**
-   * Credentials whose sign-in is known to be revoked, mapped to the instant
-   * they may be retried again. Kept shared so a plugin reload cannot forget one.
-   */
-  blockedUntil?: Map<string, number>
-  /** Consecutive failures per credential, driving the backoff multiplier. */
-  failureCounts?: Map<string, number>
   lastActivatedID?: string
   /** End of the current consecutive failover chain's failure history. */
   chainExpiresAt?: number
   /** Shared marker for an auto-switch awaiting its notification. */
   pendingAutoSwitch?: { id: string; expiresAt: number }
+  /** Shared cache of provable own-switch notification envelopes. */
+  autoReplay?: {
+    epoch: number
+    target: string
+    events: WeakSet<object>
+  }
+  /** Shared barrier for an unresolved historical switch confirmation. */
+  historicalCheck?: {
+    id: string
+    target: string
+    epoch: number
+    settled: Promise<boolean>
+    resetOnSafe?: boolean
+  }
 }
 
 export type Outcome =
@@ -116,38 +111,8 @@ export const SNAPSHOT_TTL_MS = 120_000
 /** Minimum spacing between two switches. */
 export const SWITCH_COOLDOWN_MS = 60_000
 
-/** Exclusion window used when the environment override is absent or invalid. */
-const UPSTREAM_EXCLUSION_MS = 1_800_000
-const PATCHED_EXCLUSION_MS = 18_000_000
-const DEFAULT_EXCLUSION_MS = patchesEnabled()
-  ? PATCHED_EXCLUSION_MS
-  : UPSTREAM_EXCLUSION_MS
-
-/** Optional override of the exclusion window: positive integer milliseconds. */
-const EXCLUSION_ENV = 'OPENAI_OAUTH_ROTATION_EXCLUSION_MS'
-
-function readExclusionMS(): number {
-  try {
-    const runtime = Reflect.get(globalThis, 'process') as
-      | { env?: Record<string, string | undefined> }
-      | undefined
-    const raw = runtime?.env?.[EXCLUSION_ENV]
-    if (typeof raw !== 'string') return DEFAULT_EXCLUSION_MS
-    const trimmed = raw.trim()
-    if (trimmed.length === 0) return DEFAULT_EXCLUSION_MS
-    const value = Number(trimmed)
-    if (!Number.isInteger(value) || value <= 0) return DEFAULT_EXCLUSION_MS
-    return value
-  } catch {
-    return DEFAULT_EXCLUSION_MS
-  }
-}
-
-/**
- * How long a credential stays out of the successor pool; overridable through
- * `OPENAI_OAUTH_ROTATION_EXCLUSION_MS`.
- */
-export const EXCLUSION_MS = readExclusionMS()
+/** How long a credential stays out of the successor pool. */
+export const EXCLUSION_MS = 1_800_000
 
 /**
  * How long one consecutive failover chain remembers its attempted credentials.
@@ -158,31 +123,11 @@ export const CHAIN_TTL_MS = SNAPSHOT_TTL_MS
 /** Provider whose usage-limit failures are eligible for rotation. */
 const OPENAI_PROVIDER = 'openai'
 
-/**
- * Logical profile that stands for every host credential owned by the Codex
- * plugin pool: those rows rotate as one profile, never as separate candidates.
- */
-export const CODEX_POOL_ID = 'codex-pool'
-
-/** The failure types that justify a switch on their own. */
+/** The only failure types that justify a switch. */
 const QUOTA_TYPES: ReadonlySet<string> = new Set([
   'provider.chatgpt-limit',
   'provider.chatgpt-workspace-limit',
 ])
-
-/**
- * Generic rate limit: accepted only when observed on the Codex pool profile,
- * because OpenCode maps the Codex plugin's `all_accounts_rate_limited` 429 to
- * this type instead of a ChatGPT limit.
- */
-const POOL_QUOTA_TYPE = 'provider.rate-limit'
-
-/**
- * Synthetic failure type the plugin dispatches itself after the host reported
- * that the active credential's sign-in expired or was revoked. It is accepted
- * only while the auth guard is on, because only then is the credential blocked.
- */
-const AUTH_REVOKED_TYPE = 'provider.auth-revoked'
 
 /** Unresolved environment placeholders are never credential ids. */
 const ENV_REFERENCE = /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/
@@ -232,27 +177,14 @@ export function asProfile(value: unknown): Profile | undefined {
 }
 
 /**
- * True only for an exact OpenAI ChatGPT usage-limit failure type, for a generic
- * rate limit observed on the synthetic Codex pool profile, or for the synthetic
- * revoked-sign-in type while the auth guard is on.
+ * True only for an exact OpenAI ChatGPT usage-limit failure type.
  *
- * A generic rate limit on any other profile, a timeout or any other transient
- * error never qualifies.
+ * A generic rate limit, a 429, a timeout or any other transient error never
+ * qualifies.
  */
 export function isExplicitQuota(failure: Failure): boolean {
   if (text(failure.providerID) !== OPENAI_PROVIDER) return false
-  const type = text(failure.type)
-  if (QUOTA_TYPES.has(type)) return true
-  // Without the guard nothing blocks a revoked credential, so rotating away
-  // from it would only come back to it on the next lap.
-  if (type === AUTH_REVOKED_TYPE) return authGuardEnabled()
-  // Without the pool patch there is no synthetic pool profile, so a generic
-  // rate limit stays unqualified.
-  return (
-    codexPoolEnabled() &&
-    type === POOL_QUOTA_TYPE &&
-    text(failure.observedCredentialID) === CODEX_POOL_ID
-  )
+  return QUOTA_TYPES.has(text(failure.type))
 }
 
 /**
@@ -483,62 +415,6 @@ function liveExclusions(gate: Gate, at: number): Map<string, number> {
 }
 
 /**
- * Snapshot the still-valid blocked credentials without mutating the gate: a
- * revoked sign-in keeps its id out of the candidate pool for its whole window.
- */
-function liveBlocked(gate: Gate, at: number): Map<string, number> {
-  const live = new Map<string, number>()
-  const blocked = gate.blockedUntil
-  if (blocked === undefined) return live
-  for (const [id, until] of blocked) {
-    if (!isFiniteNumber(until) || until <= at) continue
-    live.set(id, until)
-  }
-  return live
-}
-
-/** FNV-1a hash of `value` as an unsigned 32-bit integer. */
-function hashText(value: string): number {
-  let hash = 0x811c9dc5
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 0x01000193) >>> 0
-  }
-  return hash >>> 0
-}
-
-/**
- * Deterministic jitter of at most 15% of `base`, derived from the credential id
- * and the activation instant: the same failure always waits the same time, so no
- * random source is needed and a restart cannot change the outcome.
- */
-function backoffJitterMS(id: string, at: number, base: number): number {
-  const spread = (hashText(`${id}:${at}`) % 1001) / 1000
-  return Math.round(base * 0.15 * spread)
-}
-
-/** Upper bound of the backoff window, so a broken credential is retried daily. */
-const BACKOFF_CAP_MS = 24 * 60 * 60 * 1000
-
-/**
- * Length of the exclusion window for the credential that just failed.
- *
- * Without the backoff patch this is the plain configured window. With it, every
- * consecutive failure of the same credential doubles the window (1x, 2x, 4x and
- * then flat) up to a 24h cap and adds the deterministic jitter above, so a
- * repeatedly failing account is retried less and less often. The failure streak
- * is recorded as a side effect here, on the single commit path only.
- */
-function exclusionWindow(gate: Gate, observedID: string, at: number): number {
-  if (!backoffEnabled()) return EXCLUSION_MS
-  const count = Math.min((gate.failureCounts?.get(observedID) ?? 0) + 1, 8)
-  gate.failureCounts?.set(observedID, count)
-  const factor = Math.min(2 ** (count - 1), 4)
-  const base = Math.min(EXCLUSION_MS * factor, BACKOFF_CAP_MS)
-  return Math.round(base + backoffJitterMS(observedID, at, base))
-}
-
-/**
  * True while recorded exclusions belong to the same consecutive chain.
  * Gates without chain metadata keep the legacy exclusion semantics.
  */
@@ -554,11 +430,12 @@ function chainHistoryLive(
 }
 
 /**
- * Forget the current consecutive chain's metadata so the next quota failure
- * starts again from every eligible profile. Per-profile exclusion windows,
- * cooldown, epoch and the last activated id stay intact.
+ * Forget the current consecutive chain's failed credentials so the next quota
+ * failure starts again from every eligible profile. Cooldown, epoch and the
+ * last activated id stay intact.
  */
 export function resetChain(gate: Gate): void {
+  gate.excludedUntil.clear()
   delete gate.chainExpiresAt
   delete gate.pendingAutoSwitch
 }
@@ -663,14 +540,14 @@ export async function rotateDetailed(
       // per-entry expiry.
       const chained = isFiniteNumber(gate.chainExpiresAt)
       const continuing = chainHistoryLive(gate, observedID, at)
-      // Every still-live exclusion is honoured, regardless of whether it
-      // belongs to the current consecutive chain: per-profile long windows are
-      // never shadowed by a shorter chain window.
-      const excluded = new Set<string>(liveExclusions(gate, at).keys())
-      // A blocked credential — a revoked sign-in the guard remembered — is
-      // never a candidate while its window is live, even if its exclusion has
-      // already expired.
-      for (const id of liveBlocked(gate, at).keys()) excluded.add(id)
+      const excluded = new Set<string>()
+      if (continuing) {
+        if (chained) {
+          for (const id of gate.excludedUntil.keys()) excluded.add(id)
+        } else {
+          for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
+        }
+      }
       excluded.add(observedID)
       return {
         chained,
@@ -736,23 +613,19 @@ export async function rotateDetailed(
 
     // Single commit on the final clock instant, immediately before activation:
     // no earlier return can have left a stale exclusion or reserved cooldown.
-    pruneExclusions(gate, activationAt)
-    // A still-live exclusion is never extended by a premature retry: the
-    // earliest expiry wins, so repeated failures observed on the same profile
-    // cannot push its window past the real usage-limit reset. Exclusions of
-    // other profiles are left untouched.
-    const expiry = activationAt + exclusionWindow(gate, observedID, activationAt)
-    const previous = gate.excludedUntil.get(observedID)
-    if (
-      previous === undefined ||
-      !isFiniteNumber(previous) ||
-      expiry < previous
-    ) {
-      gate.excludedUntil.set(observedID, expiry)
-    }
-    // Chain metadata is refreshed for the index's auto-switch markers; it never
-    // rewrites the per-profile exclusion windows above.
     const chainUntil = activationAt + CHAIN_TTL_MS
+    if (!final.continuing) gate.excludedUntil.clear()
+    if (final.chained) {
+      if (final.continuing) {
+        for (const id of gate.excludedUntil.keys()) {
+          gate.excludedUntil.set(id, chainUntil)
+        }
+      }
+      gate.excludedUntil.set(observedID, chainUntil)
+    } else {
+      pruneExclusions(gate, activationAt)
+      gate.excludedUntil.set(observedID, activationAt + EXCLUSION_MS)
+    }
     gate.cooldownUntil = activationAt + SWITCH_COOLDOWN_MS
     gate.chainExpiresAt = chainUntil
     gate.lastActivatedID = undefined

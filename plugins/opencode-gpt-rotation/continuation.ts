@@ -18,13 +18,17 @@ import { patchesEnabled } from './flags.ts'
 export const RECOVERY_TEXT =
   'Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.'
 
-/** Optional override of the recovery deadline: positive integer milliseconds. */
+/** Opt-in override of the recovery deadline: positive integer milliseconds. */
 const RECOVERY_TIMEOUT_ENV = 'OPENAI_OAUTH_RECOVERY_TIMEOUT_MS'
 
-/** Deadline used when the environment override is absent or invalid. */
-const DEFAULT_RECOVERY_TIMEOUT_MS = patchesEnabled() ? 30_000 : 5_000
+/** Desktop deadline, used unless the opt-in override asks for more. */
+const DEFAULT_RECOVERY_TIMEOUT_MS = 5_000
+
+/** Upper bound of the opt-in override; anything above it is clamped. */
+const MAX_RECOVERY_TIMEOUT_MS = 30_000
 
 function readRecoveryTimeoutMS(): number {
+  if (!patchesEnabled()) return DEFAULT_RECOVERY_TIMEOUT_MS
   try {
     const runtime = Reflect.get(globalThis, 'process') as
       | { env?: Record<string, string | undefined> }
@@ -37,15 +41,17 @@ function readRecoveryTimeoutMS(): number {
     if (!Number.isInteger(value) || value <= 0) {
       return DEFAULT_RECOVERY_TIMEOUT_MS
     }
-    return value
+    return Math.min(value, MAX_RECOVERY_TIMEOUT_MS)
   } catch {
     return DEFAULT_RECOVERY_TIMEOUT_MS
   }
 }
 
 /**
- * How long a continuation candidate stays valid after the observed failure;
- * overridable through `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS`.
+ * How long a continuation candidate stays valid after the observed failure:
+ * the Desktop 5000 ms by default, or a bounded opt-in deadline of at most
+ * 30000 ms through `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` once the master switch
+ * `OPENAI_OAUTH_PATCHES` is set explicitly.
  */
 export const RECOVERY_TIMEOUT_MS = readRecoveryTimeoutMS()
 

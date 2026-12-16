@@ -1,6 +1,9 @@
 import test, { describe } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 
 import {
   CHAIN_TTL_MS,
@@ -28,6 +31,11 @@ import {
   recoveryKey,
 } from "../plugins/opencode-gpt-rotation/continuation.ts";
 import type { RecoveryCandidate } from "../plugins/opencode-gpt-rotation/continuation.ts";
+import {
+  patchesEnabled,
+  syntheticUserEnabled,
+} from "../plugins/opencode-gpt-rotation/flags.ts";
+import { dataDirectory } from "../plugins/opencode-gpt-rotation/paths.ts";
 
 // The adapter (index.ts) imports the OpenCode 2 plugin SDK, which is not
 // installed in this offline workspace. Stub only that specifier so the
@@ -142,17 +150,24 @@ registerHooks({
     ) {
       return { url: STUB_URL, shortCircuit: true };
     }
+    // The adapter may be loaded more than once in this realm with a distinct
+    // instance query string, so the side-channel stubs are matched on the path
+    // alone and keep covering every instance.
     if (
       specifier === "./reporting.ts" &&
       typeof context.parentURL === "string" &&
-      context.parentURL.endsWith("/plugins/opencode-gpt-rotation/index.ts")
+      context.parentURL
+        .split("?")[0]
+        .endsWith("/plugins/opencode-gpt-rotation/index.ts")
     ) {
       return { url: REPORTING_STUB_URL, shortCircuit: true };
     }
     if (
       specifier === "./usage.ts" &&
       typeof context.parentURL === "string" &&
-      context.parentURL.endsWith("/plugins/opencode-gpt-rotation/index.ts")
+      context.parentURL
+        .split("?")[0]
+        .endsWith("/plugins/opencode-gpt-rotation/index.ts")
     ) {
       return { url: USAGE_STUB_URL, shortCircuit: true };
     }
@@ -236,6 +251,30 @@ const makeGate = (): Gate => ({
   excludedUntil: new Map(),
 });
 
+// Run a test body with an exact set of environment variables, restoring every
+// touched key afterwards. Tests that opt into a patch must opt back out so a
+// later case still sees the Desktop defaults.
+async function withEnv<T>(
+  values: Readonly<Record<string, string | undefined>>,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const saved = Object.keys(values).map(
+    (key) => [key, process.env[key]] as const,
+  );
+  try {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return await fn();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 function makePort(
   connections: readonly unknown[],
   initialActive: string | undefined,
@@ -308,6 +347,57 @@ describe("policy", () => {
     assert.equal(SWITCH_COOLDOWN_MS, 60_000);
     assert.equal(EXCLUSION_MS, 1_800_000);
     assert.equal(CHAIN_TTL_MS, SNAPSHOT_TTL_MS);
+    assert.equal(RECOVERY_TIMEOUT_MS, 5_000);
+    assert.equal(GOAL_SETTLE_MS, 500);
+  });
+
+  test("keeps the master switch and synthetic user patch off by default", async () => {
+    await withEnv(
+      {
+        OPENAI_OAUTH_PATCHES: undefined,
+        OPENAI_OAUTH_SYNTHETIC_USER: undefined,
+      },
+      () => {
+        assert.equal(patchesEnabled(), false);
+        assert.equal(syntheticUserEnabled(), false);
+      },
+    );
+  });
+
+  test("bounds an opt-in continuation timeout at five seconds by default and thirty seconds at most", () => {
+    const moduleURL = new URL(
+      "../plugins/opencode-gpt-rotation/continuation.ts",
+      import.meta.url,
+    ).href;
+    const script = `const m = await import(${JSON.stringify(moduleURL)}); process.stdout.write(String(m.RECOVERY_TIMEOUT_MS));`;
+    const clean: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(clean)) {
+      if (key.startsWith("OPENAI_OAUTH_")) delete clean[key];
+    }
+    const readTimeout = (overrides: NodeJS.ProcessEnv): number => {
+      const output = execFileSync(
+        process.execPath,
+        ["--experimental-strip-types", "--input-type=module", "-e", script],
+        { env: { ...clean, ...overrides }, encoding: "utf8" },
+      );
+      return Number(output.trim());
+    };
+
+    assert.equal(readTimeout({}), 5_000);
+    assert.equal(
+      readTimeout({
+        OPENAI_OAUTH_PATCHES: "1",
+        OPENAI_OAUTH_RECOVERY_TIMEOUT_MS: "7000",
+      }),
+      7_000,
+    );
+    assert.equal(
+      readTimeout({
+        OPENAI_OAUTH_PATCHES: "1",
+        OPENAI_OAUTH_RECOVERY_TIMEOUT_MS: "999999",
+      }),
+      30_000,
+    );
   });
 
   describe("asProfile", () => {
@@ -393,6 +483,9 @@ describe("policy", () => {
         failureAt(0, { type: "prefix.provider.chatgpt-limit" }),
         failureAt(0, { type: "provider.chatgpt-workspace-limit-extra" }),
         failureAt(0, { type: "rate_limit_exceeded" }),
+        failureAt(0, { type: "provider.rate-limit" }),
+        failureAt(0, { type: "provider.auth" }),
+        failureAt(0, { type: "provider.auth-revoked" }),
         failureAt(0, { type: "api_error" }),
         failureAt(0, { type: "" }),
       ];
@@ -2169,6 +2262,19 @@ async function loadAdapter() {
   return mod.default;
 }
 
+// Load a separate ESM instance of the adapter in this realm. The query string is
+// part of the module URL, so the loader evaluates index.ts again: each instance
+// keeps its own module state while the frozen gate symbol still resolves to one
+// shared gate object.
+async function loadAdapterInstance(tag: string) {
+  const url = new URL(
+    "../plugins/opencode-gpt-rotation/index.ts",
+    import.meta.url,
+  );
+  url.search = `?instance=${tag}`;
+  return await import(url.href);
+}
+
 async function setupAdapter(
   connections: unknown[],
   activeID: string,
@@ -2352,6 +2458,9 @@ describe("adapter", () => {
           "api_error",
           "rate_limit_exceeded",
           "usage_limit_reached",
+          "provider.rate-limit",
+          "provider.auth",
+          "provider.auth-revoked",
         ].entries()) {
           const sid = `s-bad-${i}`;
           const mid = `m-bad-${i}`;
@@ -2617,6 +2726,41 @@ describe("adapter", () => {
   );
 
   test(
+    "idle never activates and never persists a guard file even with the guard flag set",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: "1",
+          OPENAI_OAUTH_ANTIABUSE: "1",
+          OPENAI_OAUTH_AUTH_GUARD: "1",
+        },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          try {
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(sessionIdle("s1"));
+            await settle(40);
+            assert.deepEqual(
+              host.activated,
+              [],
+              "idle alone must never switch credentials",
+            );
+            await assert.rejects(
+              stat(join(dataDirectory(), "guard.json")),
+              { code: "ENOENT" },
+              "the auth guard is inert and must not write a guard file",
+            );
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
     "ignores an old unpaired credentialless step replay after a manual switch and session.idle",
     { timeout: 3000 },
     async () => {
@@ -2805,6 +2949,166 @@ describe("adapter", () => {
     },
   );
 
+  // A switch notification carrying an explicit credential id, for the
+  // tombstone/quarantine regressions below.
+  const switchedToID = (credentialID: string) => ({
+    ...credentialSwitched(),
+    data: { integrationID: "openai", credentialID },
+  });
+
+  const hasQuarantineReport = (reports: unknown[]) =>
+    reports.some((event) => (event as { reason?: string }).reason === "quarantine");
+
+  test(
+    "permits a fresh B quota to continue to C after a long-lived session completes more steps than the tombstone bound",
+    { timeout: 30000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // 300 completed steps one second apart: far more than the 256 tombstone
+        // bound over the session lifetime, but fewer than 256 inside any 120s
+        // window, so nothing recent may count against the bound.
+        for (let i = 0; i < 300; i += 1) {
+          await host.modelRequest("s-long", "primary");
+          host.stream.push(stepStarted("s-long", `m${i}`));
+          await settle(2);
+          host.stream.push(stepEnded("s-long", `m${i}`));
+          await settle(2);
+          host.clock.advance(1000);
+        }
+        await settle(20);
+        assert.equal(
+          hasQuarantineReport(reports),
+          false,
+          "aged tombstones must not quarantine the whole gate",
+        );
+
+        await host.modelRequest("s1", "primary");
+        host.stream.push(stepStarted("s1", "m1"));
+        await settle(10);
+        host.stream.push(stepFailed("s1", "m1"));
+        await settle(60);
+        assert.deepEqual(host.activated, ["b"]);
+
+        host.stream.push(switchedToID("b"));
+        await settle(20);
+        await host.modelRequest("s2", "primary");
+        host.stream.push(stepStarted("s2", "m2"));
+        await settle(10);
+        host.stream.push(stepFailed("s2", "m2"));
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation to c",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "still quarantines the gate when 257 completed steps fall inside one snapshot window",
+    { timeout: 30000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // No clock advance: every completed step stays inside the same 120s
+        // window, so the tombstone bound is genuinely exceeded.
+        for (let i = 0; i < 257; i += 1) {
+          await host.modelRequest("s-dense", "primary");
+          host.stream.push(stepStarted("s-dense", `m${i}`));
+          await settle(0);
+          host.stream.push(stepEnded("s-dense", `m${i}`));
+          await settle(0);
+        }
+
+        await host.modelRequest("s1", "primary");
+        host.stream.push(stepStarted("s1", "m1"));
+        await settle(10);
+        host.stream.push(stepFailed("s1", "m1"));
+        await settle(60);
+        assert.deepEqual(host.activated, []);
+        assert.equal(
+          hasQuarantineReport(reports),
+          true,
+          "a genuinely full window must still quarantine",
+        );
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "keeps an uncertain retirement quarantined while other sessions complete steps inside the window",
+    { timeout: 15000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // An unpaired step makes this session's retirement uncertain.
+        host.stream.push(stepStarted("s-unpaired", "m-open"));
+        await settle(10);
+        host.stream.push(switchedToID("b"));
+        await settle(20);
+        assert.deepEqual(host.activated, []);
+
+        // Unrelated traffic prunes retirement state on every event; the
+        // uncertain entry must survive that pruning.
+        for (let i = 0; i < 20; i += 1) {
+          await host.modelRequest("s-clean", "primary");
+          host.stream.push(stepStarted("s-clean", `c${i}`));
+          await settle(2);
+          host.stream.push(stepEnded("s-clean", `c${i}`));
+          await settle(2);
+          host.clock.advance(1000);
+        }
+
+        await host.modelRequest("s-unpaired", "primary");
+        host.stream.push(stepStarted("s-unpaired", "m-late"));
+        await settle(10);
+        host.stream.push(stepFailed("s-unpaired", "m-late"));
+        await settle(40);
+        assert.deepEqual(host.activated, []);
+        assert.equal(
+          hasQuarantineReport(reports),
+          true,
+          "uncertain retirement must keep this session quarantined",
+        );
+
+        await host.modelRequest("s-fresh", "primary");
+        host.stream.push(stepStarted("s-fresh", "m-fresh"));
+        await settle(10);
+        host.stream.push(stepFailed("s-fresh", "m-fresh"));
+        await waitFor(
+          () => host.activated.length === 1,
+          "clean session activation",
+        );
+        assert.deepEqual(host.activated, ["b"]);
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
   test(
     "ignores a late active read that resolves after a credential switch",
     { timeout: 3000 },
@@ -2916,6 +3220,110 @@ describe("adapter", () => {
       } finally {
         await teardown(host);
       }
+    },
+  );
+
+  test(
+    "keeps the host inventory independent when every opt-in flag is set",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: "1",
+          OPENAI_OAUTH_CODEX_POOL: "1",
+          OPENAI_OAUTH_FALLBACK_ROTATION: "1",
+          OPENAI_OAUTH_POOL_SCOPE_RECOVERY: "1",
+          OPENAI_OAUTH_PREFER_TOKEN_SHARING: "1",
+          OPENAI_OAUTH_SYNTHETIC_USER: "1",
+          OPENAI_OAUTH_ANTIABUSE: "1",
+          OPENAI_OAUTH_AUTH_GUARD: "1",
+          OPENAI_OAUTH_BACKOFF: "1",
+        },
+        async () => {
+          const calls: UsageCall[] = [];
+          const host = await setupObserved(
+            connectionsFor(["a", "b"]),
+            "a",
+            (entry) => calls.push(entry),
+          );
+          try {
+            await host.modelRequest("s1", "primary");
+            await waitFor(
+              () => usageCalls(calls, "inventory").length > 0,
+              "usage inventory with every flag set",
+            );
+            assert.deepEqual(
+              usageCalls(calls, "inventory").at(-1)?.args,
+              [["a", "b"], "a"],
+              "opt-in flags must not synthesize a pool profile",
+            );
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "rotates without resolving a credential secret even when every opt-in flag is set",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: "1",
+          OPENAI_OAUTH_CODEX_POOL: "1",
+          OPENAI_OAUTH_FALLBACK_ROTATION: "1",
+          OPENAI_OAUTH_POOL_SCOPE_RECOVERY: "1",
+          OPENAI_OAUTH_PREFER_TOKEN_SHARING: "1",
+          OPENAI_OAUTH_SYNTHETIC_USER: "1",
+          OPENAI_OAUTH_ANTIABUSE: "1",
+          OPENAI_OAUTH_AUTH_GUARD: "1",
+          OPENAI_OAUTH_BACKOFF: "1",
+        },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          const touched: string[] = [];
+          const credential = host.ctx.credential as Record<string, unknown>;
+          for (const key of [
+            "get",
+            "resolve",
+            "secret",
+            "token",
+            "tokens",
+            "read",
+          ]) {
+            Object.defineProperty(credential, key, {
+              configurable: true,
+              get() {
+                touched.push(`credential.${key}`);
+                return () => touched.push(`credential.${key}()`);
+              },
+            });
+          }
+          const integration = host.ctx.integration as {
+            connection: Record<string, unknown>;
+          };
+          Object.defineProperty(integration.connection, "resolve", {
+            configurable: true,
+            get() {
+              touched.push("connection.resolve");
+              return () => touched.push("connection.resolve()");
+            },
+          });
+          try {
+            await triggerQuotaFailure(host);
+            assert.deepEqual(host.activated, ["b"]);
+            assert.deepEqual(
+              touched,
+              [],
+              "rotation must never resolve secret material",
+            );
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
     },
   );
 
@@ -3776,6 +4184,14 @@ const recoveryContext = (
   messages: unknown[] = [recoveryUserMessage(), recoveryAssistantMessage()],
 ) => ({ messages });
 
+const syntheticBackgroundResult = (id = "bg1") => ({
+  info: {
+    type: "synthetic",
+    id,
+    content: [{ type: "text", text: '<background-result id="r1" />' }],
+  },
+});
+
 const expectedRecoveryAdmission = (
   sessionID = "s1",
   userMessageID = "u1",
@@ -3865,6 +4281,60 @@ describe("continuation adapter", () => {
         assert.equal(host.prompts.length, 1);
       } finally {
         await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "treats a synthetic background result as a user boundary only when the patch is opted in",
+    { timeout: 5000 },
+    async () => {
+      for (const [label, settings, expected] of [
+        [
+          "default",
+          {
+            OPENAI_OAUTH_PATCHES: undefined,
+            OPENAI_OAUTH_SYNTHETIC_USER: undefined,
+          },
+          0,
+        ],
+        [
+          "opt-in",
+          {
+            OPENAI_OAUTH_PATCHES: "1",
+            OPENAI_OAUTH_SYNTHETIC_USER: "1",
+          },
+          1,
+        ],
+      ] as const) {
+        await withEnv(settings, async () => {
+          const host = await setupAdapter(
+            connectionsFor(["a", "b", "c"]),
+            "a",
+          );
+          try {
+            await armHealthyRecovery(host, {
+              messages: [
+                syntheticBackgroundResult(),
+                recoveryAssistantMessage("m1"),
+              ],
+            });
+            await triggerQuotaFailure(host);
+            assert.deepEqual(host.activated, ["b"]);
+            if (expected === 1) {
+              await waitFor(
+                () => host.prompts.length === 1,
+                "opt-in synthetic recovery prompt",
+                1500,
+              );
+            } else {
+              await settle(150);
+            }
+            assert.equal(host.prompts.length, expected, label);
+          } finally {
+            await teardown(host);
+          }
+        });
       }
     },
   );
@@ -4394,6 +4864,18 @@ describe("chained failover adapter", () => {
     data: { integrationID: "openai", credentialID },
   });
 
+  const retryScheduled = (
+    sessionID: string,
+    assistantMessageID: string,
+    attempt = 1,
+    at = Date.now(),
+  ) => ({
+    id: `evt-${sessionID}-${assistantMessageID}-retry-${attempt}-${Math.random()}`,
+    created: Date.now(),
+    type: "session.retry.scheduled",
+    data: { sessionID, assistantMessageID, attempt, at },
+  });
+
   const quotaOutcomes = (reports: unknown[]) =>
     reports
       .filter((event) => (event as { reason?: string }).reason === "quota")
@@ -4401,6 +4883,39 @@ describe("chained failover adapter", () => {
         (event) =>
           (event as { result?: { outcome?: string } }).result?.outcome,
       );
+
+  const reportReasons = (reports: unknown[]) =>
+    reports
+      .map((event) => (event as { reason?: string }).reason)
+      .filter((reason): reason is string => typeof reason === "string");
+
+  const lastReason = (reports: unknown[]) => reportReasons(reports).at(-1);
+
+  // A barrier the test owns completely: no observer confirmation, no timers,
+  // no event-queue ordering. Assigning it to gate.historicalCheck is the same
+  // state the adapter installs for a historical switch.
+  function controlledHistoricalBarrier(
+    gate: Gate,
+    id = "a",
+    target = "b",
+  ) {
+    let settle!: (value: boolean) => void;
+    const barrier = {
+      id,
+      target,
+      epoch: gate.epoch,
+      settled: new Promise<boolean>((resolve) => {
+        settle = resolve;
+      }),
+    };
+    return {
+      barrier,
+      resolve(value: boolean) {
+        if (gate.historicalCheck === barrier) delete gate.historicalCheck;
+        settle(value);
+      },
+    };
+  }
 
   async function failQuotaStep(
     host: Awaited<ReturnType<typeof setupAdapter>>,
@@ -4751,6 +5266,42 @@ describe("chained failover adapter", () => {
         await waitFor(
           () => host.activated.length === 2,
           "fresh traversal after successful step",
+        );
+        assert.deepEqual(host.activated, ["b", "a"]);
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "clears exclusions when a verified stop proves the switched-to profile works",
+    { timeout: 3000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      try {
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(gate.excludedUntil.has("a"), true);
+
+        await host.modelRequest("s2", "primary");
+        host.stream.push(stepStarted("s2", "m2"));
+        await settle(10);
+        host.stream.push(stepEnded("s2", "m2"));
+        await settle(10);
+
+        assert.equal(
+          gate.excludedUntil.size,
+          0,
+          "a verified stop must clear the predecessor's exclusion",
+        );
+        await failQuotaStep(host, "s3", "m3");
+        await waitFor(
+          () => host.activated.length === 2,
+          "fresh traversal after verified stop",
         );
         assert.deepEqual(host.activated, ["b", "a"]);
       } finally {
@@ -5133,6 +5684,1231 @@ describe("chained failover adapter", () => {
         assert.equal(gate.pendingAutoSwitch?.id, "c");
       } finally {
         ctx.credential.activate = originalActivate;
+        await teardown(host);
+      }
+    },
+  );
+
+  // Bind a fresh request to the currently verified target without failing it:
+  // the model.request hook records the credential snapshot, the step event pairs
+  // it, and only the later step.failed carries the quota failure.
+  async function bindFreshStep(
+    host: Awaited<ReturnType<typeof setupAdapter>>,
+    sessionID: string,
+    assistantMessageID: string,
+  ) {
+    await host.modelRequest(sessionID, "primary");
+    host.stream.push(stepStarted(sessionID, assistantMessageID));
+    await settle(10);
+  }
+
+  test(
+    "keeps a fresh B request bound across a duplicate B notification in either observer order",
+    { timeout: 15000 },
+    async () => {
+      for (const order of [
+        [0, 1],
+        [1, 0],
+      ] as const) {
+        const hostA = await setupAdapter(
+          connectionsFor(["a", "b", "c"]),
+          "a",
+          { fakeClock: true },
+        );
+        const hostB = createHost(connectionsFor(["a", "b", "c"]), "a");
+        const plugin = await loadAdapter();
+        const cleanupB = await plugin.setup(hostB.ctx);
+        const observerB = Object.assign(hostB, { cleanup: cleanupB });
+        const reports: unknown[] = [];
+        const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await triggerQuotaFailure(hostA);
+          assert.deepEqual(hostA.activated, ["b"]);
+
+          await bindFreshStep(hostA, "s2", "m2");
+          for (const index of order) {
+            const observer = index === 0 ? hostA : observerB;
+            observer.stream.push(switchedTo("b"));
+            await settle(10);
+          }
+
+          // The duplicate is the plugin's own auto-switch echo, not a manual
+          // switch: the live chain and its excluded predecessor survive.
+          assert.ok(
+            gate.chainExpiresAt !== undefined &&
+              gate.chainExpiresAt > hostA.clock.now(),
+            "chain must stay live across the duplicate notification",
+          );
+          assert.equal(gate.excludedUntil.has("a"), true);
+
+          // The quota failure observed on the already bound request still
+          // continues the chain instead of being suppressed.
+          hostA.stream.push(stepFailed("s2", "m2"));
+          await waitFor(
+            () => hostA.activated.length === 2,
+            "chained activation to c",
+          );
+          assert.deepEqual(hostA.activated, ["b", "c"]);
+          assert.equal(quotaOutcomes(reports).at(-1), "activated");
+        } finally {
+          await teardown(observerB);
+          await teardown(hostA);
+        }
+      }
+    },
+  );
+
+  test(
+    "continues to C from a bound B request when a duplicate B notification arrives after the marker TTL but inside the live chain TTL",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        // Past the 30s auto-switch marker, still inside the 120s chain window.
+        host.clock.advance(31_000);
+        assert.ok(
+          gate.chainExpiresAt !== undefined &&
+            gate.chainExpiresAt > host.clock.now(),
+          "chain must still be live at 31s",
+        );
+        assert.ok(
+          gate.pendingAutoSwitch !== undefined,
+          "the shared marker is still present before the duplicate",
+        );
+
+        host.stream.push(switchedTo("b"));
+        await settle(20);
+        assert.equal(gate.pendingAutoSwitch, undefined);
+        assert.equal(
+          gate.excludedUntil.has("a"),
+          true,
+          "an expired marker must not reset the live chain",
+        );
+
+        host.stream.push(stepFailed("s2", "m2"));
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation to c",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "activated");
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "resolves a deferred B quota snapshot after a duplicate B notification in either observer order",
+    { timeout: 15000 },
+    async () => {
+      for (const order of [
+        [0, 1],
+        [1, 0],
+      ] as const) {
+        const hostA = await setupAdapter(
+          connectionsFor(["a", "b", "c"]),
+          "a",
+          { fakeClock: true },
+        );
+        const hostB = createHost(connectionsFor(["a", "b", "c"]), "a");
+        const plugin = await loadAdapter();
+        const cleanupB = await plugin.setup(hostB.ctx);
+        const observerB = Object.assign(hostB, { cleanup: cleanupB });
+        const reports: unknown[] = [];
+        let hold: ReturnType<typeof holdNextActiveRead> | undefined;
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await triggerQuotaFailure(hostA);
+          assert.deepEqual(hostA.activated, ["b"]);
+
+          // The fresh B request stays unresolved: its credential snapshot is
+          // pending, so the quota failure below is deferred.
+          const activeHold = holdNextActiveRead(hostA);
+          hold = activeHold;
+          const baseline = activeHold.reads();
+          const bound = hostA.modelRequest("s2", "primary");
+          await waitFor(
+            () => activeHold.reads() > baseline,
+            "pending binding read",
+          );
+          hostA.stream.push(stepStarted("s2", "m2"));
+          await settle(10);
+          hostA.stream.push(stepFailed("s2", "m2"));
+          await settle(30);
+          assert.deepEqual(hostA.activated, ["b"]);
+
+          for (const index of order) {
+            const observer = index === 0 ? hostA : observerB;
+            observer.stream.push(switchedTo("b"));
+            await settle(10);
+          }
+
+          activeHold.release(connectionFor("b"));
+          await bound;
+          await settle(20);
+          await waitFor(
+            () => hostA.activated.length === 2,
+            "deferred chained activation to c",
+          );
+          assert.deepEqual(hostA.activated, ["b", "c"]);
+          assert.equal(quotaOutcomes(reports).at(-1), "activated");
+        } finally {
+          hold?.restore();
+          await teardown(observerB);
+          await teardown(hostA);
+        }
+      }
+    },
+  );
+
+  test(
+    "permits C from B only after a delayed historical A confirmation resolves in either observer order",
+    { timeout: 20000 },
+    async () => {
+      for (const order of [
+        [0, 1],
+        [1, 0],
+      ] as const) {
+        const hostA = await setupAdapter(
+          connectionsFor(["a", "b", "c"]),
+          "a",
+          { fakeClock: true },
+        );
+        const hostB = createHost(connectionsFor(["a", "b", "c"]), "a");
+        const plugin = await loadAdapter();
+        const cleanupB = await plugin.setup(hostB.ctx);
+        const observerB = Object.assign(hostB, { cleanup: cleanupB });
+        const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+        const reports: unknown[] = [];
+        const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await triggerQuotaFailure(hostA);
+          assert.deepEqual(hostA.activated, ["b"]);
+          // Bound before the historical notifications, so the quota failure
+          // below needs no further active read of its own.
+          await bindFreshStep(hostA, "s2", "m2");
+
+          hostA.clock.advance(31_000);
+
+          // A delayed notification for the already excluded A is only decided
+          // after one shared asynchronous active confirmation: whichever
+          // observer sees the notification first holds the barrier and the
+          // duplicate observer joins it instead of reading again.
+          const holdA = holdNextActiveRead(hostA);
+          const holdB = holdNextActiveRead(observerB);
+          holds.push(holdA, holdB);
+          const baseA = holdA.reads();
+          const baseB = holdB.reads();
+          for (const index of order) {
+            const observer = index === 0 ? hostA : observerB;
+            observer.stream.push(switchedTo("a"));
+            await settle(10);
+          }
+          await waitFor(
+            () => holdA.reads() > baseA || holdB.reads() > baseB,
+            "pending historical confirmation",
+            3000,
+          );
+          const startedOnA = holdA.reads() > baseA;
+          const startedOnB = holdB.reads() > baseB;
+          assert.equal(
+            startedOnA !== startedOnB,
+            true,
+            "exactly one observer confirms the shared historical switch",
+          );
+          assert.ok(
+            gate.historicalCheck !== undefined,
+            "the shared barrier must be pending before resolution",
+          );
+
+          // While the confirmation is pending the chain must not be reset and
+          // the observed quota failure must not activate a stale credential.
+          hostA.stream.push(stepFailed("s2", "m2"));
+          await settle(40);
+          assert.deepEqual(hostA.activated, ["b"]);
+          assert.ok(
+            gate.chainExpiresAt !== undefined &&
+              gate.chainExpiresAt > hostA.clock.now(),
+          );
+          assert.equal(gate.excludedUntil.has("a"), true);
+
+          // The delayed read observes the live target B, so exactly one
+          // continuation to C follows its resolution, with no second failure.
+          // Only the observer that started the shared read is released; an
+          // unused hold is removed so it cannot swallow the later rotation
+          // read.
+          if (startedOnA) holdA.release(connectionFor("b"));
+          else holdA.restore();
+          if (startedOnB) holdB.release(connectionFor("b"));
+          else holdB.restore();
+          await settle(40);
+          await waitFor(
+            () => hostA.activated.length === 2,
+            "chained activation to c after resolution",
+          );
+          assert.deepEqual(hostA.activated, ["b", "c"]);
+          assert.equal(quotaOutcomes(reports).at(-1), "activated");
+        } finally {
+          for (const activeHold of holds) activeHold.restore();
+          await teardown(observerB);
+          await teardown(hostA);
+        }
+      }
+    },
+  );
+
+  test(
+    "fails closed while the gate is busy during a duplicate notification and still permits C afterwards",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+        host.clock.advance(31_000);
+
+        gate.busy = true;
+        host.stream.push(switchedTo("a"));
+        await settle(20);
+        // An in-flight rotation makes the confirmation ambiguous: keep the
+        // chain and decide nothing.
+        assert.deepEqual(host.activated, ["b"]);
+        assert.ok(
+          gate.chainExpiresAt !== undefined &&
+            gate.chainExpiresAt > host.clock.now(),
+        );
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(
+          gate.historicalCheck,
+          undefined,
+          "a busy gate must not install a pending confirmation",
+        );
+        // A quota failure observed while busy is refused, never applied.
+        const outcomesBefore = quotaOutcomes(reports).length;
+        host.stream.push(stepFailed("s2", "m2"));
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(gate.busy, true);
+        assert.equal(
+          quotaOutcomes(reports).length,
+          outcomesBefore,
+          "a refusal while busy must not report a rotation",
+        );
+
+        gate.busy = false;
+        await failQuotaStep(host, "s3", "m3");
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation to c",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+      } finally {
+        gate.busy = false;
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "keeps an unpaired credential-less A step from binding to a request created after the B auto echo",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // The step exists before the switch, so it observes the old epoch and
+        // carries no credential of its own.
+        host.stream.push(stepStarted("s-old", "m-old"));
+        await settle(10);
+
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+        host.stream.push(switchedTo("b"));
+        await settle(10);
+
+        // A request observed after the auto echo belongs to the new epoch and
+        // must not pair with the stale step.
+        await host.modelRequest("s-old", "primary");
+        await settle(10);
+        host.stream.push(stepFailed("s-old", "m-old"));
+        await settle(30);
+
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(
+          lastReason(reports),
+          "unmatched-no-request",
+          "the stale step must stay unpaired instead of being reused",
+        );
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "keeps an old A request from binding to a step created after the B auto echo",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // The request is captured before the switch and observes the old epoch.
+        await host.modelRequest("s-old", "primary");
+
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+        host.stream.push(switchedTo("b"));
+        await settle(10);
+
+        // The step starts after the auto echo, so the two observations must
+        // never be paired in the other direction either.
+        host.stream.push(stepStarted("s-old", "m-old"));
+        await settle(10);
+        host.stream.push(stepFailed("s-old", "m-old"));
+        await settle(30);
+
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(
+          lastReason(reports),
+          "unmatched-no-request",
+          "the old request must not be bound across the epoch boundary",
+        );
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "does not let a duplicate step start promote a pre-echo step after the B auto echo",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        const staleStart = stepStarted("s-old", "m-old");
+        host.stream.push(staleStart);
+        await settle(10);
+
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+        host.stream.push(switchedTo("b"));
+        await settle(10);
+        await host.modelRequest("s-old", "primary");
+        await settle(10);
+
+        // Re-delivering the same step start must not refresh its epoch or bind
+        // the fresh request to the old step.
+        host.stream.push(staleStart);
+        await settle(10);
+        host.stream.push(stepFailed("s-old", "m-old"));
+        await settle(30);
+
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(lastReason(reports), "unmatched-no-request");
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "does not revive a pre-echo retry marker as a replacement request after the B auto echo",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        host.stream.push(stepStarted("s1", "m1"));
+        await settle(10);
+        await host.modelRequest("s1", "primary");
+        host.stream.push(
+          retryScheduled("s1", "m1", 1),
+        );
+        await settle(10);
+
+        // The auto switch advances the epoch while keeping the local retry
+        // marker alive, exactly the case the marker must not cross.
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+        host.stream.push(switchedTo("b"));
+        await settle(10);
+
+        await host.modelRequest("s1", "primary");
+        await settle(10);
+        host.stream.push(stepEnded("s1", "m1"));
+        await settle(15);
+        // If the stale marker had rebound, this turn would be clean and would
+        // rotate; instead the ambiguous session fails closed.
+        await host.modelRequest("s1", "primary");
+        await settle(10);
+        host.stream.push(stepStarted("s1", "m2"));
+        await settle(10);
+        host.stream.push(stepFailed("s1", "m2"));
+        await settle(40);
+
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(lastReason(reports), "ambiguous");
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "preserves a same-epoch retry on the replacement credential after the B auto echo",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+        host.stream.push(switchedTo("b"));
+        await settle(10);
+
+        host.stream.push(stepStarted("s1", "m1"));
+        await settle(10);
+        await host.modelRequest("s1", "primary");
+        host.stream.push(retryScheduled("s1", "m1", 1));
+        await settle(10);
+        await host.modelRequest("s1", "primary");
+        await settle(10);
+        host.stream.push(stepFailed("s1", "m1"));
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation after a same-epoch retry",
+        );
+
+        assert.deepEqual(host.activated, ["b", "c"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "activated");
+      } finally {
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "resets chain history when a safe B step completes while a historical A check is pending",
+    { timeout: 10000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        const activeHold = holdNextActiveRead(host);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        host.stream.push(switchedTo("a"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "pending historical A confirmation",
+          3000,
+        );
+        assert.ok(gate.historicalCheck !== undefined);
+
+        // A verified successful stop on the replacement B is the qualified
+        // stop that allows clearing history once the delayed A check is safe.
+        host.stream.push(stepEnded("s2", "m2"));
+        await settle(15);
+        assert.equal(
+          gate.historicalCheck?.resetOnSafe,
+          true,
+          "the safe replacement stop must be recorded on the barrier",
+        );
+
+        activeHold.release(connectionFor("b"));
+        await waitFor(
+          () => gate.historicalCheck === undefined,
+          "confirmed historical A check",
+          3000,
+        );
+        assert.equal(gate.excludedUntil.size, 0);
+        assert.equal(gate.chainExpiresAt, undefined);
+
+        // Without the reset the chain would be exhausted after C; with the
+        // reset it starts again from A.
+        await failQuotaStep(host, "s3", "m3");
+        await waitFor(
+          () => host.activated.length === 2,
+          "activation to c after reset",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+        await failQuotaStep(host, "s4", "m4");
+        await waitFor(
+          () => host.activated.length === 3,
+          "fresh traversal back to a",
+        );
+        assert.deepEqual(host.activated, ["b", "c", "a"]);
+      } finally {
+        for (const activeHold of holds) activeHold.restore();
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "fails closed and increments the epoch when a separate B event conflicts with a pending historical A check",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        const epochBefore = gate.epoch;
+        await bindFreshStep(host, "s2", "m2");
+
+        const activeHold = holdNextActiveRead(host);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        host.stream.push(switchedTo("a"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "pending historical A confirmation",
+          3000,
+        );
+        const conflicted = gate.historicalCheck;
+        assert.ok(conflicted !== undefined);
+        // A qualified stop had already been recorded for the safe case; an
+        // unsafe settlement must discard it.
+        conflicted.resetOnSafe = true;
+
+        // A different B event object is not the recorded own-switch envelope,
+        // so it conflicts while the historical check is unresolved.
+        const separateB = switchedTo("b");
+        host.stream.push(separateB);
+        await settle(25);
+
+        assert.equal(
+          gate.epoch,
+          epochBefore + 1,
+          "the conflicting replay must invalidate the epoch",
+        );
+        assert.equal(gate.historicalCheck, undefined);
+        assert.equal(
+          conflicted.resetOnSafe,
+          undefined,
+          "an unsafe settlement must clear the recorded safe stop",
+        );
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(
+          gate.autoReplay?.events.has(separateB) ?? false,
+          false,
+          "a conflicting event must not be recorded as provable",
+        );
+
+        const outcomesBefore = quotaOutcomes(reports).length;
+        host.stream.push(stepFailed("s2", "m2"));
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(quotaOutcomes(reports).length, outcomesBefore);
+        assert.equal(lastReason(reports), "retired");
+      } finally {
+        for (const activeHold of holds) {
+          activeHold.release(connectionFor("b"));
+          activeHold.restore();
+        }
+        await teardown(host);
+      }
+    },
+  );
+
+  // Two ESM instances of the adapter in one realm: the query string makes the
+  // loader evaluate index.ts again, so it keeps its own module state while the
+  // frozen gate symbol still resolves to one shared gate object. Settlement that
+  // only passed through the creating instance's closures would strand the
+  // captured promise until its snapshot timeout instead of failing the pending
+  // confirmation immediately.
+  test(
+    "settles a pending historical A barrier from a conflicting manual event in a second ESM instance before A's held read resolves",
+    { timeout: 5000 },
+    async () => {
+      resetSharedGate();
+      setReporterCollector(undefined);
+      setNumberLookup(undefined);
+      const usageCalls: UsageCall[] = [];
+      setUsageCollector((entry) => {
+        usageCalls.push(entry);
+      });
+
+      const instanceA = await loadAdapterInstance("a");
+      const instanceB = await loadAdapterInstance("b");
+      assert.notEqual(
+        instanceA,
+        instanceB,
+        "the instance query string must evaluate index.ts twice",
+      );
+      assert.notEqual(
+        instanceA.default,
+        instanceB.default,
+        "each instance must own its plugin object",
+      );
+      assert.notEqual(
+        instanceA.default.setup,
+        instanceB.default.setup,
+        "each instance must own its setup closure",
+      );
+
+      const hostA = createHost(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const cleanupA = await instanceA.default.setup(hostA.ctx);
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      assert.ok(gate !== undefined, "the first instance must publish the gate");
+      const hostB = createHost(connectionsFor(["a", "b", "c"]), "c");
+      const cleanupB = await instanceB.default.setup(hostB.ctx);
+      const observerA = Object.assign(hostA, { cleanup: cleanupA });
+      const observerB = Object.assign(hostB, { cleanup: cleanupB });
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        assert.equal(
+          Reflect.get(globalThis, GATE_KEY),
+          gate,
+          "the second instance must adopt the same gate object",
+        );
+
+        await triggerQuotaFailure(observerA);
+        assert.deepEqual(observerA.activated, ["b"]);
+        assert.equal(gate.lastActivatedID, "b");
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.ok(
+          (gate.chainExpiresAt ?? 0) > observerA.clock.now(),
+          "the failover chain must still be live",
+        );
+        const epochBeforeConflict = gate.epoch;
+
+        // Hold the historical confirmation's active read so the barrier can
+        // only be resolved from outside the instance that installed it.
+        const activeHold = holdNextActiveRead(observerA);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        observerA.stream.push(switchedTo("a"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "pending historical A confirmation",
+          3000,
+        );
+
+        const barrier = gate.historicalCheck;
+        if (barrier === undefined) {
+          assert.fail("the historical check must install a barrier");
+        }
+        assert.equal(barrier.epoch, epochBeforeConflict);
+        assert.equal(
+          activeHold.started(),
+          true,
+          "A's active read must still be held",
+        );
+        const settledWith: boolean[] = [];
+        void barrier.settled.then((value) => settledWith.push(value));
+        const armedAt = observerA.clock.now();
+        await settle(10);
+        assert.deepEqual(
+          settledWith,
+          [],
+          "the captured barrier must still be pending before the conflict",
+        );
+
+        // B sees an unrelated manual switch to a third profile while A's check
+        // is unresolved: not the recorded own-switch envelope, so it conflicts.
+        observerB.setActive("c");
+        observerB.stream.push(switchedTo("c"));
+        await settle(25);
+
+        assert.deepEqual(
+          settledWith,
+          [false],
+          "the conflicting manual event must settle the captured promise false",
+        );
+        assert.equal(
+          activeHold.started(),
+          true,
+          "settlement must happen before A's held read is released",
+        );
+        assert.ok(
+          observerA.clock.now() - armedAt < SNAPSHOT_TTL_MS,
+          "settlement must happen well before the barrier timeout",
+        );
+        assert.equal(
+          gate.historicalCheck,
+          undefined,
+          "the pending historical check must clear",
+        );
+        assert.equal(
+          gate.epoch,
+          epochBeforeConflict + 1,
+          "the conflicting manual event must invalidate exactly once through the shared gate",
+        );
+        assert.deepEqual(
+          observerA.activated,
+          ["b"],
+          "the conflicting event must not activate in A",
+        );
+        assert.deepEqual(
+          observerB.activated,
+          [],
+          "the conflicting event must not activate in B",
+        );
+        const epochAfterConflict = gate.epoch;
+        const switchedReported = usageCalls.filter(
+          (call) => call.method === "switched",
+        ).length;
+
+        // Releasing A afterwards must find the barrier already gone: no stale
+        // reset, no second invalidation and no activation.
+        activeHold.release(connectionFor("c"));
+        await settle(40);
+        assert.equal(
+          gate.epoch,
+          epochAfterConflict,
+          "the stale confirmation must not invalidate the epoch again",
+        );
+        assert.equal(gate.historicalCheck, undefined);
+        assert.equal(
+          gate.excludedUntil.size,
+          0,
+          "the stale confirmation must not re-add exclusions",
+        );
+        assert.equal(gate.chainExpiresAt, undefined);
+        assert.equal(gate.lastActivatedID, "b");
+        assert.deepEqual(observerA.activated, ["b"]);
+        assert.deepEqual(observerB.activated, []);
+        assert.deepEqual(
+          settledWith,
+          [false],
+          "the barrier must settle exactly once, as unsafe",
+        );
+        assert.deepEqual(
+          usageCalls
+            .filter((call) => call.method === "switched")
+            .slice(switchedReported),
+          [],
+          "the stale confirmation must not report a switch",
+        );
+      } finally {
+        for (const activeHold of holds) activeHold.release(connectionFor("c"));
+        for (const activeHold of holds) activeHold.restore();
+        await teardown(observerB);
+        await teardown(observerA);
+      }
+    },
+  );
+
+  test(
+    "joins a pending historical A check only for the exact replayed B envelope and still continues to C",
+    { timeout: 15000 },
+    async () => {
+      const hostA = await setupAdapter(
+        connectionsFor(["a", "b", "c"]),
+        "a",
+        { fakeClock: true },
+      );
+      const hostB = createHost(connectionsFor(["a", "b", "c"]), "a");
+      const plugin = await loadAdapter();
+      const cleanupB = await plugin.setup(hostB.ctx);
+      const observerB = Object.assign(hostB, { cleanup: cleanupB });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(hostA);
+        assert.deepEqual(hostA.activated, ["b"]);
+        const epochBefore = gate.epoch;
+
+        // The first delivery is the plugin's own auto-switch echo and records
+        // this exact envelope object as provable.
+        const ownEnvelope = switchedTo("b");
+        hostA.stream.push(ownEnvelope);
+        await settle(10);
+        assert.equal(gate.autoReplay?.events.has(ownEnvelope), true);
+        observerB.setActive("b");
+
+        await bindFreshStep(hostA, "s2", "m2");
+        const activeHold = holdNextActiveRead(hostA);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        hostA.stream.push(switchedTo("a"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "pending historical A confirmation",
+          3000,
+        );
+        const barrier = gate.historicalCheck;
+        assert.ok(barrier !== undefined);
+
+        // Re-delivering the identical own-switch envelope joins the shared
+        // barrier instead of conflicting with it.
+        observerB.stream.push(ownEnvelope);
+        await settle(25);
+        assert.equal(gate.historicalCheck, barrier);
+        assert.equal(gate.epoch, epochBefore);
+        assert.equal(gate.excludedUntil.has("a"), true);
+
+        activeHold.release(connectionFor("b"));
+        await settle(30);
+        assert.equal(gate.historicalCheck, undefined);
+
+        hostA.stream.push(stepFailed("s2", "m2"));
+        await waitFor(
+          () => hostA.activated.length === 2,
+          "chained activation to c after envelope replay",
+        );
+        assert.deepEqual(hostA.activated, ["b", "c"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "activated");
+      } finally {
+        for (const activeHold of holds) activeHold.restore();
+        await teardown(observerB);
+        await teardown(hostA);
+      }
+    },
+  );
+
+  test(
+    "replays the exact recorded B envelope after a safe historical reset without invalidating a fresh B request and switches to C",
+    { timeout: 10000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+
+        // Record the plugin's own auto-switch echo as a provable envelope.
+        const ownEnvelope = switchedTo("b");
+        host.stream.push(ownEnvelope);
+        await settle(10);
+        assert.equal(gate.autoReplay?.events.has(ownEnvelope), true);
+
+        await bindFreshStep(host, "s2", "m2");
+        const activeHold = holdNextActiveRead(host);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        host.stream.push(switchedTo("a"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "pending historical A confirmation",
+          3000,
+        );
+        assert.ok(gate.historicalCheck !== undefined);
+
+        // A safe B success while the historical A check is pending marks the
+        // barrier so a confirmed safe result clears the chain and marker.
+        host.stream.push(stepEnded("s2", "m2"));
+        await settle(15);
+        assert.equal(gate.historicalCheck?.resetOnSafe, true);
+
+        activeHold.release(connectionFor("b"));
+        await waitFor(
+          () => gate.historicalCheck === undefined,
+          "confirmed safe historical A check",
+          3000,
+        );
+        assert.equal(gate.excludedUntil.size, 0);
+        assert.equal(gate.chainExpiresAt, undefined);
+        assert.equal(gate.pendingAutoSwitch, undefined);
+
+        // Bind a fresh request on B after the reset, then replay the exact
+        // still-recorded B envelope with no barrier present.
+        const epochAfterReset = gate.epoch;
+        await bindFreshStep(host, "s3", "m3");
+        host.stream.push(ownEnvelope);
+        await settle(25);
+        assert.equal(
+          gate.epoch,
+          epochAfterReset,
+          "the exact own-echo replay must not invalidate the fresh request",
+        );
+        assert.equal(gate.historicalCheck, undefined);
+
+        host.stream.push(stepFailed("s3", "m3"));
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation to c after the exact replay",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "activated");
+      } finally {
+        for (const activeHold of holds) {
+          activeHold.release(connectionFor("b"));
+          activeHold.restore();
+        }
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "aborts a busy rotation synchronously when a historical A notification arrives before its active read resolves",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      const holds: Array<ReturnType<typeof holdNextActiveRead>> = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        // Hold the rotation's own active read: claiming busy and capturing
+        // that read happen synchronously, before the conflicting event runs.
+        const activeHold = holdNextActiveRead(host);
+        holds.push(activeHold);
+        const baseline = activeHold.reads();
+        host.stream.push(stepFailed("s2", "m2"));
+        await waitFor(
+          () => activeHold.reads() > baseline,
+          "rotation active read",
+          3000,
+        );
+        assert.equal(gate.busy, true);
+
+        host.stream.push(switchedTo("a"));
+        await settle(25);
+        assert.equal(
+          gate.historicalCheck,
+          undefined,
+          "a busy gate must not install a barrier",
+        );
+        assert.deepEqual(host.activated, ["b"]);
+
+        activeHold.release(connectionFor("b"));
+        await settle(50);
+        assert.deepEqual(
+          host.activated,
+          ["b"],
+          "the invalidated rotation must not activate a stale credential",
+        );
+        assert.equal(quotaOutcomes(reports).at(-1), "stale");
+      } finally {
+        for (const activeHold of holds) activeHold.restore();
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "awaits an injected replacement historical barrier and continues only after the second settles",
+    { timeout: 10000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        const first = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = first.barrier;
+        host.stream.push(stepFailed("s2", "m2"));
+        await settle(15);
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(gate.historicalCheck, first.barrier);
+
+        // Swap synchronously before the first barrier is released, so the
+        // waiter can only resume by observing the replacement.
+        const second = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = second.barrier;
+        first.resolve(true);
+        await settle(30);
+        assert.equal(gate.historicalCheck, second.barrier);
+        assert.deepEqual(
+          host.activated,
+          ["b"],
+          "no continuation may occur before the replacement settles",
+        );
+
+        second.resolve(true);
+        await waitFor(
+          () => host.activated.length === 2,
+          "chained activation after the replacement settles",
+        );
+        assert.deepEqual(host.activated, ["b", "c"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "activated");
+      } finally {
+        if (gate.historicalCheck !== undefined) delete gate.historicalCheck;
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "bounds an injected replacement historical barrier by the original observation deadline",
+    { timeout: 10000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        const first = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = first.barrier;
+        host.stream.push(stepFailed("s2", "m2"));
+        await settle(15);
+        const second = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = second.barrier;
+        first.resolve(true);
+        await settle(20);
+        assert.equal(gate.historicalCheck, second.barrier);
+
+        // The original snapshot deadline is fixed at failure observation time;
+        // keep only the chain metadata alive so the deadline is the blocker.
+        gate.chainExpiresAt = host.clock.now() + SNAPSHOT_TTL_MS * 2;
+        host.clock.advance(SNAPSHOT_TTL_MS + 1);
+        second.resolve(true);
+        await settle(40);
+
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "stale");
+        assert.equal(gate.historicalCheck, undefined);
+      } finally {
+        if (gate.historicalCheck !== undefined) delete gate.historicalCheck;
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "fails closed when an injected replacement historical barrier settles false without an epoch change",
+    { timeout: 10000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+        fakeClock: true,
+      });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        await triggerQuotaFailure(host);
+        assert.deepEqual(host.activated, ["b"]);
+        await bindFreshStep(host, "s2", "m2");
+
+        const first = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = first.barrier;
+        host.stream.push(stepFailed("s2", "m2"));
+        await settle(15);
+        const second = controlledHistoricalBarrier(gate);
+        gate.historicalCheck = second.barrier;
+        first.resolve(true);
+        await settle(20);
+        assert.equal(gate.historicalCheck, second.barrier);
+
+        const epochBefore = gate.epoch;
+        second.resolve(false);
+        await settle(30);
+
+        assert.equal(
+          gate.epoch,
+          epochBefore,
+          "an explicit false settlement need not rebase the epoch",
+        );
+        assert.deepEqual(host.activated, ["b"]);
+        assert.equal(quotaOutcomes(reports).at(-1), "stale");
+        assert.equal(gate.historicalCheck, undefined);
+      } finally {
+        if (gate.historicalCheck !== undefined) delete gate.historicalCheck;
         await teardown(host);
       }
     },
@@ -7162,7 +8938,7 @@ describe("continuation adapter pending snapshot regressions", () => {
   );
 
   test(
-    "reports unmatched-epoch and does not rotate when a pending quota failure crosses an epoch change",
+    "does not pair a post-epoch step with a pre-epoch pending request and reports unmatched-no-request",
     { timeout: 3000 },
     async () => {
       const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
@@ -7190,12 +8966,15 @@ describe("continuation adapter pending snapshot regressions", () => {
         host.stream.push(stepFailed("s1", "m1"));
         await settle(30);
         assert.deepEqual(host.activated, ["b"]);
+        // The step started after the rotation cannot pair with the older
+        // pending request, so the quota failure is never bound at all.
         assert.ok(
           reports.some(
             (event) =>
-              (event as { reason?: string }).reason === "unmatched-epoch",
+              (event as { reason?: string }).reason ===
+              "unmatched-no-request",
           ),
-          "expected unmatched-epoch suppression report",
+          "expected unmatched-no-request for a never-bound old request",
         );
         delay.release(connectionFor("a"));
         await firstRequest;
@@ -7203,6 +8982,43 @@ describe("continuation adapter pending snapshot regressions", () => {
         assert.deepEqual(host.activated, ["b"]);
       } finally {
         delay.restore();
+        await teardown(host);
+      }
+    },
+  );
+
+  test(
+    "reports unmatched-epoch for a step bound before the epoch change and does not rotate",
+    { timeout: 5000 },
+    async () => {
+      const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+      const reports: unknown[] = [];
+      try {
+        setReporterCollector((event) => {
+          reports.push(event);
+        });
+        // Bind the step and request to each other on the old epoch.
+        host.stream.push(stepStarted("s-old", "m-old"));
+        await settle(10);
+        await host.modelRequest("s-old", "primary");
+        await settle(10);
+
+        // A rotation in another session advances the epoch while the old pair
+        // remains bound, so the failure has an epoch mismatch to report.
+        await triggerQuotaFailure(host, "s-rotate", "m-rotate");
+        assert.deepEqual(host.activated, ["b"]);
+
+        host.stream.push(stepFailed("s-old", "m-old"));
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
+        assert.ok(
+          reports.some(
+            (event) =>
+              (event as { reason?: string }).reason === "unmatched-epoch",
+          ),
+          "expected unmatched-epoch for a pre-epoch bound pair",
+        );
+      } finally {
         await teardown(host);
       }
     },
