@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto'
 import { Plugin } from '@opencode/plugin'
 import {
   activateManual,
+  activateNext,
   asProfile,
   invalidate,
   readActive,
@@ -58,12 +59,21 @@ import {
   type DashboardHost,
   type LiveProfile,
   type LiveView,
+  type NextReply,
+  type NextRequest,
   type SwitchReply,
   type SwitchRequest,
 } from './dashboard-control.ts'
+import {
+  parsePreferencePatch,
+  parsePreferences,
+  type PreferencePatch,
+  type Preferences,
+} from './preferences.ts'
 import type { ErrorDisposition, ErrorEntry } from './dashboard-history.ts'
 
 const GATE_KEY = Symbol.for('openai-oauth-rotation.v1')
+const ROTATION_CONTROL_KEY = Symbol.for('openai-oauth-rotation.control.v1')
 const OPENAI = 'openai'
 const MAX_SESSIONS = 256
 const MAX_RETIRED_SESSIONS = 256
@@ -210,6 +220,140 @@ function sharedGate(): Gate {
   return gate
 }
 
+type RotationControl = {
+  generation: number
+  preferences?: Preferences
+  changing: boolean
+  writes: Promise<void>
+  traversal?: TraversalState
+}
+
+function sharedRotationControl(): RotationControl {
+  const existing = Reflect.get(globalThis, ROTATION_CONTROL_KEY)
+  if (
+    isRecord(existing) &&
+    typeof existing.generation === 'number' &&
+    Number.isSafeInteger(existing.generation) &&
+    existing.generation >= 0 &&
+    typeof existing.changing === 'boolean' &&
+    isThenable(existing.writes) &&
+    (existing.preferences === undefined ||
+      parsePreferences(existing.preferences) !== undefined)
+  ) {
+    const control = existing as unknown as RotationControl
+    if (control.preferences !== undefined) {
+      const canonical = parsePreferences(control.preferences)
+      if (canonical !== undefined) control.preferences = canonical
+    }
+    return control
+  }
+  const control: RotationControl = {
+    generation: 0,
+    changing: false,
+    writes: Promise.resolve(),
+  }
+  Reflect.set(globalThis, ROTATION_CONTROL_KEY, control)
+  return control
+}
+
+function invalidateRotationPreferences(control: RotationControl): void {
+  control.generation += 1
+  delete control.traversal
+  try {
+    delete sharedGate().verifiedTraversal
+  } catch {
+    // Best-effort.
+  }
+  try {
+    const state = Reflect.get(globalThis, DASHBOARD_STATE_KEY)
+    if (isRecord(state) && state.revisions instanceof Map) {
+      state.revisions.clear()
+    }
+  } catch {
+    // Best-effort.
+  }
+}
+
+function automaticTraversalAllowed(control: RotationControl): boolean {
+  if (!dashboardEnabled()) return true
+  return control.preferences?.automaticTraversal === true
+}
+
+async function readStoredRotationPreferences(
+  observer: ReturnType<typeof localUsage> | undefined,
+): Promise<Preferences | undefined> {
+  if (observer === undefined) return undefined
+  const read = observer.getPreferences
+  if (typeof read !== 'function') return undefined
+  try {
+    const value: unknown = await read.call(observer)
+    return parsePreferences(value)
+  } catch {
+    return undefined
+  }
+}
+
+async function readRotationPreferences(
+  observer: ReturnType<typeof localUsage> | undefined,
+): Promise<Preferences | undefined> {
+  const preferences = await readStoredRotationPreferences(observer)
+  sharedRotationControl().preferences = preferences
+  return preferences
+}
+
+async function updateRotationPreferences(
+  observer: ReturnType<typeof localUsage> | undefined,
+  patch: PreferencePatch,
+): Promise<Preferences | undefined> {
+  let validated: PreferencePatch | undefined
+  try {
+    validated = parsePreferencePatch(patch)
+  } catch {
+    validated = undefined
+  }
+  if (validated === undefined) return undefined
+  if (observer === undefined) return undefined
+  const update = observer.updatePreferences
+  if (typeof update !== 'function') return undefined
+  const control = sharedRotationControl()
+  const previous = control.writes
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tail = previous.then(
+    () => gate,
+    () => gate,
+  )
+  control.writes = tail
+  control.changing = true
+  try {
+    await previous.catch(() => undefined)
+    if (validated.automaticTraversal !== undefined) {
+      const before = control.preferences?.automaticTraversal === true
+      if (before !== validated.automaticTraversal) {
+        invalidateRotationPreferences(control)
+      }
+    }
+    let result: Preferences | undefined
+    try {
+      const value: unknown = await update.call(observer, validated)
+      result = parsePreferences(value)
+    } catch {
+      result = undefined
+    }
+    if (result !== undefined) {
+      control.preferences = result
+      return result
+    }
+    await readRotationPreferences(observer)
+    return undefined
+  } finally {
+    release()
+    if (control.writes === tail) control.changing = false
+  }
+}
+
 type RequestRecord = {
   id: number
   sessionID: string
@@ -222,6 +366,7 @@ type RequestRecord = {
   observedCredentialID?: string
   stepID?: string
   terminal: boolean
+  traversalGrant?: TraversalState
 }
 
 type StepRecord = {
@@ -344,6 +489,7 @@ type RecoverySeed = RecoverySeedBase & {
 
 type PendingRecovery = {
   seed: RecoverySeed
+  recoveryID?: string
   timer?: ReturnType<typeof setTimeout>
   checking: boolean
   recheck: boolean
@@ -360,6 +506,11 @@ type Inspection = {
   candidate: RecoveryCandidate
 }
 
+type CapturedInterruptionEvidence = {
+  failure: Failure
+  cause?: RotationCause
+}
+
 type CapturedInterruption = {
   key: string
   sessionID: string
@@ -373,6 +524,7 @@ type CapturedInterruption = {
   goalOtherMark?: number
   owners: Set<object>
   activityMarks: Map<object, number>
+  evidence?: CapturedInterruptionEvidence
 }
 
 type TerminalConfirmationClaim = {
@@ -429,6 +581,30 @@ type DashboardRevision = {
   interruption?: DashboardInterruptionBinding
 }
 
+type TraversalState = {
+  owner: object
+  generation: number
+  binding: DashboardInterruptionBinding
+  sessionID: string
+  deadline: number
+  expectedEpoch: number
+  currentID: string
+  members: ReadonlySet<string>
+  visited: Set<string>
+  phase: 'dispatching' | 'recovering' | 'awaiting-result'
+  expectedRecoveryID?: string
+  expectedRecoveryMessageID?: string
+  expectedRecoveryText?: string
+  activeRequestID?: number
+  expectedStepID?: string
+  request?: {
+    failure: Failure
+    cause: RotationCause
+    seedBase: RecoverySeedBase
+    failureAt: number
+  }
+}
+
 type DashboardInventoryEntry = {
   id: string
   number: number
@@ -476,6 +652,11 @@ export default Plugin.define({
       usage = localUsage()
     } catch {
       usage = undefined
+    }
+    try {
+      await readRotationPreferences(usage)
+    } catch {
+      sharedRotationControl().preferences = undefined
     }
 
     const port: Port = {
@@ -1042,6 +1223,30 @@ export default Plugin.define({
       ) {
         return false
       }
+      if (value.evidence !== undefined) {
+        if (!isRecord(value.evidence)) return false
+        const failure = value.evidence.failure
+        if (!isRecord(failure)) return false
+        if (
+          typeof failure.providerID !== 'string' ||
+          typeof failure.type !== 'string' ||
+          typeof failure.observedCredentialID !== 'string' ||
+          typeof failure.observedEpoch !== 'number' ||
+          !Number.isFinite(failure.observedEpoch) ||
+          typeof failure.observedAt !== 'number' ||
+          !Number.isFinite(failure.observedAt) ||
+          (failure.stepCredentialID !== undefined &&
+            typeof failure.stepCredentialID !== 'string')
+        ) {
+          return false
+        }
+        if (
+          value.evidence.cause !== undefined &&
+          typeof value.evidence.cause !== 'string'
+        ) {
+          return false
+        }
+      }
       if (!(value.owners instanceof Set)) return false
       if (!(value.activityMarks instanceof Map)) return false
       return value.activityMarks.size === value.owners.size
@@ -1093,6 +1298,7 @@ export default Plugin.define({
     const captureInterruption = (
       seedBase: RecoverySeedBase,
       failureAt: number,
+      evidence?: CapturedInterruptionEvidence,
     ): void => {
       if (disabled || !dashboardEnabled()) return
       if (typeof failureAt !== 'number' || !Number.isFinite(failureAt)) return
@@ -1116,6 +1322,9 @@ export default Plugin.define({
       if (existing !== undefined) {
         existing.owners.add(observerToken)
         existing.activityMarks.set(observerToken, seedBase.activityMark)
+        if (existing.evidence === undefined && evidence !== undefined) {
+          existing.evidence = evidence
+        }
         return
       }
       if (store.entries.size >= MAX_CAPTURED_INTERRUPTIONS) {
@@ -1147,8 +1356,39 @@ export default Plugin.define({
         activityMarks: new Map<object, number>([
           [observerToken, seedBase.activityMark],
         ]),
+        ...(evidence !== undefined ? { evidence } : {}),
       }
       store.entries.set(key, entry)
+    }
+
+    const attachInterruptionCause = (
+      seedBase: RecoverySeedBase,
+      failure: Failure,
+      cause: RotationCause,
+    ): void => {
+      const entry = interruptionStore().entries.get(
+        `${seedBase.sessionID}\u0000${seedBase.assistantMessageID}`,
+      )
+      if (
+        entry === undefined ||
+        !validCapturedInterruption(entry) ||
+        entry.evidence === undefined
+      ) {
+        return
+      }
+      const original = entry.evidence.failure
+      if (
+        original.providerID !== failure.providerID ||
+        original.type !== failure.type ||
+        original.observedCredentialID !== failure.observedCredentialID ||
+        original.observedEpoch !== failure.observedEpoch ||
+        original.observedAt !== failure.observedAt
+      ) {
+        return
+      }
+      if (entry.evidence.cause === undefined) {
+        entry.evidence = { failure: original, cause }
+      }
     }
 
     const removeInterruption = (
@@ -1199,6 +1439,7 @@ export default Plugin.define({
     const clearPending = (
       sessionID: string,
       only?: PendingRecovery,
+      preserveTraversal = false,
     ): void => {
       const current = pendingRecoveries.get(sessionID)
       if (current === undefined) return
@@ -1212,6 +1453,15 @@ export default Plugin.define({
         current.kick = undefined
       }
       pendingRecoveries.delete(sessionID)
+      if (preserveTraversal) return
+      const control = sharedRotationControl()
+      if (
+        control.traversal !== undefined &&
+        control.traversal.owner === observerToken &&
+        control.traversal.sessionID === sessionID
+      ) {
+        delete control.traversal
+      }
     }
 
     const stopRecovery = (
@@ -1221,13 +1471,34 @@ export default Plugin.define({
     ): void => {
       if (pendingRecoveries.get(sessionID) !== pending) return
       clearPending(sessionID, pending)
+      const control = sharedRotationControl()
+      if (
+        control.traversal !== undefined &&
+        control.traversal.owner === observerToken &&
+        control.traversal.sessionID === sessionID
+      ) {
+        delete control.traversal
+      }
       reportRecovery(code)
     }
 
-    const bumpActivity = (sessionID: string): void => {
+    const bumpActivity = (
+      sessionID: string,
+      preserveTraversal = false,
+    ): void => {
       if (sessionID.length === 0) return
       cancelSessionInterruptions(sessionID)
       activity.set(sessionID, (activity.get(sessionID) ?? 0) + 1)
+      if (!preserveTraversal) {
+        const control = sharedRotationControl()
+        if (
+          control.traversal !== undefined &&
+          control.traversal.owner === observerToken &&
+          control.traversal.sessionID === sessionID
+        ) {
+          delete control.traversal
+        }
+      }
       const pending = pendingRecoveries.get(sessionID)
       if (pending !== undefined) stopRecovery(sessionID, pending, 'activity')
     }
@@ -2002,7 +2273,10 @@ export default Plugin.define({
         return
       }
       try {
-        admission = buildRecoveryAdmission(second.candidate)
+        admission = buildRecoveryAdmission(
+          second.candidate,
+          sharedRotationControl().preferences?.language,
+        )
       } catch {
         stopRecovery(sessionID, pending, 'policy-rejected')
         return
@@ -2024,8 +2298,27 @@ export default Plugin.define({
         stopRecovery(sessionID, pending, 'claim-denied')
         return
       }
+      const control = sharedRotationControl()
+      const grant = control.traversal
+      const admittedGrant =
+        !disabled &&
+        grant !== undefined &&
+        grant.owner === observerToken &&
+        grant.sessionID === sessionID &&
+        grant.expectedRecoveryID !== undefined &&
+        pending.recoveryID === grant.expectedRecoveryID &&
+        grant.generation === control.generation &&
+        grant.deadline > Date.now() &&
+        gate.epoch === grant.expectedEpoch
+          ? grant
+          : undefined
+      if (admittedGrant !== undefined) {
+        admittedGrant.expectedRecoveryMessageID = admission.id
+        admittedGrant.expectedRecoveryText = admission.text
+        admittedGrant.phase = 'awaiting-result'
+      }
       clearWait(pending)
-      clearPending(sessionID, pending)
+      clearPending(sessionID, pending, admittedGrant !== undefined)
       reportRecovery('prompt-attempt')
       let result: unknown
       try {
@@ -2187,6 +2480,7 @@ export default Plugin.define({
       }
       const pending: PendingRecovery = {
         seed,
+        recoveryID: randomBytes(16).toString('base64url'),
         checking: false,
         recheck: false,
         sawGoal:
@@ -2967,13 +3261,69 @@ export default Plugin.define({
       }
     }
 
+    const traversalGrantLive = (
+      traversal: TraversalState,
+      phase?: TraversalState['phase'],
+    ): boolean => {
+      const control = sharedRotationControl()
+      if (disabled) return false
+      if (control.traversal !== traversal) return false
+      if (traversal.owner !== observerToken) return false
+      if (traversal.generation !== control.generation) return false
+      if (!(traversal.deadline > Date.now())) return false
+      if (gate.epoch !== traversal.expectedEpoch) return false
+      if (phase !== undefined && traversal.phase !== phase) return false
+      return true
+    }
+
+    const releaseTraversal = (only?: TraversalState): void => {
+      const control = sharedRotationControl()
+      const traversal = control.traversal
+      if (traversal === undefined) return
+      if (only !== undefined && traversal !== only) return
+      if (traversal.owner !== observerToken) return
+      delete control.traversal
+    }
+
+    const releaseRequestGrant = (request: RequestRecord | undefined): void => {
+      if (request === undefined) return
+      const grant = request.traversalGrant
+      if (grant === undefined) return
+      releaseTraversal(grant)
+    }
+
+    const exactRequestGrant = (
+      request: RequestRecord | undefined,
+      assistantMessageID?: string,
+    ): TraversalState | undefined => {
+      if (request === undefined) return undefined
+      const grant = request.traversalGrant
+      if (grant === undefined) return undefined
+      if (request.credentialState !== 'ready') return undefined
+      if (request.terminal) return undefined
+      if (grant.owner !== observerToken) return undefined
+      if (grant.sessionID !== request.sessionID) return undefined
+      if (grant.activeRequestID !== request.id) return undefined
+      if (!traversalGrantLive(grant)) return undefined
+      if (
+        grant.expectedStepID !== undefined &&
+        assistantMessageID !== undefined &&
+        assistantMessageID.length > 0 &&
+        grant.expectedStepID !== assistantMessageID
+      ) {
+        return undefined
+      }
+      return grant
+    }
+
     const dispatchQuota = async (
       failure: Failure,
       cause: RotationCause,
       seedBase: RecoverySeedBase | undefined,
       failureAt: number,
       observation?: Observation,
-    ): Promise<void> => {
+      grant?: TraversalState,
+    ): Promise<RotationResult | undefined> => {
       const auto: {
         attempt: number | undefined
         target?: string
@@ -2981,10 +3331,47 @@ export default Plugin.define({
       } = {
         attempt: undefined,
       }
+      const control = sharedRotationControl()
+      const generation = control.generation
+      if (seedBase !== undefined) {
+        attachInterruptionCause(seedBase, failure, cause)
+      }
+      if (grant !== undefined && seedBase !== undefined) {
+        if (!traversalGrantLive(grant)) {
+          releaseTraversal(grant)
+          return { outcome: 'stale' as const }
+        }
+        grant.expectedStepID = seedBase.assistantMessageID
+        grant.phase = 'dispatching'
+      }
       const dispatchPort: Port = {
         active: () => port.active(),
         connections: () => port.connections(),
         profileNumbers: (ids) => usage?.profileNumbers?.(ids),
+        authorized: () => {
+          if (disabled) return false
+          const active = control.traversal
+          if (active !== undefined) {
+            if (grant === undefined || active !== grant) return false
+            return traversalGrantLive(grant, 'dispatching')
+          }
+          if (grant !== undefined) return false
+          return (
+            control.generation === generation &&
+            automaticTraversalAllowed(control)
+          )
+        },
+        selectable: (id) => {
+          const active = control.traversal
+          if (active !== undefined) {
+            if (grant === undefined || active !== grant) return false
+            if (!traversalGrantLive(grant, 'dispatching')) return false
+            if (!grant.members.has(id) || grant.visited.has(id)) {
+              return false
+            }
+          }
+          return true
+        },
         onExhausted: (evidence) => {
           try {
             if (!historySupported()) return
@@ -3038,10 +3425,41 @@ export default Plugin.define({
             }
             updateObservation(observation, 'suppressed')
             emit({ reason: 'quota', result })
-            return
+            return result
           }
         }
+        const grantAllows =
+          grant !== undefined &&
+          control.traversal === grant &&
+          traversalGrantLive(grant, 'dispatching')
+        if (!automaticTraversalAllowed(control) && !grantAllows) {
+          const result = { outcome: 'stale' as const }
+          updateObservation(observation, 'suppressed')
+          emit({ reason: 'quota', result })
+          if (grant !== undefined) releaseTraversal(grant)
+          return result
+        }
         const result = await rotateConfirmed({ failure, cause }, dispatchPort, gate)
+        if (
+          grant !== undefined &&
+          result.outcome === 'activated' &&
+          control.traversal === grant &&
+          grant.owner === observerToken &&
+          grant.generation === control.generation &&
+          grant.deadline > Date.now() &&
+          failure.observedEpoch === grant.expectedEpoch &&
+          gate.epoch === grant.expectedEpoch + 1
+        ) {
+          grant.expectedEpoch = gate.epoch
+          if (
+            auto.target !== undefined &&
+            auto.target.length > 0 &&
+            grant.members.has(auto.target)
+          ) {
+            grant.visited.add(auto.target)
+            grant.currentID = auto.target
+          }
+        }
         if (
           result.outcome !== 'activated' &&
           auto.marker !== undefined &&
@@ -3057,11 +3475,13 @@ export default Plugin.define({
         if (result.outcome === 'activated' && seedBase !== undefined) {
           removeInterruption(seedBase.sessionID, seedBase.assistantMessageID)
         }
+        let scheduledHop = false
         if (
           result.outcome === 'activated' &&
           auto.target !== undefined &&
           auto.target.length > 0 &&
-          auto.target !== failure.observedCredentialID
+          auto.target !== failure.observedCredentialID &&
+          (grant === undefined || traversalGrantLive(grant, 'dispatching'))
         ) {
           if (disabled) {
             reportRecovery('disabled')
@@ -3069,12 +3489,37 @@ export default Plugin.define({
             reportRecovery('no-seed')
           } else {
             try {
-              scheduleRecovery(seedBase, auto.target, failureAt)
+              if (grant !== undefined) grant.phase = 'recovering'
+              scheduledHop = scheduleRecovery(
+                seedBase,
+                auto.target,
+                failureAt,
+                grant === undefined ? undefined : grant.deadline,
+              )
+              if (
+                scheduledHop &&
+                grant !== undefined &&
+                pendingRecoveries.get(seedBase.sessionID) !== undefined
+              ) {
+                const recoveryID =
+                  pendingRecoveries.get(seedBase.sessionID)?.recoveryID
+                if (recoveryID !== undefined) {
+                  grant.expectedRecoveryID = recoveryID
+                }
+              }
             } catch {
               reportRecovery('schedule-error')
             }
           }
         }
+        if (grant !== undefined) {
+          const keep =
+            scheduledHop &&
+            control.traversal === grant &&
+            traversalGrantLive(grant, 'recovering')
+          if (!keep) releaseTraversal(grant)
+        }
+        return result
       } catch {
         if (
           auto.marker !== undefined &&
@@ -3086,7 +3531,9 @@ export default Plugin.define({
           observeFinishAuto(auto.attempt, false)
         }
         updateObservation(observation, 'stopped')
+        if (grant !== undefined) releaseTraversal(grant)
         // Rotation failures stay contained; no unsanitized report is emitted.
+        return undefined
       }
     }
 
@@ -3115,6 +3562,7 @@ export default Plugin.define({
       failureAt: number,
       observation: Observation | undefined,
       claim: TerminalConfirmationClaim | undefined,
+      grant?: TraversalState,
     ): Promise<void> => {
       const claimValid = (at: number): boolean => {
         if (disabled || claim === undefined) return false
@@ -3192,6 +3640,7 @@ export default Plugin.define({
         return true
       }
       if (!claimValid(Date.now())) {
+        if (grant !== undefined) releaseTraversal(grant)
         updateObservation(observation, 'suppressed')
         return
       }
@@ -3221,11 +3670,13 @@ export default Plugin.define({
       }
       const now = Date.now()
       if (!claimValid(now)) {
+        if (grant !== undefined) releaseTraversal(grant)
         updateObservation(observation, 'suppressed')
         return
       }
       const confirmed = confirmAccountFailure(classification, confirmation)
       if (confirmed.decision !== 'eligible') {
+        if (grant !== undefined) releaseTraversal(grant)
         updateObservation(observation, 'stopped')
         return
       }
@@ -3235,6 +3686,7 @@ export default Plugin.define({
         seedBase,
         failureAt,
         observation,
+        grant,
       )
     }
 
@@ -3506,6 +3958,13 @@ export default Plugin.define({
 
       if (!invalidatedForPending) invalidateRequests(now)
       const generation = inventoryGeneration
+      const switchControl = sharedRotationControl()
+      if (
+        switchControl.traversal !== undefined &&
+        switchControl.traversal.owner === observerToken
+      ) {
+        delete switchControl.traversal
+      }
       resetChain(gate)
 
       if (typeof rawCredentialID !== 'string') {
@@ -3594,7 +4053,39 @@ export default Plugin.define({
     const handleStepStarted = (data: unknown): void => {
       if (!isRecord(data)) return
       const sessionID = text(data.sessionID)
-      bumpActivity(sessionID)
+      const stepAssistantID = text(data.assistantMessageID)
+      let preserveTraversal = false
+      if (sessionID.length > 0 && stepAssistantID.length > 0) {
+        const control = sharedRotationControl()
+        const grant = control.traversal
+        if (
+          grant !== undefined &&
+          grant.owner === observerToken &&
+          grant.sessionID === sessionID &&
+          traversalGrantLive(grant)
+        ) {
+          const session = sessions.get(sessionID)
+          const existing = session?.steps.get(stepAssistantID)
+          if (
+            existing?.request?.traversalGrant === grant &&
+            existing.request.id === grant.activeRequestID
+          ) {
+            preserveTraversal = true
+          } else if (
+            grant.activeRequestID !== undefined &&
+            grant.expectedStepID === stepAssistantID &&
+            session?.requests.some(
+              (item) =>
+                item.id === grant.activeRequestID &&
+                item.sessionID === sessionID &&
+                item.traversalGrant === grant,
+            ) === true
+          ) {
+            preserveTraversal = true
+          }
+        }
+      }
+      bumpActivity(sessionID, preserveTraversal)
       if (!isRecord(data.model)) return
       const assistantMessageID = text(data.assistantMessageID)
       const agent = text(data.agent)
@@ -3889,8 +4380,14 @@ export default Plugin.define({
             classification.decision === 'stop' ? 'stopped' : 'observed',
         })
       }
-      if (!isRecord(data.error) || typeof data.error.type !== 'string') return
-      if (sessionID.length === 0 || assistantMessageID.length === 0) return
+      if (!isRecord(data.error) || typeof data.error.type !== 'string') {
+        releaseRequestGrant(preRequest)
+        return
+      }
+      if (sessionID.length === 0 || assistantMessageID.length === 0) {
+        releaseRequestGrant(preRequest)
+        return
+      }
       if (!duplicateEvent) {
         clearRetryMarker(sessionID, assistantMessageID)
         clearDeferredQuota(sessionID, assistantMessageID)
@@ -3899,6 +4396,7 @@ export default Plugin.define({
       pruneSessions(now)
       pruneRetired(now)
       if (now < globalQuarantineUntil) {
+        releaseRequestGrant(preRequest)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: 'quarantine' })
         return
@@ -3906,11 +4404,13 @@ export default Plugin.define({
       const retirement = retired.get(sessionID)
       if (retirement !== undefined) {
         if ((retirement.stepExpiries.get(assistantMessageID) ?? 0) > now) {
+          releaseRequestGrant(preRequest)
           updateObservation(observation, 'suppressed')
           if (reportFailure) emit({ reason: 'retired' })
           return
         }
         if (retirement.uncertainUntil > now) {
+          releaseRequestGrant(preRequest)
           updateObservation(observation, 'suppressed')
           if (reportFailure) emit({ reason: 'quarantine' })
           return
@@ -3919,16 +4419,19 @@ export default Plugin.define({
 
       const session = sessions.get(sessionID)
       if (session === undefined) {
+        releaseRequestGrant(preRequest)
         if (reportFailure) emit({ reason: 'unmatched-missing' })
         return
       }
       const step = session.steps.get(assistantMessageID)
       if (step === undefined || step.terminal) {
+        releaseRequestGrant(preRequest)
         if (reportFailure) emit({ reason: 'unmatched-missing' })
         return
       }
 
       if (session.ambiguous) {
+        releaseRequestGrant(preRequest ?? step.request)
         session.updatedAt = now
         step.consumed = true
         if (!duplicateEvent) {
@@ -3971,6 +4474,7 @@ export default Plugin.define({
               pendingClaim !== undefined &&
               pendingClaim.requestID === request.id
             ) {
+              releaseRequestGrant(request)
               return
             }
             session.updatedAt = now
@@ -4030,6 +4534,18 @@ export default Plugin.define({
             ? { stepCredentialID: step.credentialID }
             : {}),
         }
+      }
+      const requestGrant = request?.traversalGrant
+      const grant = exactRequestGrant(request, assistantMessageID)
+      if (
+        requestGrant !== undefined &&
+        grant === undefined &&
+        suppression === undefined
+      ) {
+        releaseTraversal(requestGrant)
+        updateObservation(observation, 'suppressed')
+        emit({ reason: 'quota', result: { outcome: 'stale' } })
+        return
       }
       const observedGoal = goals.get(sessionID)
       const seedBase: RecoverySeedBase = {
@@ -4096,28 +4612,42 @@ export default Plugin.define({
       }
 
       if (now < globalQuarantineUntil) {
+        releaseRequestGrant(request)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: 'quarantine' })
         return
       }
-      if (!reportable) return
+      if (!reportable) {
+        releaseRequestGrant(request)
+        return
+      }
       if (suppression !== undefined) {
+        releaseRequestGrant(request)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: suppression })
         return
       }
       if (failure === undefined) {
+        releaseRequestGrant(request)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: 'unmatched-mismatch' })
         return
       }
-      if (duplicateEvent) return
+      if (duplicateEvent) {
+        releaseRequestGrant(request)
+        return
+      }
       if (
         strongPreBinding &&
         (classification.decision === 'eligible' ||
           classification.decision === 'confirm-account')
       ) {
-        captureInterruption(seedBase, now)
+        captureInterruption(seedBase, now, {
+          failure,
+          ...(classification.decision === 'eligible'
+            ? { cause: classification.cause }
+            : {}),
+        })
       }
       if (classification.decision === 'confirm-account') {
         void confirmAccountAndDispatch(
@@ -4127,6 +4657,7 @@ export default Plugin.define({
           now,
           observation,
           confirmationClaim,
+          grant,
         )
         return
       }
@@ -4137,6 +4668,7 @@ export default Plugin.define({
           seedBase,
           now,
           observation,
+          grant,
         )
       }
     }
@@ -4177,6 +4709,26 @@ export default Plugin.define({
         step.credentialID === undefined
           ? undefined
           : acceptedOAuthID(step.credentialID)
+      if (!failed && data.finish === 'stop') {
+        const control = sharedRotationControl()
+        const current = control.traversal
+        const tagged = request?.traversalGrant
+        const grant =
+          tagged !== undefined && current === tagged ? tagged : current
+        if (
+          grant !== undefined &&
+          control.traversal === grant &&
+          grant.owner === observerToken &&
+          grant.sessionID === sessionID &&
+          ((tagged !== undefined && tagged === grant) ||
+            (request !== undefined &&
+              grant.activeRequestID === request.id) ||
+            (grant.expectedStepID !== undefined &&
+              grant.expectedStepID === assistantMessageID))
+        ) {
+          releaseTraversal(grant)
+        }
+      }
       if (
         data.finish === 'stop' &&
         !step.terminal &&
@@ -4300,17 +4852,54 @@ export default Plugin.define({
     const onModelRequest = async (event: unknown): Promise<void> => {
       if (disabled || !isRecord(event)) return
       const requestSessionID = text(event.sessionID)
-      bumpActivity(requestSessionID)
-      if (event.kind !== 'primary') return
-      if (!isRecord(event.model) || event.model.providerID !== OPENAI) return
-      const sessionID = requestSessionID
       const agent = text(event.agent)
-      const modelID = text(event.model.id)
+      const modelValue = isRecord(event.model) ? event.model : undefined
+      const modelID = modelValue === undefined ? '' : text(modelValue.id)
+      const providerID =
+        modelValue === undefined ? '' : text(modelValue.providerID)
+      const assistantMessageID = text(event.assistantMessageID)
+      const control = sharedRotationControl()
+      const candidateGrant = control.traversal
+      let admittedGrant: TraversalState | undefined
+      if (
+        candidateGrant !== undefined &&
+        candidateGrant.owner === observerToken &&
+        candidateGrant.sessionID === requestSessionID &&
+        candidateGrant.phase === 'awaiting-result' &&
+        candidateGrant.activeRequestID === undefined &&
+        event.kind === 'primary' &&
+        providerID === OPENAI &&
+        requestSessionID.length > 0 &&
+        agent.length > 0 &&
+        modelID.length > 0 &&
+        traversalGrantLive(candidateGrant, 'awaiting-result') &&
+        candidateGrant.binding.agent === agent &&
+        candidateGrant.binding.model.providerID === OPENAI &&
+        candidateGrant.binding.model.id === modelID
+      ) {
+        admittedGrant = candidateGrant
+      } else if (
+        candidateGrant !== undefined &&
+        candidateGrant.owner === observerToken &&
+        candidateGrant.sessionID === requestSessionID &&
+        (candidateGrant.activeRequestID !== undefined ||
+          event.kind === 'primary' ||
+          candidateGrant.phase !== 'awaiting-result')
+      ) {
+        releaseTraversal(candidateGrant)
+      }
+      if (admittedGrant === undefined) {
+        bumpActivity(requestSessionID)
+        if (event.kind !== 'primary') return
+        if (modelValue === undefined || providerID !== OPENAI) return
+      }
+      const sessionID = requestSessionID
       if (
         sessionID.length === 0 ||
         agent.length === 0 ||
         modelID.length === 0
       ) {
+        if (admittedGrant !== undefined) releaseTraversal(admittedGrant)
         return
       }
 
@@ -4322,9 +4911,20 @@ export default Plugin.define({
         modelID,
         observedEpoch,
         observedAt,
-        text(event.assistantMessageID),
+        assistantMessageID,
       )
-      if (request === undefined) return
+      if (request === undefined) {
+        if (admittedGrant !== undefined) releaseTraversal(admittedGrant)
+        return
+      }
+      if (admittedGrant !== undefined) {
+        request.traversalGrant = admittedGrant
+        admittedGrant.activeRequestID = request.id
+        if (assistantMessageID.length > 0) {
+          admittedGrant.expectedStepID = assistantMessageID
+        }
+        admittedGrant.phase = 'dispatching'
+      }
 
       let active: unknown
       try {
@@ -5155,6 +5755,231 @@ export default Plugin.define({
             return rejected('failed')
           }
         },
+        async getPreferences(): Promise<Preferences | undefined> {
+          if (disabled) return undefined
+          return await readRotationPreferences(usage)
+        },
+        async updatePreferences(
+          patch: PreferencePatch,
+        ): Promise<Preferences | undefined> {
+          if (disabled) return undefined
+          return await updateRotationPreferences(usage, patch)
+        },
+        async next(request: NextRequest): Promise<NextReply> {
+          const rejected = (
+            outcome: Exclude<NextReply['outcome'], 'activated'>,
+          ): NextReply => ({ outcome, recovery: 'not-requested' })
+          if (!isRecord(request)) return rejected('stale')
+          const revisionValue = request.revision
+          if (
+            typeof revisionValue !== 'string' ||
+            revisionValue.length === 0 ||
+            revisionValue.length > 256 ||
+            typeof request.resume !== 'boolean'
+          ) {
+            return rejected('stale')
+          }
+          if (
+            disabled ||
+            state.closed ||
+            !state.owners.has(observerToken) ||
+            state.activeOwner !== observerToken
+          ) {
+            return rejected('unavailable')
+          }
+          const now = Date.now()
+          pruneDashboardRevisions(state.revisions, now)
+          const rawRecord = state.revisions.get(revisionValue)
+          state.revisions.delete(revisionValue)
+          if (
+            !isRecord(rawRecord) ||
+            rawRecord.owner !== observerToken ||
+            rawRecord.epoch !== gate.epoch
+          ) {
+            return rejected('stale')
+          }
+          const record = rawRecord as unknown as DashboardRevision
+          if (
+            record.expiresAt <= now ||
+            record.issuedAt > now ||
+            now - record.issuedAt > DASHBOARD_REVISION_TTL_MS
+          ) {
+            return rejected('stale')
+          }
+          try {
+            const fresh = await readDashboardInventory()
+            if (disabled || state.closed) return rejected('unavailable')
+            if (fresh === undefined) return rejected('unavailable')
+            if (
+              !state.owners.has(observerToken) ||
+              state.activeOwner !== observerToken
+            ) {
+              return rejected('stale')
+            }
+            if (gate.epoch !== record.epoch) return rejected('stale')
+            if (
+              fresh.activeNumber === undefined ||
+              fresh.activeID !== record.activeID ||
+              fresh.activeNumber !== record.activeNumber ||
+              fresh.mapping !== record.mapping
+            ) {
+              return rejected('stale')
+            }
+            if (request.resume === true) {
+              const control = sharedRotationControl()
+              if (automaticTraversalAllowed(control)) {
+                return rejected('unavailable')
+              }
+              const binding = record.interruption
+              if (!validDashboardInterruptionBinding(binding)) {
+                return rejected('stale')
+              }
+              const entry = boundInterruption(binding, Date.now())
+              if (entry === undefined) return rejected('stale')
+              const evidence = entry.evidence
+              if (evidence === undefined || evidence.cause === undefined) {
+                return rejected('unavailable')
+              }
+              const original = evidence.failure
+              const activeID = fresh.activeID
+              if (
+                activeID === undefined ||
+                original.providerID !== OPENAI ||
+                original.observedCredentialID !== activeID ||
+                original.observedEpoch !== record.epoch ||
+                gate.epoch !== record.epoch
+              ) {
+                return rejected('stale')
+              }
+              const members = new Set<string>()
+              for (const item of fresh.entries) {
+                if (item.activatable) members.add(item.id)
+              }
+              if (!members.has(activeID) || members.size < 2) {
+                return rejected('unavailable')
+              }
+              const existingTraversal = control.traversal
+              if (existingTraversal !== undefined) {
+                const stale =
+                  !(existingTraversal.deadline > Date.now()) ||
+                  existingTraversal.owner !== observerToken ||
+                  existingTraversal.generation !== control.generation ||
+                  gate.epoch !== existingTraversal.expectedEpoch
+                if (!stale) return rejected('unavailable')
+                delete control.traversal
+              }
+              const seedBase: RecoverySeedBase = {
+                sessionID: entry.sessionID,
+                assistantMessageID: entry.assistantMessageID,
+                agent: entry.agent,
+                model: {
+                  providerID: entry.model.providerID,
+                  id: entry.model.id,
+                  ...(entry.model.variant !== undefined
+                    ? { variant: entry.model.variant }
+                    : {}),
+                },
+                ...(entry.goalExpectedID !== undefined
+                  ? { goalExpectedID: entry.goalExpectedID }
+                  : {}),
+                ...(entry.goalOtherMark !== undefined
+                  ? { goalOtherMark: entry.goalOtherMark }
+                  : {}),
+                activityMark: entry.activityMark,
+              }
+              const failure: Failure = {
+                providerID: original.providerID,
+                type: original.type,
+                observedCredentialID: original.observedCredentialID,
+                observedEpoch: original.observedEpoch,
+                observedAt: original.observedAt,
+                ...(original.stepCredentialID !== undefined
+                  ? { stepCredentialID: original.stepCredentialID }
+                  : {}),
+              }
+              const traversal: TraversalState = {
+                owner: observerToken,
+                generation: control.generation,
+                binding,
+                sessionID: entry.sessionID,
+                deadline: entry.deadline,
+                expectedEpoch: record.epoch,
+                currentID: activeID,
+                members,
+                visited: new Set<string>([activeID]),
+                phase: 'dispatching',
+                request: {
+                  failure,
+                  cause: evidence.cause,
+                  seedBase,
+                  failureAt: entry.failureAt,
+                },
+              }
+              control.traversal = traversal
+              const result = await dispatchQuota(
+                failure,
+                evidence.cause,
+                seedBase,
+                entry.failureAt,
+                undefined,
+                traversal,
+              )
+              if (result === undefined) return rejected('failed')
+              if (result.outcome === 'activated') {
+                return {
+                  outcome: 'activated',
+                  recovery: pendingRecoveries.has(entry.sessionID)
+                    ? 'scheduled'
+                    : 'ineligible',
+                }
+              }
+              if (result.outcome === 'failed') return rejected('failed')
+              if (
+                result.outcome === 'unavailable' ||
+                result.outcome === 'cooldown'
+              ) {
+                return rejected('unavailable')
+              }
+              return rejected('stale')
+            }
+            const manualPort: ManualPort = {
+              active: () => port.active(),
+              connections: () => port.connections(),
+              activate: (id) => port.activate(id),
+              profileNumbers: (ids) => profileNumbersFor(ids),
+              current: () =>
+                !disabled &&
+                !state.closed &&
+                state.owners.has(observerToken) &&
+                state.activeOwner === observerToken,
+            }
+            const result = await activateNext(
+              {
+                expectedActiveNumber: record.activeNumber,
+                expectedEpoch: gate.epoch,
+              },
+              manualPort,
+              gate,
+            )
+            if (result.outcome === 'activated') {
+              return { outcome: 'activated', recovery: 'not-requested' }
+            }
+            if (
+              result.outcome === 'stale' ||
+              result.outcome === 'already-active' ||
+              result.outcome === 'busy'
+            ) {
+              return rejected('stale')
+            }
+            if (result.outcome === 'failed') return rejected('failed')
+            if (result.outcome === 'unavailable') {
+              return rejected('unavailable')
+            }
+            return rejected('no-candidate')
+          } catch {
+            return rejected('failed')
+          }
+        },
       }
 
       state.owners.set(observerToken, { host, usage })
@@ -5172,7 +5997,36 @@ export default Plugin.define({
           if (state.closed || owner === undefined) {
             return { outcome: 'unavailable', recovery: 'not-requested' }
           }
+          const control = sharedRotationControl()
+          if (control.traversal !== undefined) delete control.traversal
           return await owner.host.switch(request)
+        },
+        async getPreferences(): Promise<Preferences | undefined> {
+          const owner = state.owners.get(state.activeOwner)
+          if (disabled || state.closed || owner === undefined) return undefined
+          const read = owner.host.getPreferences
+          if (typeof read !== 'function') return undefined
+          return await read.call(owner.host)
+        },
+        async updatePreferences(
+          patch: PreferencePatch,
+        ): Promise<Preferences | undefined> {
+          const owner = state.owners.get(state.activeOwner)
+          if (disabled || state.closed || owner === undefined) return undefined
+          const update = owner.host.updatePreferences
+          if (typeof update !== 'function') return undefined
+          return await update.call(owner.host, patch)
+        },
+        async next(request: NextRequest): Promise<NextReply> {
+          const owner = state.owners.get(state.activeOwner)
+          if (disabled || state.closed || owner === undefined) {
+            return { outcome: 'unavailable', recovery: 'not-requested' }
+          }
+          const next = owner.host.next
+          if (typeof next !== 'function') {
+            return { outcome: 'unavailable', recovery: 'not-requested' }
+          }
+          return await next.call(owner.host, request)
         },
         onClose(): void {
           const ownsSlot =
@@ -5378,6 +6232,13 @@ export default Plugin.define({
     const stop = (): unknown => {
       if (!disabled) {
         disabled = true
+        const stopControl = sharedRotationControl()
+        if (
+          stopControl.traversal !== undefined &&
+          stopControl.traversal.owner === observerToken
+        ) {
+          delete stopControl.traversal
+        }
         releaseInterruptionsForOwner()
         if (releaseDashboard !== undefined) {
           try {

@@ -12,7 +12,7 @@ The plugin rotates the active OpenAI OAuth profile on an **exact, attributed** f
 - Failure state: one fixed 30-minute exclusion (`1_800_000` ms), cleared for a profile on verified successful activation. No configurable or long exclusion, no exponential backoff, no persisted blocklist.
 - Every failure is logged, quota or not: sanitized `step`, `execution`, `tool` and `compaction` failures and every scheduled retry, in `rotation.log`, with a separate bounded `error-history.json` (Invariant 8).
 - Continuation stays scoped to the interrupted chat and its Goal: `/goal resume` when the failure paused a goal, otherwise one recovery message in the same session. The plugin never prompts the user on its own; a bare switch (see below) sends nothing at all.
-- No host-credential pooling, no revocation guard file, no fallback rotation from unattributable failures, no automatic return to another credential method, no secret or token resolution.
+- No host-credential pooling, no revocation guard file, no fallback rotation from unattributable failures, no automatic return to another credential method, no secret or token resolution, and no optional branch pool, backoff, guard or fallback feature.
 - Two optional feature flags, both off unless present as exactly `1` in the environment the server starts with: `OPENAI_OAUTH_PATCHES` for patch and rotation behaviour, `OPENAI_OAUTH_DASHBOARD` for the control surface. One optional continuation window (`OPENAI_OAUTH_RECOVERY_TIMEOUT_MS`, default `5000`, capped at `30000`) and one optional message-classification flag (`OPENAI_OAUTH_SYNTHETIC_USER`).
 
 ## Control surface
@@ -20,9 +20,15 @@ The plugin rotates the active OpenAI OAuth profile on an **exact, attributed** f
 - Manual switching is opt-in and requires **both** `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1` before the server starts. Either flag absent, `0` or any other value and the control surface does not exist and nothing listens. The flags are read once at start: setting them later has no effect until the server is restarted.
 - The listener binds IPv4 loopback `127.0.0.1` only — no `::1`, no other interface, no wildcard bind — so it is unusable from another origin or another host.
 - Every request must carry a private one-use launch capability generated for that start. It is single-use and expires after 60 seconds (`60_000` ms); a used or expired capability is rejected.
-- The surface stops listening after 15 minutes (`900_000` ms) of idleness, and is not revived without the enable step being run again.
+- The listener and its private rotating launcher stay available until plugin disposal or server close; idleness does not shut them down. An abandoned authenticated session ends after 15 minutes (`900_000` ms) of idleness, a visible successful view poll renews only its own session, and reopening the launcher resumes the dashboard without a plugin reload.
 - It switches an already-connected profile through the same inventory and `Port`. It never resolves, reads or writes credentials, and never starts a prompt.
 - A bare switch never prompts, never asks for confirmation and never emits a message. The switch-and-resume action exists only when exactly one unique eligible interrupted turn is pending; with zero or with several candidates it is not offered and only the plain switch remains.
+- Two runtime preferences live in a private `preferences.json` as exactly `{"language":"en"|"ru","automaticTraversal":true|false}`, defaulting to `en` and `true` when the file is absent. The live dashboard opens in English and offers an EN/RU selector; the static pages stay fixed, English `usage.html` and Russian `usage.ru.html`, scriptless, report-only sibling links that are never global controls.
+- Preference storage fails closed. Malformed, oversized or unsafely permissioned `preferences.json` suppresses autonomous switching and leaves the preference controls unavailable; read-only views keep working and the file is never silently rewritten.
+- Writes are two bearer-authenticated `POST` routes under the same loopback and origin checks as every other dashboard request: `/preferences` takes exactly one of `{"language":"en"|"ru"}` or `{"automaticTraversal":true|false}`, and `/next` takes exactly `{"revision":string,"resume":boolean}`. Both keys, neither key, extra keys and unknown values are rejected. Saving a preference never switches a profile, and neither route renews an idle session.
+- `automaticTraversal` off suppresses autonomous rotation after logging on qualifying quota and confirmed `provider.auth` failures, retaining a unique resumable interruption; manual switch and switch-and-resume stay available. With it off, `POST /next` `resume:false` activates the next circular eligible connected OAuth profile, skipping active, unavailable, excluded and non-selectable ones, may report `Profile activated. Quota not verified.`, and sends no test prompt. `resume:true` requires exactly one unique unexpired recoverable interruption: it switches first, then resumes.
+- Bounded traversal advances only on a subsequent independently confirmed quota or account failure of the recovered request, inside the original absolute recovery deadline and the eligible membership frozen at the start, each profile at most once. Verified success, a denial, exhaustion, the deadline, new user input, an unrelated profile/model/epoch, ambiguity or a mode/owner change cancels it, and it never re-enables automatic mode.
+- Lineage caveat: `model.request` carries no user message id or text, so post-recovery lineage covers only the single next primary same-session/agent/model request after the exact admitted recovery. Only lineage tracking for a goal-resumed request followed across a manual bounded traversal is unsupported; `/goal resume` behaviour itself is unchanged and is not removed.
 
 ## Layout
 
@@ -34,11 +40,11 @@ The plugin rotates the active OpenAI OAuth profile on an **exact, attributed** f
 | `continuation.ts` | Pure continuation policy: recovery decision, admission, message text and metadata key, timeout constants. |
 | `flags.ts` | Environment flags and their defaults. |
 | `reporting.ts` | `rotation.log` writer (allowlisted format, 256 KB roll), shared write queue. |
-| `dashboard.ts` | Static `usage.html` render. |
-| `dashboard-live.ts` | Live dashboard view with runtime-only safe connection labels. |
+| `dashboard.ts` | Static `usage.html` (English) and `usage.ru.html` (Russian) render: scriptless, report-only sibling links, never global controls. |
+| `dashboard-live.ts` | Live dashboard view with runtime-only safe connection labels and the EN/RU selector. |
 | `dashboard-history.ts` | Bounded private `error-history.json` and the ten-row paginated log views. |
-| `dashboard-control.ts` | Opt-in, authenticated, loopback-only manual switching. |
-| `usage.ts` | `usage.json` counters and profile numbering. |
+| `dashboard-control.ts` | Opt-in, authenticated, loopback-only manual switching and the `POST /preferences` and `POST /next` routes: it validates requests and delegates through the host. It writes no preference file. |
+| `usage.ts` | `usage.json` counters and profile numbering; also the owner of `preferences.json` persistence through `loadPreferencesFile`, `getPreferences`, `updatePreferences` and `serializePreferences`. |
 | `paths.ts` | Resolution of the platform `OpenCodeRotation` directory and safe env reads. |
 
 ## Invariants
@@ -58,6 +64,7 @@ Violating any of these is a critical bug, even with green tests.
 11. **Edit sources only.** Change the files in this directory, not the installed copy under `~/.config/opencode/plugins/opencode-gpt-rotation`.
 12. **Never log request or response bodies**, full provider errors or account ids.
 13. **No unsolicited interaction.** The plugin never prompts, opens a dialog or asks for confirmation. Manual switching is reachable only through the opt-in authenticated loopback control, which does not exist unless both flags are set, and a bare switch sends no message.
+14. **Preferences fail closed.** `preferences.json` carries only `language` (`en` or `ru`) and `automaticTraversal` (boolean), defaulting to `en` and `true` when absent. Malformed, oversized or unsafely permissioned storage suppresses autonomous switching and disables the preference controls instead of guessing; it is never silently rewritten. Saving a preference activates no profile and renews no session.
 
 ## Logs and error history
 
@@ -92,8 +99,14 @@ node --experimental-strip-types --test tests/opencode-gpt-rotation*.test.ts
 - Denial precedence: `403` outweighs a country/region block, which outweighs a generic `429`; none of the three rotates, and region, network and unknown failures log without switching.
 - Attribution: an unattributable or ambiguous failure logs suppression and activates nothing.
 - Logging: one sanitized line each for a `step`, `execution`, `tool` and `compaction` failure and for `retry scheduled`; `error-history.json` stays bounded at 100 entries and id-free; one cycle reports traversal and exhaustion together.
-- Control: the loopback control is inert unless both flags are `1` before start, rejects unauthenticated requests, binds `127.0.0.1` only, refuses a used or 60-second-old capability, stops after 15 idle minutes, never resolves credentials and never prompts.
+- Control: the loopback control is inert unless both flags are `1` before start, rejects unauthenticated requests, binds `127.0.0.1` only, refuses a used or 60-second-old capability, keeps listening until plugin disposal, ends an abandoned session after 15 idle minutes and resumes from the launcher without a reload, never resolves credentials and never prompts.
 - Control actions: a bare switch sends no message; switch-and-resume is rejected when there are zero or several eligible interrupted turns.
+- Preferences: `/preferences` accepts exactly one key — `language` as `en` or `ru`, or `automaticTraversal` as a boolean — and rejects both keys, neither key, extra keys and unknown values; a save activates no profile and renews no idle session. `/next` rejects anything other than `{"revision":string,"resume":boolean}`.
+- Preference storage: an absent `preferences.json` yields `en` and `true`; malformed, oversized or wrongly permissioned storage suppresses autonomous switching, disables the controls and leaves read-only views working.
+- Traversal off: a qualifying quota or confirmed account failure is logged with no automatic switch and leaves a unique resumable interruption for manual switch-and-resume; manual switching is unaffected.
+- Next: `{"revision":string,"resume":false}` activates the next circular eligible connected profile, skipping active, unavailable, excluded and non-selectable profiles, and sends no test request; `resume:true` is rejected without exactly one unique unexpired recoverable interruption.
+- Bounded traversal: the chain advances only on a further confirmed quota or account failure of the recovered request, inside the original deadline and the frozen eligible set, once per profile; success, denial, exhaustion, deadline, new input, unrelated profile/model/epoch, ambiguity and mode/owner change each stop it, and it never re-enables automatic mode.
+- Language and reports: the live dashboard opens in English and switches to Russian; `usage.html` stays English and `usage.ru.html` its Russian sibling, both scriptless and report-only with no global controls.
 - Exclusion: the window is 30 minutes; a second failure inside it keeps the earlier expiry; a verified success clears it.
 - Order: numbered profiles ascending from `usage.json`, the rest by id, circular from after the current profile, excluded profiles skipped.
 - Continuation: a switch resumes once inside the window; an expired window or intervening user input does not.
@@ -108,3 +121,5 @@ node --experimental-strip-types --test tests/opencode-gpt-rotation*.test.ts
 - Token-sharing account limits are not exposed by the API, so the plugin reacts to failures only.
 - Manual switching exists only behind the opt-in loopback control; with it off, an exhausted inventory means rotation waits for an exclusion to expire.
 - Statistics are estimated from plugin events; some requests land in `unattributed` and nothing is billed-accurate.
+- `model.request` carries no user message id or text, so post-recovery lineage is limited to the single next primary same-session/agent/model request. Only lineage tracking for a goal-resumed request followed across a manual bounded traversal is unsupported; `/goal resume` itself still runs and is not removed.
+- Malformed, oversized or unsafely permissioned `preferences.json` disables autonomous switching and the preference controls; only `language` and `automaticTraversal` are runtime preferences, while the flags, the recovery window and the 30-minute exclusion remain outside the dashboard.

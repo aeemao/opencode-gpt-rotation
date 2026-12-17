@@ -36,9 +36,9 @@ const NONCE = "n0nce-bootstrap";
 const POLL_MS = 2000;
 
 /** Notice the user reported, quoted from the shell. */
-const NO_SESSION_NOTICE = "Сервер не выдал сессию";
+const NO_SESSION_NOTICE = "The server did not issue a session";
 /** Notice for a rejected/reused capability, which is a different branch. */
-const REJECTED_NOTICE = "Ключ запуска отклонён";
+const REJECTED_NOTICE = "The launch key was rejected or already used";
 
 const VIEW_BODY = {
   data: {
@@ -474,7 +474,7 @@ describe("live shell bootstrap handshake", () => {
       assertNoSession(harness);
       assert.equal(
         harness.text("status-text"),
-        "Ключ отклонён",
+        "Key rejected",
         `${status} is reported as a rejected launch key`,
       );
       assert.ok(
@@ -505,8 +505,655 @@ describe("live shell bootstrap handshake", () => {
     assert.deepEqual(harness.timers, [], "no timer without a launch key");
     assert.equal(
       harness.text("status-text"),
-      "Нет ключа запуска",
+      "No launch key",
       "the shell says the key is missing",
+    );
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* session lifetime: visibility, idle expiry, failed, stale and late   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Client-side idle window (`SESSION_IDLE_MS` in the inline client): an
+ * authenticated panel closes itself after fifteen minutes without a switch,
+ * halts polling and removes the profile data from the page.
+ */
+const SESSION_IDLE_MS = 900_000;
+
+/** First instant of the synthetic clock, so recorded request times compare. */
+const BASE_TIME = 1_700_000_000_000;
+
+/** Sections the rendered shell ships hidden; only the client un-hides them. */
+const HIDDEN_AT_LOAD = [
+  "summary",
+  "profiles-section",
+  "log-section",
+  "launcher-section",
+];
+
+/**
+ * A valid `/view` reply carrying two profiles, one switch and one logged
+ * error, so an applied view leaves observable profile data in the DOM.
+ */
+const POPULATED_VIEW = {
+  data: {
+    profiles: [
+      { number: 1, requests: 12, errors: 1, lastUsedAt: 1_699_000_000_000 },
+      { number: 2, requests: 3, errors: 0, lastUsedAt: 1_699_500_000_000 },
+    ],
+    switches: [{ at: 1_699_800_000_000, from: 1, to: 2, kind: "auto" }],
+    active: 2,
+    unattributed: 0,
+  },
+  profiles: [
+    { number: 1, label: "профиль один", selectable: true },
+    { number: 2, label: "профиль два", selectable: true },
+  ],
+  history: [
+    {
+      kind: "error",
+      at: 1_699_900_000_000,
+      profile: 1,
+      cause: "quota",
+      sources: ["step"],
+      disposition: "stopped",
+    },
+  ],
+  revision: "rev-2",
+  recoverable: false,
+};
+
+/** A newer reply with three profiles, used to rank against a stale reply. */
+const NEWER_VIEW = {
+  data: {
+    profiles: [
+      { number: 1, requests: 1, errors: 0, lastUsedAt: 1_699_000_000_000 },
+      { number: 2, requests: 2, errors: 0, lastUsedAt: 1_699_000_000_000 },
+      { number: 3, requests: 3, errors: 0, lastUsedAt: 1_699_000_000_000 },
+    ],
+    switches: [],
+    active: 3,
+    unattributed: 0,
+  },
+  profiles: [
+    { number: 3, label: "профиль три", selectable: true },
+  ],
+  history: [],
+  revision: "rev-new",
+  recoverable: false,
+};
+
+/** An older reply with a single profile, used to rank against `NEWER_VIEW`. */
+const OLDER_VIEW = {
+  data: {
+    profiles: [
+      { number: 1, requests: 1, errors: 0, lastUsedAt: 1_699_000_000_000 },
+    ],
+    switches: [],
+    active: 1,
+    unattributed: 0,
+  },
+  profiles: [{ number: 1, label: "профиль один", selectable: true }],
+  history: [],
+  revision: "rev-old",
+  recoverable: false,
+};
+
+type LiveRequest = { url: string; at: number };
+
+type Deferred<T> = {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+};
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => {
+    /* replaced synchronously by the promise constructor below */
+  };
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+/** Fake DOM node that keeps its listeners so the harness can dispatch clicks. */
+function liveElement(tagName: string): FakeElement {
+  const element = new FakeElement(tagName);
+  const handlers: Record<string, Array<() => void>> = {};
+  Object.defineProperty(element, "handlers", { value: handlers });
+  element.addEventListener = (type?: string, handler?: () => void): void => {
+    if (typeof type !== "string" || typeof handler !== "function") return;
+    const list = handlers[type] ?? [];
+    list.push(handler);
+    handlers[type] = list;
+  };
+  return element;
+}
+
+function clickHandlers(element: FakeElement): Array<() => void> {
+  const handlers = (
+    element as unknown as { handlers?: Record<string, Array<() => void>> }
+  ).handlers;
+  return handlers?.click ?? [];
+}
+
+type LiveClock = {
+  /** Absolute instant the shell started at, for comparing request times. */
+  start: number;
+  now: () => number;
+  /** Runs every timer that becomes due inside the window, in order. */
+  advance: (ms: number) => Promise<void>;
+  /** Number of timers still armed. */
+  pending: () => number;
+};
+
+type LiveHarness = {
+  requests: LiveRequest[];
+  clock: LiveClock;
+  settle: () => Promise<void>;
+  byId: (id: string) => FakeElement | undefined;
+  text: (id: string) => string;
+  childCount: (id: string) => number;
+  viewCalls: () => number;
+  /** Flips `document.hidden` and fires `visibilitychange`, as a browser does. */
+  setHidden: (hidden: boolean) => void;
+  /** Dispatches the click listener of the first rendered action button. */
+  clickFirstAction: () => boolean;
+};
+
+/**
+ * Runs the inline client against a controllable clock and visibility state.
+ *
+ * Unlike `runShell` above, this harness schedules timers instead of recording
+ * them, so a case can let the 2 second poll loop tick and the 15 minute idle
+ * deadline pass without waiting. `reply` receives the request URL and the
+ * 1-based call number; returning a pending promise holds that reply back, which
+ * is how a late or out-of-order response is produced.
+ */
+async function runLive(options: {
+  reply: (url: string, call: number) => Reply | Promise<Reply>;
+  hidden?: boolean;
+  hash?: string;
+}): Promise<LiveHarness> {
+  const requests: LiveRequest[] = [];
+  const elements = new Map<string, FakeElement>();
+  for (const id of SEEDED_IDS) elements.set(id, liveElement("div"));
+  for (const id of HIDDEN_AT_LOAD) {
+    const element = elements.get(id);
+    if (element) element.hidden = true;
+  }
+  const fields = new Map<string, FakeElement>();
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const visibility: Array<() => void> = [];
+  let now = BASE_TIME;
+  let nextTimerId = 1;
+
+  const fakeDocument = {
+    hidden: options.hidden === true,
+    getElementById(id: string): FakeElement {
+      const seeded = elements.get(id);
+      if (seeded) return seeded;
+      let created = fields.get(id);
+      if (created === undefined) {
+        created = liveElement("div");
+        fields.set(id, created);
+      }
+      return created;
+    },
+    createElement(tagName: string): FakeElement {
+      return liveElement(tagName);
+    },
+    addEventListener(type: string, listener: () => void): void {
+      if (type === "visibilitychange" && typeof listener === "function") {
+        visibility.push(listener);
+      }
+    },
+  };
+
+  const fakeWindow = {
+    location: { hash: options.hash ?? `#${LAUNCH}`, pathname: "/", search: "" },
+    history: {
+      replaceState(): void {
+        /* the launch fragment is not under test in these cases */
+      },
+    },
+    setTimeout(handler: () => void, delay?: number): number {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      const wait =
+        typeof delay === "number" && Number.isFinite(delay) ? Math.max(0, delay) : 0;
+      timers.set(id, { at: now + wait, fn: handler });
+      return id;
+    },
+    clearTimeout(id: number): void {
+      timers.delete(Number(id));
+    },
+  };
+
+  const fakeFetch = async (url: string) => {
+    requests.push({ url, at: now });
+    const reply = await options.reply(url, requests.length);
+    return {
+      status: reply.status,
+      ok: reply.status >= 200 && reply.status < 300,
+      json: () => {
+        if ("invalidJson" in reply) {
+          return Promise.reject(new SyntaxError("Unexpected token < in JSON"));
+        }
+        // Clone through JSON so the vm realm never receives host objects.
+        return Promise.resolve(JSON.parse(JSON.stringify(reply.body)));
+      },
+    };
+  };
+
+  /** `Date` inside the sandbox reads the synthetic instant. */
+  class ClockDate extends Date {
+    constructor(value?: number) {
+      super(value === undefined ? now : value);
+    }
+
+    static now(): number {
+      return now;
+    }
+  }
+
+  const context = createContext({
+    document: fakeDocument,
+    window: fakeWindow,
+    fetch: fakeFetch,
+    console,
+    Date: ClockDate,
+  });
+  runInContext(extractScript(renderLiveShell(NONCE)), context, {
+    filename: "dashboard-live-inline.js",
+  });
+
+  // Host immediates drain the client's promise chain; the client itself only
+  // ever uses the fake `window` timers above.
+  const settle = async (): Promise<void> => {
+    for (let round = 0; round < 6; round += 1) {
+      await new Promise<void>((resolve) => setImmediate(() => resolve()));
+    }
+  };
+
+  const advance = async (ms: number): Promise<void> => {
+    const target = now + ms;
+    let fired = 0;
+    for (;;) {
+      let next: { id: number; at: number; fn: () => void } | undefined;
+      for (const [id, timer] of timers) {
+        if (timer.at > target) continue;
+        if (
+          next === undefined ||
+          timer.at < next.at ||
+          (timer.at === next.at && id < next.id)
+        ) {
+          next = { id, at: timer.at, fn: timer.fn };
+        }
+      }
+      if (next === undefined) break;
+      fired += 1;
+      assert.ok(fired < 20_000, "the fake clock must not run away");
+      timers.delete(next.id);
+      now = next.at;
+      next.fn();
+      await settle();
+    }
+    now = target;
+    await settle();
+  };
+
+  await settle();
+
+  const viewCalls = (): number =>
+    requests.filter((request) => request.url === "/view").length;
+
+  const firstActionButton = (): FakeElement | undefined => {
+    const host = fakeDocument.getElementById("profiles-body");
+    let found: FakeElement | undefined;
+    const walk = (element: FakeElement): void => {
+      if (found !== undefined) return;
+      if (element.tagName === "button" && clickHandlers(element).length > 0) {
+        found = element;
+        return;
+      }
+      for (const child of element.children) walk(child);
+    };
+    walk(host);
+    return found;
+  };
+
+  return {
+    requests,
+    clock: {
+      start: BASE_TIME,
+      now: () => now,
+      advance,
+      pending: () => timers.size,
+    },
+    settle,
+    byId: (id) => fakeDocument.getElementById(id),
+    text: (id) => fakeDocument.getElementById(id)?.textContent ?? "",
+    childCount: (id) => fakeDocument.getElementById(id)?.children.length ?? 0,
+    viewCalls,
+    setHidden(value: boolean): void {
+      fakeDocument.hidden = value;
+      for (const listener of visibility) listener();
+    },
+    clickFirstAction(): boolean {
+      const button = firstActionButton();
+      if (button === undefined) return false;
+      for (const handler of clickHandlers(button)) handler();
+      return true;
+    },
+  };
+}
+
+/** Every `/view` the harness sent, in order. */
+function liveViews(harness: LiveHarness): LiveRequest[] {
+  return harness.requests.filter((request) => request.url === "/view");
+}
+
+function bootstrapThenView(view: unknown) {
+  return (url: string): Reply =>
+    url === "/bootstrap"
+      ? { status: 200, body: { token: SESSION } }
+      : { status: 200, body: view };
+}
+
+describe("live shell session lifetime", () => {
+  test("visible valid views keep the session alive beyond thirty minutes", async () => {
+    const harness = await runLive({ reply: bootstrapThenView(POPULATED_VIEW) });
+    assert.equal(
+      harness.byId("summary")?.hidden,
+      false,
+      "the first valid view un-hides the summary",
+    );
+
+    await harness.clock.advance(31 * 60_000);
+
+    const lastView = liveViews(harness).at(-1);
+    assert.ok(
+      lastView !== undefined &&
+        lastView.at >= harness.clock.start + 30 * 60_000,
+      "a visible tab must still request /view after thirty minutes",
+    );
+    assert.ok(
+      harness.text("status-text").startsWith("Connected"),
+      "a visible, polled session must not be closed",
+    );
+    assert.equal(
+      harness.text("notice").includes("15 idle minutes"),
+      false,
+      "the idle-expiry notice must not be shown to an actively polled tab",
+    );
+    assert.equal(
+      harness.byId("summary")?.hidden,
+      false,
+      "the applied view must stay on screen past thirty minutes",
+    );
+    assert.equal(
+      harness.byId("launcher-section")?.hidden,
+      true,
+      "the terminal launcher notice must stay hidden while the session lives",
+    );
+    assert.ok(
+      harness.childCount("profiles-body") > 0,
+      "the profile cards must not be removed while the tab is visible",
+    );
+  });
+
+  test("hiding the tab suspends polling and showing it refreshes at once", async () => {
+    const harness = await runLive({ reply: bootstrapThenView(POPULATED_VIEW) });
+    const before = harness.viewCalls();
+    assert.equal(before, 1, "the first view has been requested");
+
+    harness.setHidden(true);
+    await harness.clock.advance(5 * POLL_MS);
+
+    assert.equal(
+      harness.viewCalls(),
+      before,
+      "a hidden tab must not request /view on the poll interval",
+    );
+    assert.equal(
+      harness.clock.pending(),
+      1,
+      "hiding must clear the poll timer and keep only the idle deadline",
+    );
+    assert.ok(
+      harness.text("status-text").startsWith("Connected"),
+      "hiding alone must not close the session",
+    );
+
+    harness.setHidden(false);
+    await harness.settle();
+    assert.equal(
+      harness.viewCalls(),
+      before + 1,
+      "returning to the tab refreshes immediately instead of waiting for the poll",
+    );
+    assert.ok(
+      harness.text("status-text").startsWith("Connected"),
+      "the refreshed view reports a live connection",
+    );
+  });
+
+  test("fifteen hidden minutes expire the session and wipe profile data", async () => {
+    const harness = await runLive({ reply: bootstrapThenView(POPULATED_VIEW) });
+    assert.ok(
+      harness.childCount("profiles-body") > 0,
+      "profile cards are rendered before expiry, so their removal is observable",
+    );
+    assert.ok(harness.childCount("log-body") > 0, "the journal is rendered before expiry");
+
+    harness.setHidden(true);
+    const hiddenAt = harness.viewCalls();
+    await harness.clock.advance(SESSION_IDLE_MS + 60_000);
+
+    assert.equal(
+      harness.text("status-text"),
+      "Session closed",
+      "an abandoned session is closed after fifteen idle minutes",
+    );
+    assert.ok(
+      harness.text("notice").includes("15 idle minutes"),
+      "the notice names the fifteen minute idle window",
+    );
+    assert.equal(
+      harness.childCount("profiles-body"),
+      0,
+      "profile data must be removed from the page",
+    );
+    assert.equal(harness.childCount("log-body"), 0, "the journal must be removed too");
+    assert.equal(harness.childCount("alert"), 0, "the alert slot must be emptied");
+    assert.equal(
+      harness.byId("summary")?.hidden,
+      true,
+      "the statistics block is hidden again",
+    );
+    assert.equal(
+      harness.byId("profiles-section")?.hidden,
+      true,
+      "the profile section is hidden again",
+    );
+    assert.equal(
+      harness.byId("log-section")?.hidden,
+      true,
+      "the journal section is hidden again",
+    );
+    assert.equal(
+      harness.byId("launcher-section")?.hidden,
+      false,
+      "the launcher instructions replace the data",
+    );
+    assert.equal(
+      harness.viewCalls(),
+      hiddenAt,
+      "a hidden tab must not request /view while it expires",
+    );
+    assert.equal(
+      harness.clock.pending(),
+      0,
+      "expiry must leave nothing armed, so nothing can poll again",
+    );
+  });
+
+  test("a failing view cannot renew the session it is polling", async () => {
+    const harness = await runLive({
+      reply: (url, call) => {
+        if (url === "/bootstrap") return { status: 200, body: { token: SESSION } };
+        return call === 2
+          ? { status: 200, body: POPULATED_VIEW }
+          : { status: 503, body: { error: "unavailable" } };
+      },
+    });
+    assert.equal(harness.text("status-text").startsWith("Connected"), true);
+
+    await harness.clock.advance(10 * 60_000);
+    assert.equal(
+      harness.text("status-text"),
+      "No data",
+      "a failed view is reported and retried, not applied",
+    );
+    assert.ok(
+      harness.viewCalls() > 1,
+      "the client keeps retrying a failed view on the poll interval",
+    );
+
+    await harness.clock.advance(6 * 60_000);
+    assert.equal(
+      harness.text("status-text"),
+      "Session closed",
+      "failed polls must not extend the fifteen minute deadline",
+    );
+    assert.equal(
+      harness.childCount("profiles-body"),
+      0,
+      "the data from the last good view is removed at expiry",
+    );
+
+    const closedAt = harness.viewCalls();
+    await harness.clock.advance(5 * 60_000);
+    assert.equal(
+      harness.viewCalls(),
+      closedAt,
+      "a closed session must stop polling even though the server kept failing",
+    );
+  });
+
+  test("a late valid reply cannot revive an expired session", async () => {
+    const held = deferred<Reply>();
+    const harness = await runLive({
+      reply: (url, call) => {
+        if (url === "/bootstrap") return { status: 200, body: { token: SESSION } };
+        return call === 2 ? { status: 200, body: POPULATED_VIEW } : held.promise;
+      },
+    });
+    assert.ok(
+      harness.childCount("profiles-body") > 0,
+      "the first view is applied before the second one is held",
+    );
+    // The next poll is what gets held back: let the 2 second timer fire.
+    await harness.clock.advance(POLL_MS);
+    assert.equal(harness.viewCalls(), 2, "the pending poll is the held reply");
+
+    await harness.clock.advance(SESSION_IDLE_MS + 60_000);
+    assert.equal(
+      harness.text("status-text"),
+      "Session closed",
+      "the session expires while the reply is still outstanding",
+    );
+
+    held.resolve({ status: 200, body: NEWER_VIEW });
+    await harness.settle();
+
+    assert.equal(
+      harness.text("status-text"),
+      "Session closed",
+      "a late reply must not overwrite the closed status",
+    );
+    assert.equal(
+      harness.byId("summary")?.hidden,
+      true,
+      "a late reply must not un-hide the statistics block",
+    );
+    assert.equal(
+      harness.byId("launcher-section")?.hidden,
+      false,
+      "the launcher instructions stay visible",
+    );
+    assert.equal(
+      harness.childCount("profiles-body"),
+      0,
+      "a late reply must not put profile data back on the page",
+    );
+    assert.equal(
+      harness.viewCalls(),
+      2,
+      "a late reply must not start another poll",
+    );
+    assert.equal(
+      harness.clock.pending(),
+      0,
+      "a late reply must not arm a timer",
+    );
+  });
+
+  test("a stale view reply cannot replace newer data", async () => {
+    const older = deferred<Reply>();
+    const newer = deferred<Reply>();
+    let viewCall = 0;
+    const harness = await runLive({
+      reply: (url) => {
+        if (url === "/bootstrap") return { status: 200, body: { token: SESSION } };
+        if (url === "/switch") {
+          return { status: 200, body: { outcome: "activated", recovery: "none" } };
+        }
+        viewCall += 1;
+        if (viewCall === 1) return { status: 200, body: POPULATED_VIEW };
+        return viewCall === 2 ? older.promise : newer.promise;
+      },
+    });
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "the first view reports its two profiles",
+    );
+
+    assert.equal(harness.clickFirstAction(), true, "a switch button is rendered");
+    await harness.settle();
+    assert.equal(harness.viewCalls(), 2, "the first switch forces a view, still pending");
+
+    assert.equal(
+      harness.clickFirstAction(),
+      true,
+      "a second switch is possible while the first view is outstanding",
+    );
+    await harness.settle();
+    assert.equal(harness.viewCalls(), 3, "the second switch forces a second view");
+
+    newer.resolve({ status: 200, body: NEWER_VIEW });
+    await harness.settle();
+    assert.equal(
+      harness.text("stat-profiles"),
+      "3",
+      "the newer reply is applied",
+    );
+
+    older.resolve({ status: 200, body: OLDER_VIEW });
+    await harness.settle();
+    assert.equal(
+      harness.text("stat-profiles"),
+      "3",
+      "the stale reply must be discarded instead of restoring older data",
+    );
+    assert.equal(
+      harness.text("stat-active-value"),
+      "#3",
+      "the active profile stays the one from the newer reply",
     );
   });
 });

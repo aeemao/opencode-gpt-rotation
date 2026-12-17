@@ -32,6 +32,12 @@ import { renderLiveShell } from './dashboard-live.ts'
 import { dashboardEnabled } from './flags.ts'
 import { privateStorageSupported } from './paths.ts'
 import type { ManualResult } from './policy.ts'
+import {
+  parsePreferencePatch,
+  parsePreferences,
+  type PreferencePatch,
+  type Preferences,
+} from './preferences.ts'
 import type { DashboardData } from './usage.ts'
 
 export type LiveProfile = {
@@ -59,9 +65,27 @@ export type SwitchReply = {
   recovery: 'not-requested' | 'scheduled' | 'ineligible'
 }
 
+export type NextRequest = {
+  readonly revision: string
+  readonly resume: boolean
+}
+
+export type NextReply =
+  | {
+      readonly outcome: 'activated'
+      readonly recovery: 'not-requested' | 'scheduled' | 'ineligible'
+    }
+  | {
+      readonly outcome: 'no-candidate' | 'stale' | 'failed' | 'unavailable'
+      readonly recovery: 'not-requested'
+    }
+
 export type DashboardHost = {
   view(): Promise<LiveView | undefined>
   switch(request: SwitchRequest): Promise<SwitchReply>
+  getPreferences?(): Promise<Preferences | undefined>
+  updatePreferences?(patch: PreferencePatch): Promise<Preferences | undefined>
+  next?(request: NextRequest): Promise<NextReply>
   onClose?(): void
 }
 
@@ -97,8 +121,6 @@ type ControlState = {
   launchWrite: Promise<void>
   sessions: Session[]
   refreshTimer: ReturnType<typeof setInterval> | undefined
-  idleTimer: ReturnType<typeof setTimeout> | undefined
-  idleShutdown: (() => void) | undefined
   abortHandler: (() => void) | undefined
 }
 
@@ -158,6 +180,13 @@ const RECOVERIES: ReadonlySet<string> = new Set([
 ])
 
 const SWITCH_KEYS = ['target', 'revision', 'resume'] as const
+const NEXT_KEYS = ['revision', 'resume'] as const
+const NEXT_NO_CANDIDATE_OUTCOMES: ReadonlySet<string> = new Set([
+  'no-candidate',
+  'stale',
+  'failed',
+  'unavailable',
+])
 
 class UnsafeDashboardError extends Error {}
 
@@ -470,7 +499,8 @@ function requestTrusted(
   const expectedOrigin = `http://${LOOPBACK}:${state.port}`
   if (headerCount(req, 'host') !== 1) return false
   const host = req.headers.host
-  if (typeof host !== 'string' || host !== expectedHost) return false
+  if (typeof host !== 'string' || host.length === 0) return false
+  if (host !== expectedHost) return false
   for (const name of [
     'origin',
     'authorization',
@@ -663,6 +693,23 @@ function parseSwitchRequest(value: unknown): SwitchRequest | undefined {
   return { target, revision, resume }
 }
 
+export function parseNextRequest(value: unknown): NextRequest | undefined {
+  if (!isExactObject(value, NEXT_KEYS)) return undefined
+  const record = value as Record<string, unknown>
+  const revision = record.revision
+  if (
+    typeof revision !== 'string' ||
+    revision.length === 0 ||
+    revision.length > MAX_REVISION_LENGTH ||
+    !PRINTABLE.test(revision)
+  ) {
+    return undefined
+  }
+  const resume = record.resume
+  if (typeof resume !== 'boolean') return undefined
+  return { revision, resume }
+}
+
 function isLiveView(value: unknown): value is LiveView {
   if (!isExactObject(value, ['data', 'profiles', 'history', 'revision', 'recoverable'])) {
     return false
@@ -729,7 +776,35 @@ function normalizeReply(value: unknown): SwitchReply | undefined {
   }
 }
 
+export function normalizeNextReply(value: unknown): NextReply | undefined {
+  if (!isExactObject(value, ['outcome', 'recovery'])) return undefined
+  const outcome = value.outcome
+  const recovery = value.recovery
+  if (typeof outcome !== 'string' || typeof recovery !== 'string') {
+    return undefined
+  }
+  if (outcome === 'activated') {
+    if (!RECOVERIES.has(recovery)) return undefined
+    return {
+      outcome,
+      recovery: recovery as Extract<NextReply, { outcome: 'activated' }>['recovery'],
+    }
+  }
+  if (!NEXT_NO_CANDIDATE_OUTCOMES.has(outcome)) return undefined
+  if (recovery !== 'not-requested') return undefined
+  return {
+    outcome: outcome as Exclude<NextReply['outcome'], 'activated'>,
+    recovery,
+  }
+}
+
 function switchStatus(outcome: string): number {
+  if (outcome === 'activated') return 200
+  if (outcome === 'unavailable') return 503
+  return 409
+}
+
+function nextStatus(outcome: string): number {
   if (outcome === 'activated') return 200
   if (outcome === 'unavailable') return 503
   return 409
@@ -739,24 +814,6 @@ function pruneSessions(state: ControlState, now: number): void {
   state.sessions = state.sessions.filter(
     (session) => now - session.lastSeen <= SESSION_IDLE_MS,
   )
-}
-
-function clearIdleShutdown(state: ControlState): void {
-  if (state.idleTimer === undefined) return
-  clearTimeout(state.idleTimer)
-  state.idleTimer = undefined
-}
-
-function scheduleIdleShutdown(state: ControlState): void {
-  clearIdleShutdown(state)
-  if (state.closed || state.idleShutdown === undefined) return
-  const timer = setTimeout(() => {
-    state.idleTimer = undefined
-    const shutdown = state.idleShutdown
-    if (shutdown !== undefined) shutdown()
-  }, SESSION_IDLE_MS)
-  timer.unref()
-  state.idleTimer = timer
 }
 
 function authenticate(
@@ -855,7 +912,6 @@ async function serveBootstrap(
     state.sessions.splice(oldestIndex, 1)
   }
   state.sessions.push({ digest: sessionDigest, lastSeen: committedAt })
-  scheduleIdleShutdown(state)
   sendJson(res, 200, { token: sessionToken })
   void rotateLaunch(state)
 }
@@ -888,6 +944,39 @@ async function serveView(
   if (view === undefined || !isLiveView(view)) {
     sendError(res, 503, 'unavailable')
     return
+  }
+  let language: 'en' | 'ru' | undefined
+  let automaticTraversal: '0' | '1' | undefined
+  const getPreferences = state.host.getPreferences
+  if (typeof getPreferences === 'function') {
+    try {
+      const preferences = parsePreferences(
+        await getPreferences.call(state.host),
+      )
+      if (preferences !== undefined) {
+        language = preferences.language
+        automaticTraversal = preferences.automaticTraversal ? '1' : '0'
+      }
+    } catch {
+      language = undefined
+      automaticTraversal = undefined
+    }
+  }
+  /*
+   * A caller that vanished while the host was awaited never receives this
+   * view, so it must not renew the session: only a deliverable response does,
+   * using the same non-delivery guard as `sendJson`. `req.destroyed` is
+   * deliberately not consulted, because a fully read body leaves the request
+   * closed on a connection that is still live.
+   */
+  if (res.headersSent || res.writableEnded || res.destroyed) return
+  if (state.closed || !authenticate(state, req, Date.now(), true)) {
+    sendError(res, 403, 'forbidden')
+    return
+  }
+  if (language !== undefined && automaticTraversal !== undefined) {
+    res.setHeader('X-Rotation-Language', language)
+    res.setHeader('X-Rotation-Automatic-Traversal', automaticTraversal)
   }
   sendJson(res, 200, view)
 }
@@ -929,6 +1018,83 @@ async function serveSwitch(
   sendJson(res, switchStatus(reply.outcome), reply)
 }
 
+export async function servePreferences(
+  state: ControlState,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const body = await readJson(req)
+  if (!body.ok) {
+    sendError(res, body.status, body.error)
+    return
+  }
+  const patch = parsePreferencePatch(body.value)
+  if (patch === undefined) {
+    sendError(res, 400, 'bad-request')
+    return
+  }
+  if (state.closed || !authenticate(state, req, Date.now(), false)) {
+    sendError(res, 403, 'forbidden')
+    return
+  }
+  const updatePreferences = state.host.updatePreferences
+  if (typeof updatePreferences !== 'function') {
+    sendError(res, 503, 'unavailable')
+    return
+  }
+  let preferences: Preferences | undefined
+  try {
+    preferences = parsePreferences(
+      await updatePreferences.call(state.host, patch),
+    )
+  } catch {
+    preferences = undefined
+  }
+  if (preferences === undefined) {
+    sendError(res, 503, 'unavailable')
+    return
+  }
+  sendJson(res, 200, preferences)
+}
+
+export async function serveNext(
+  state: ControlState,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const body = await readJson(req)
+  if (!body.ok) {
+    sendError(res, body.status, body.error)
+    return
+  }
+  const request = parseNextRequest(body.value)
+  if (request === undefined) {
+    sendError(res, 400, 'bad-request')
+    return
+  }
+  if (state.closed || !authenticate(state, req, Date.now(), false)) {
+    sendError(res, 403, 'forbidden')
+    return
+  }
+  const next = state.host.next
+  let reply: NextReply | undefined
+  if (typeof next === 'function') {
+    try {
+      reply = normalizeNextReply(await next.call(state.host, request))
+    } catch {
+      reply = undefined
+    }
+  }
+  if (reply === undefined) {
+    sendJson(res, 503, {
+      outcome: 'unavailable',
+      recovery: 'not-requested',
+    } satisfies NextReply)
+    return
+  }
+  sendJson(res, nextStatus(reply.outcome), reply)
+}
+
 async function route(
   state: ControlState,
   req: IncomingMessage,
@@ -941,7 +1107,12 @@ async function route(
   const method = typeof req.method === 'string' ? req.method.toUpperCase() : ''
   const url = typeof req.url === 'string' ? req.url : ''
   const path =
-    url === '/' || url === '/bootstrap' || url === '/view' || url === '/switch'
+    url === '/' ||
+    url === '/bootstrap' ||
+    url === '/view' ||
+    url === '/switch' ||
+    url === '/preferences' ||
+    url === '/next'
       ? url
       : undefined
   if (!requestTrusted(state, req, method, path)) {
@@ -978,9 +1149,16 @@ async function route(
     sendError(res, 403, 'forbidden')
     return
   }
-  if (renew) scheduleIdleShutdown(state)
   if (path === '/view') {
     await serveView(state, req, res)
+    return
+  }
+  if (path === '/preferences') {
+    await servePreferences(state, req, res)
+    return
+  }
+  if (path === '/next') {
+    await serveNext(state, req, res)
     return
   }
   await serveSwitch(state, req, res)
@@ -1039,6 +1217,11 @@ function validHost(value: unknown): value is DashboardHost {
     isRecord(value) &&
     typeof value.view === 'function' &&
     typeof value.switch === 'function' &&
+    (value.getPreferences === undefined ||
+      typeof value.getPreferences === 'function') &&
+    (value.updatePreferences === undefined ||
+      typeof value.updatePreferences === 'function') &&
+    (value.next === undefined || typeof value.next === 'function') &&
     (value.onClose === undefined || typeof value.onClose === 'function')
   )
 }
@@ -1110,8 +1293,6 @@ function closeControl(
   if (state.closing !== undefined) return state.closing
   state.closing = (async () => {
     state.closed = true
-    clearIdleShutdown(state)
-    state.idleShutdown = undefined
     if (state.refreshTimer !== undefined) {
       clearInterval(state.refreshTimer)
       state.refreshTimer = undefined
@@ -1186,8 +1367,6 @@ export async function startDashboard(
     launchWrite: Promise.resolve(),
     sessions: [],
     refreshTimer: undefined,
-    idleTimer: undefined,
-    idleShutdown: undefined,
     abortHandler: undefined,
   }
 
@@ -1229,9 +1408,6 @@ export async function startDashboard(
 
   const shutdown = (): Promise<void> =>
     closeControl(state, server, sockets, signal)
-  state.idleShutdown = (): void => {
-    void shutdown()
-  }
 
   try {
     await listenOnce(server, signal)
@@ -1258,11 +1434,11 @@ export async function startDashboard(
     }
     if (state.closed) throw new Error('Dashboard aborted')
     const timer = setInterval(() => {
+      pruneSessions(state, Date.now())
       void rotateLaunch(state)
     }, LAUNCH_TTL_MS)
     timer.unref()
     state.refreshTimer = timer
-    scheduleIdleShutdown(state)
   } catch (error) {
     await shutdown()
     if (error instanceof Error) throw error

@@ -176,8 +176,33 @@ OPENAI_OAUTH_PATCHES=1 OPENAI_OAUTH_DASHBOARD=1 opencode
 - 读取 `error-history.json` 中最新的 100 条错误。
 - 每 2 秒刷新一次，且只在页面可见时刷新；`usage.html` 仍是固定的 10 秒。
 - 启动链接只绑定 `localhost`，一次性有效，60 秒后过期。
-- 面板空闲 15 分钟后退出；同时最多保留四个，第五个会替换最近最少使用的那一个。
+- 启用后，本地监听器和启动页一直可用，直到插件停止。
+- 在可见标签页中成功刷新会让该会话保持存活；15 分钟没有活动只让这一个会话过期，监听器继续运行。
+- 会话结束后重新打开 `dashboard-launch.html` 即可取得新链接，不需要 `/reload`。
 - 可以手动切换配置文件，并按[使用](#usage)中的同一套规则，对符合条件的单个会话做一次可选的续做——单条聊天或 Goal，最多一次。
+- 界面默认使用英语，页头提供 EN/RU 切换。面板中不出现 macOS 品牌标识。
+
+语言与 `automaticTraversal` 一起保存在私有的 `preferences.json` 中，默认值为 `en`、`true`：
+
+```json
+{"language":"en"|"ru","automaticTraversal":true|false}
+```
+
+存储无效或不安全时，自动化按关闭处理（fail closed）。`usage.html` 为英语、`usage.ru.html` 为俄语的静态报告，两者都不使用脚本；语言链接只影响该报告本身，不改变全局设置。
+
+写操作只有两个本地接口，与面板共用同一套 loopback bearer 和 `Origin` 防护，不续期会话，首选项也不会切换配置文件：
+
+| 接口 | 请求体 | 说明 |
+|---|---|---|
+| `POST /preferences` | 每次仅一个字段：`language` 或 `automaticTraversal` | 保存首选项 |
+| `POST /next` | `{revision, resume}` | 切换配置文件，可选续写 |
+
+- Automatically switch profiles 关闭后，插件在符合条件且已确认的配额错误与 `provider.auth` 账户错误上停止自动轮换，但仍会记录并保留唯一一处可恢复的中断；手动切换仍然可用。
+- Next working profile 在不带 `resume` 时按顺序循环激活下一个可用的 OAuth 配置文件：不发送测试请求，未经验证的配额按未验证显示。
+- `resume: true` 只在存在唯一一个未过期的可恢复中断时切换并继续。只有该续写请求随后独立确认的配额或账户错误才会继续遍历，并仍受原绝对期限和初始冻结的可用集合限制，每个配置文件至多一次。成功、拒绝、耗尽、新输入、无关切换、模式或所有者变化都会取消续写，且永远不会重新开启自动模式。
+- 触发排除的配置文件固定排除 30 分钟；较早的到期时间不会被延长。
+
+面板的已知限制：`model.request` 事件不含用户消息的 id 与文本，因此后续归属只覆盖已准入恢复之后的单个下一个同会话、同代理、同模型的 primary 请求。仅在手动有界遍历中跟踪 goal 续做请求的归属链不受支持；`/goal resume` 本身的行为保持不变，并未移除。对未导入分支的处理为可选功能。
 
 <a id="privacy"></a>
 ## 隐私

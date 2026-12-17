@@ -92,7 +92,7 @@ profiles #1 #2 #3 · limit error on #1
 
 Traversal order is set by the permanent profile numbers shown in the dashboard: profiles go in ascending number order, circularly, starting strictly after the current one, so every profile keeps its place regardless of the order in which OpenCode returned the connection list. Profiles whose number is not yet known go after the numbered ones, in the order of their identifier codes. If the numbers are unavailable or the projection is invalid (wrong size, repeated, not an integer), the whole ordering is discarded and traversal uses that same deterministic identifier order. Order is computed once per switch, there is no randomness, and the current profile is never chosen again.
 
-Each profile is tried at most once per sequential failure chain. When no eligible profiles remain in the chain, switching stops. Chain memory is reset after one confirmed successful step on the current profile, after a manual profile change, and 120 seconds after the last switch; from that point all eligible profiles are available again. The minimum interval between switches is 60 seconds; an exception is made for a failure on the profile that was just confirmed after the switch, since otherwise the chain could not continue. One lap is exhausted once: after every eligible profile has failed in the chain, rotation stops and does not start a second lap.
+Each profile is tried at most once per sequential failure chain. When no eligible profiles remain in the chain, switching stops. Chain memory is reset after one confirmed successful step on the current profile, after a manual profile change, and 120 seconds after the last switch; from that point all eligible profiles are available again. The minimum interval between switches is 60 seconds; an exception is made for a failure on the profile that was just confirmed after the switch, since otherwise the chain could not continue. One lap is exhausted once: after every eligible profile has failed in the chain, rotation stops and does not start a second lap. A profile excluded after a switch stays excluded for a fixed 30 minutes; where several exclusions apply, the earliest expiry wins.
 
 The profile change is global: it affects all OpenCode sessions, not only the one that failed. Duplicate identifiers in the connection list and an incomplete or unparseable API response are treated as “cannot switch”: the plugin prefers not to change the profile rather than pick the wrong one.
 
@@ -115,6 +115,8 @@ The attempt is single: it is logged before sending, and there are no retries and
 
 - The plugin relies on OpenCode V2 internal APIs and events, including the `provider.auth` connection metadata and its nested `needs_auth` flag, so behaviour on other versions is not guaranteed. Rotation covers only the supported failure set above; any other failure is left to OpenCode.
 - Recovery is best-effort: the original request is not restarted and there is no guarantee that tools already executed will not run again. The model may repeat an action, so review the result.
+- `model.request` carries no user message id, so recovery can only be tied to the single next primary request in the same session, agent and model after an admitted recovery. What is unsupported is only lineage tracking for a goal-resumed request followed across a manual bounded traversal; `/goal resume` itself is unchanged and is not removed.
+- Optional features from other branches are not imported; only the controls documented here exist.
 - The plugin does not increase quota or create accounts. It only moves work to another profile that is already connected.
 
 <a id="configuration"></a>
@@ -176,11 +178,13 @@ Example lines:
 
 Only the interactive dashboard requires both `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, set literally on the server process before it starts. The static `usage.html` report works without them.
 
+The offline reports are scriptless, so they only display the report and hold no live controls: `usage.html` is English and `usage.ru.html` is Russian.
+
 - A page header, then all profiles at once, not only the rotating ones. Each profile appears as a safe label with its permanent `#N`; no email address or account identifier is shown.
 - The colour scheme follows the system appearance automatically: dark when the system is dark, with no toggle.
 - Journal events are listed 10 per page. `error-history.json` holds up to 100 sanitized error and exhaustion entries.
 - Refresh: `usage.html` re-reads its state every 10 seconds; `dashboard-launch.html` re-reads every 2 seconds.
-- `dashboard-launch.html` hands out a localhost link that is valid once and expires after 60 seconds. A session idle for 15 minutes is no longer usable, and a fifth launch replaces the least recently used one.
+- `dashboard-launch.html` hands out a localhost link that is valid once and expires after 60 seconds. Once enabled, the local listener and the launcher stay available until the plugin stops. A successful refresh in a visible tab keeps that session alive; 15 minutes without activity expire that session only, not the listener. A fifth launch replaces the least recently used session. After its session has ended, reopen `dashboard-launch.html` for a fresh link; no `/reload` is needed.
 - A profile can be switched by hand from the dashboard. That switch is counted as manual and resets the chain; optionally, once, it can be followed by a single continuation of the interrupted chat, or by `/goal resume` when the goal is eligible.
 
 Counters:
@@ -195,12 +199,35 @@ Counters:
 
 Statistics are an estimate from OpenCode events, not OpenAI billing data.
 
+#### Preferences
+
+The live dashboard opens in English and has an EN/RU selector. The setting is saved privately to `OpenCodeRotation/preferences.json`:
+
+```json
+{"language":"en","automaticTraversal":true}
+```
+
+`language` is `"en"` or `"ru"`; `automaticTraversal` is `true` or `false`. Both default to English and on. A malformed or unsafe `preferences.json` fails closed for automation, so an untrusted file never leaves rotation enabled.
+
+`POST /preferences` takes a single field per request; `POST /next` takes `{"revision", "resume"}`. Both use the same bearer token, origin and loopback checks as the rest of the dashboard. Neither renews a dashboard session, and no profile is switched from `/preferences`.
+
+#### Automatic switching off
+
+With automatic switching off, rotation is suppressed on eligible quota failures and confirmed `provider.auth` account failures. The failure is still logged and the unique resumable interruption is kept, so a manual switch and its single continuation remain available.
+
+#### Next working profile
+
+With next working profile off, `POST /next` on its own activates the next eligible profile in sequential OAuth order without a test prompt, and reports that quota is not verified. It never enables automatic switching.
+
+When a unique, unexpired, recoverable interruption is present, the same action switches and resumes first. Only a confirmed quota or `provider.auth` account failure attributable to that request then advances the traversal: it is bounded by the original deadline and by the eligible membership frozen at the start, and each profile is tried once. Success, a denial, exhaustion, new input, an unrelated transition, or a change of mode or owner cancels it.
+
 <a id="privacy"></a>
 ## Privacy
 
 - Tokens, email addresses, account identifiers and conversation text are neither copied nor stored.
 - In `usage.json` the profile is stored as a SHA-256 of the identifier with a random salt; the salt is in the same file. Only profile numbers appear in the log, the dashboard, the notification and the switch history.
 - The continuation message identifier is a hash computed from the session and the messages; conversation content is not part of it.
+- `preferences.json` holds only the interface language and the automatic-switching toggle.
 - The `~/Library/Logs/OpenCodeRotation/` directory is created with `0700` permissions and files with `0600`. `usage.json` and `usage.html` are written atomically via a temporary file; the log is append-only, without atomic rewrite.
 - The plugin sends no telemetry and makes no network requests, apart from the usual calls to the local OpenCode API. The notification is shown with `osascript`, without network.
 - Separately, about continuing the answer: it is a normal OpenCode request, so the existing conversation context may be sent to the provider under the newly active account. This follows from the profile change, and is not an additional data send by the plugin.

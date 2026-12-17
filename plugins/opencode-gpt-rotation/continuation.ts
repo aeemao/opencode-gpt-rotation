@@ -14,9 +14,31 @@
  */
 import { createHash } from 'node:crypto'
 import { patchesEnabled } from './flags.ts'
+import { DEFAULT_LANGUAGE, languageOrDefault } from './preferences.ts'
+import type { Language, Localized } from './preferences.ts'
 
+/** Recovery prompt in the default language. */
 export const RECOVERY_TEXT =
+  'Continue the unfinished response within the scope of the original request. Do not repeat actions already completed.'
+
+/** Recovery prompt in Russian, unchanged from the original single-language text. */
+export const RECOVERY_TEXT_RU =
   'Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.'
+
+/** Every recovery prompt, keyed by language. */
+export const RECOVERY_TEXTS: Localized<string> = Object.freeze({
+  en: RECOVERY_TEXT,
+  ru: RECOVERY_TEXT_RU,
+})
+
+/**
+ * Exact membership check for a recovery prompt: the value must equal the
+ * English or the Russian text byte for byte. No trimming, no prefix, suffix or
+ * substring match, and no other value qualifies.
+ */
+export function isRecoveryText(value: unknown): boolean {
+  return value === RECOVERY_TEXT || value === RECOVERY_TEXT_RU
+}
 
 /** Opt-in override of the recovery deadline: positive integer milliseconds. */
 const RECOVERY_TIMEOUT_ENV = 'OPENAI_OAUTH_RECOVERY_TIMEOUT_MS'
@@ -415,9 +437,13 @@ export function decideRecovery(
  * Build the fixed queue admission for a recovery candidate. The message id is
  * derived from the same canonical tuple as the recovery key; no message
  * content, raw message ids or extra metadata are copied into the admission.
+ * Only the prompt text follows the requested language: an unrecognised
+ * language falls back to English, while id, metadata and delivery stay
+ * identical for the same candidate.
  */
 export function buildRecoveryAdmission(
   candidate: RecoveryCandidate,
+  language: Language = DEFAULT_LANGUAGE,
 ): RecoveryAdmission {
   if (!isRecoveryCandidate(candidate)) {
     throw new TypeError('Invalid recovery candidate')
@@ -425,7 +451,7 @@ export function buildRecoveryAdmission(
   return {
     sessionID: candidate.sessionID,
     id: `msg_${sha256Hex(candidate)}`,
-    text: RECOVERY_TEXT,
+    text: RECOVERY_TEXTS[languageOrDefault(language)],
     metadata: { openaiOAuthRecovery: 1 },
     delivery: 'queue',
   }

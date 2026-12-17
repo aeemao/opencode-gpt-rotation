@@ -76,6 +76,17 @@ export type Port = {
   ): readonly (number | undefined)[] | undefined
   /** Reports one proven full round of confirmed failures. */
   onExhausted?(evidence: ExhaustionEvidence): void
+  /**
+   * Optional authority check. When absent, callers preserve their default
+   * allow behaviour; a `false` result or a throw denies the action.
+   */
+  authorized?(): boolean
+  /**
+   * Optional selectability check for one credential. When absent, callers
+   * preserve their default allow behaviour; a `false` result or a throw denies
+   * that credential as a candidate.
+   */
+  selectable?(credentialID: string): boolean
 }
 
 export type Gate = {
@@ -158,6 +169,15 @@ export type ManualPort = Port & {
   ): readonly (number | undefined)[] | undefined
   current(): boolean
 }
+
+export type NextSelection = Readonly<{
+  expectedActiveNumber: number
+  expectedEpoch: number
+}>
+
+export type NextResult =
+  | ManualResult
+  | Readonly<{ outcome: 'no-candidate' }>
 
 /** A failure snapshot older than this is not trusted. */
 export const SNAPSHOT_TTL_MS = 120_000
@@ -471,6 +491,7 @@ function nextIndex(
   currentIndex: number,
   excluded: ReadonlySet<string>,
   order: readonly number[],
+  accept?: (profile: Profile) => boolean,
 ): number | undefined {
   const position = order.indexOf(currentIndex)
   if (position < 0) return undefined
@@ -481,6 +502,7 @@ function nextIndex(
     const candidate = profiles[index]
     if (candidate === undefined) continue
     if (excluded.has(candidate.id)) continue
+    if (accept !== undefined && !accept(candidate)) continue
     return index
   }
   return undefined
@@ -880,6 +902,36 @@ function portIsCurrent(port: ManualPort): boolean {
   }
 }
 
+/**
+ * Optional authority predicate. Absent preserves the default allow behaviour;
+ * a throwing or non-true result denies.
+ */
+function portAuthorized(port: Port): boolean {
+  try {
+    const check = port.authorized
+    if (check === undefined) return true
+    if (typeof check !== 'function') return false
+    return check.call(port) === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Optional candidate selectability predicate. Absent preserves the default
+ * allow behaviour; a throwing or non-true result denies that credential.
+ */
+function portSelectable(port: Port, credentialID: string): boolean {
+  try {
+    const check = port.selectable
+    if (check === undefined) return true
+    if (typeof check !== 'function') return false
+    return check.call(port, credentialID) === true
+  } catch {
+    return false
+  }
+}
+
 function isFresh(failure: Failure, now: number): boolean {
   if (!isFiniteNumber(failure.observedAt)) return false
   const age = now - failure.observedAt
@@ -1015,7 +1067,9 @@ async function rotateCore(
       return {
         chained,
         continuing,
-        nextAt: nextIndex(profiles, currentIndex, excluded, order),
+        nextAt: nextIndex(profiles, currentIndex, excluded, order, (profile) =>
+          portSelectable(port, profile.id),
+        ),
         trail,
       }
     }
@@ -1058,6 +1112,7 @@ async function rotateCore(
         exhaustedAt,
       )
       if (proof !== undefined) {
+        if (!portAuthorized(port)) return { outcome: 'unavailable', from }
         if (proof.trail !== undefined) writeTrail(gate, proof.trail)
         if (proof.evidence !== undefined) {
           try {
@@ -1117,6 +1172,10 @@ async function rotateCore(
     const next = nextEntry.profile
     const to = final.nextAt + 1
 
+    if (!portAuthorized(port)) {
+      return { outcome: 'unavailable', from, to }
+    }
+
     // Single commit on the final clock instant, immediately before activation:
     // no earlier return can have left a stale exclusion or reserved cooldown.
     const chainUntil = activationAt + CHAIN_TTL_MS
@@ -1130,7 +1189,11 @@ async function rotateCore(
       gate.excludedUntil.set(observedID, chainUntil)
     } else {
       pruneExclusions(gate, activationAt)
-      gate.excludedUntil.set(observedID, activationAt + EXCLUSION_MS)
+      const existing = gate.excludedUntil.get(observedID)
+      gate.excludedUntil.set(
+        observedID,
+        Math.min(existing ?? Infinity, activationAt + EXCLUSION_MS),
+      )
     }
     gate.cooldownUntil = activationAt + SWITCH_COOLDOWN_MS
     gate.chainExpiresAt = chainUntil
@@ -1245,31 +1308,113 @@ export async function rotate(
   return result.outcome
 }
 
+function numberedEntries(
+  entries: readonly InventoryEntry[],
+  port: ManualPort,
+): Map<number, InventoryEntry> | undefined {
+  const ids = entries.map((entry) => entry.profile.id)
+  let projected: unknown
+  try {
+    projected = port.profileNumbers(ids)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(projected) || projected.length !== entries.length) {
+    return undefined
+  }
+  const byNumber = new Map<number, InventoryEntry>()
+  for (let index = 0; index < projected.length; index += 1) {
+    const value: unknown = projected[index]
+    if (
+      typeof value !== 'number' ||
+      !Number.isSafeInteger(value) ||
+      value <= 0
+    ) {
+      return undefined
+    }
+    if (byNumber.has(value)) return undefined
+    const entry = entries[index]
+    if (entry === undefined) return undefined
+    byNumber.set(value, entry)
+  }
+  return byNumber
+}
+
 /**
- * Manually switch to a numbered profile through the shared gate lock.
- *
- * Every rejection leaves the gate unchanged; the single activation happens
- * only after identity, barrier, epoch and owner rechecks, and the chain is
- * reset only after the post-activation read verifies the target.
+ * Next selectable numbered entry circularly after the active number, skipping
+ * the active profile, unavailable entries, live exclusions and flagged ids.
  */
-export async function activateManual(
-  selection: ManualSelection,
+function nextNumberedEntry(
+  byNumber: ReadonlyMap<number, InventoryEntry>,
+  activeNumber: number,
+  activeID: string,
+  gate: Gate,
+  port: ManualPort,
+  at: number,
+): { number: number; entry: InventoryEntry } | undefined {
+  const ordered = [...byNumber.entries()].sort(
+    (left, right) => left[0] - right[0],
+  )
+  const position = ordered.findIndex(([number]) => number === activeNumber)
+  if (position < 0) return undefined
+  const excluded = liveExclusions(gate, at)
+
+  for (let step = 1; step < ordered.length; step += 1) {
+    const item = ordered[(position + step) % ordered.length]
+    if (item === undefined) continue
+    const [number, entry] = item
+    const id = entry.profile.id
+    if (number === activeNumber || id === activeID) continue
+    if (!entry.activatable) continue
+    if (excluded.has(id)) continue
+    if (!portSelectable(port, id)) continue
+    return { number, entry }
+  }
+  return undefined
+}
+
+/**
+ * Shared manual/next activation core with the single gate busy lock.
+ *
+ * A manual selection names its target; a next selection walks the stable
+ * profile numbers circularly from the expected active profile. Every rejection
+ * leaves the gate unchanged; the single activation happens only after owner,
+ * epoch, barrier, active identity and authority are revalidated synchronously
+ * after the final await, and the epoch and active profile are verified again
+ * after activation.
+ */
+async function activateManualCore(
+  selection: ManualSelection | NextSelection,
   port: ManualPort,
   gate: Gate,
-): Promise<ManualResult> {
+  now: () => number,
+): Promise<NextResult> {
   if (!isRecord(selection)) return { outcome: 'stale' }
-  const targetNumber = selection.targetNumber
-  const expectedActiveNumber = selection.expectedActiveNumber
-  const expectedEpoch = selection.expectedEpoch
+  const record = selection as unknown as Readonly<Record<string, unknown>>
+  const expectedActiveNumber = record.expectedActiveNumber
+  const expectedEpoch = record.expectedEpoch
   if (
-    !Number.isSafeInteger(targetNumber) ||
-    targetNumber <= 0 ||
+    typeof expectedActiveNumber !== 'number' ||
     !Number.isSafeInteger(expectedActiveNumber) ||
     expectedActiveNumber <= 0 ||
+    typeof expectedEpoch !== 'number' ||
     !Number.isSafeInteger(expectedEpoch) ||
     expectedEpoch < 0
   ) {
     return { outcome: 'stale' }
+  }
+  const manual = 'targetNumber' in record
+  let targetNumber = 0
+  if (manual) {
+    const value = record.targetNumber
+    if (
+      typeof value !== 'number' ||
+      !Number.isSafeInteger(value) ||
+      value <= 0
+    ) {
+      return { outcome: 'stale' }
+    }
+    targetNumber = value
   }
   if (gate.busy) return { outcome: 'busy' }
   gate.busy = true
@@ -1285,74 +1430,84 @@ export async function activateManual(
       return { outcome: 'unavailable' }
     }
 
-    const ids = entries.map((entry) => entry.profile.id)
-    let projected: unknown
-    try {
-      projected = port.profileNumbers(ids)
-    } catch {
-      return { outcome: 'unavailable' }
-    }
-    if (!Array.isArray(projected) || projected.length !== entries.length) {
-      return { outcome: 'unavailable' }
-    }
-    const byNumber = new Map<number, InventoryEntry>()
-    for (let index = 0; index < projected.length; index += 1) {
-      const value: unknown = projected[index]
-      if (
-        typeof value !== 'number' ||
-        !Number.isSafeInteger(value) ||
-        value <= 0
-      ) {
-        return { outcome: 'unavailable' }
-      }
-      if (byNumber.has(value)) return { outcome: 'unavailable' }
-      const entry = entries[index]
-      if (entry === undefined) return { outcome: 'unavailable' }
-      byNumber.set(value, entry)
-    }
+    const byNumber = numberedEntries(entries, port)
+    if (byNumber === undefined) return { outcome: 'unavailable' }
 
     const expectedEntry = byNumber.get(expectedActiveNumber)
     if (expectedEntry === undefined) return { outcome: 'stale' }
-    const targetEntry = byNumber.get(targetNumber)
-    if (targetEntry === undefined) return { outcome: 'unavailable' }
-
     const expectedActiveID = expectedEntry.profile.id
+
+    let targetEntry: InventoryEntry | undefined
+    let to = targetNumber
+    if (manual) {
+      targetEntry = byNumber.get(targetNumber)
+      if (targetEntry === undefined) return { outcome: 'unavailable' }
+    }
+
     const active = await readActive(port)
     if (active === undefined) return { outcome: 'unavailable' }
     if (active !== expectedActiveID) return { outcome: 'stale' }
 
-    if (targetEntry.profile.id === active) {
-      return { outcome: 'already-active' }
+    if (manual) {
+      if (targetEntry === undefined) return { outcome: 'unavailable' }
+      if (targetEntry.profile.id === active) {
+        return { outcome: 'already-active' }
+      }
+      if (!targetEntry.activatable) return { outcome: 'unavailable' }
+      if (!portSelectable(port, targetEntry.profile.id)) {
+        return { outcome: 'unavailable' }
+      }
+      if (!portIsCurrent(port)) return { outcome: 'stale' }
+    } else {
+      const chosen = nextNumberedEntry(
+        byNumber,
+        expectedActiveNumber,
+        active,
+        gate,
+        port,
+        now(),
+      )
+      if (chosen === undefined) return { outcome: 'no-candidate' }
+      targetEntry = chosen.entry
+      to = chosen.number
     }
-    if (!targetEntry.activatable) return { outcome: 'unavailable' }
-    if (!portIsCurrent(port)) return { outcome: 'stale' }
 
-    // Recheck active identity, then synchronously verify owner, epoch and
-    // barrier with no await before invalidation and the single activation.
+    const targetID = targetEntry.profile.id
+
+    // Final await, then synchronously revalidate owner, epoch, barrier, active
+    // identity and authority with no await before invalidation and the single
+    // activation.
     const activeAgain = await readActive(port)
-    if (activeAgain === undefined) return { outcome: 'unavailable' }
-    if (activeAgain !== expectedActiveID) return { outcome: 'stale' }
     if (!portIsCurrent(port)) return { outcome: 'stale' }
     if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
     if (gate.historicalCheck !== undefined) return { outcome: 'stale' }
+    if (activeAgain === undefined) return { outcome: 'unavailable' }
+    if (activeAgain !== expectedActiveID) return { outcome: 'stale' }
+    if (!portAuthorized(port)) return { outcome: 'stale' }
 
     invalidate(gate)
+    const committedEpoch = gate.epoch
     const from = expectedActiveNumber
-    const to = targetNumber
     try {
-      await port.activate(targetEntry.profile.id)
+      await port.activate(targetID)
     } catch {
       return { outcome: 'failed', from, to }
     }
+    if (gate.epoch !== committedEpoch) {
+      return { outcome: 'stale', from, to }
+    }
 
     const after = await readActive(port)
-    if (after === undefined || after !== targetEntry.profile.id) {
+    if (gate.epoch !== committedEpoch) {
+      return { outcome: 'stale', from, to }
+    }
+    if (after === undefined || after !== targetID) {
       return { outcome: 'failed', from, to }
     }
     if (!portIsCurrent(port)) {
       return { outcome: 'failed', from, to }
     }
-    gate.lastActivatedID = targetEntry.profile.id
+    gate.lastActivatedID = targetID
     resetChain(gate)
     return { outcome: 'activated', from, to }
   } catch {
@@ -1360,4 +1515,41 @@ export async function activateManual(
   } finally {
     gate.busy = false
   }
+}
+
+/**
+ * Manually switch to a numbered profile through the shared gate lock.
+ *
+ * Every rejection leaves the gate unchanged; the single activation happens
+ * only after identity, barrier, epoch and owner rechecks, and the chain is
+ * reset only after the post-activation read verifies the target.
+ */
+export async function activateManual(
+  selection: ManualSelection,
+  port: ManualPort,
+  gate: Gate,
+): Promise<ManualResult> {
+  if (!isRecord(selection) || !('targetNumber' in selection)) {
+    return { outcome: 'stale' }
+  }
+  const result = await activateManualCore(selection, port, gate, Date.now)
+  return result.outcome === 'no-candidate'
+    ? { outcome: 'unavailable' }
+    : result
+}
+
+/**
+ * Switch to the next selectable numbered profile circularly after the expected
+ * active profile, sharing the manual activation lock and commit path.
+ */
+export async function activateNext(
+  selection: NextSelection,
+  port: ManualPort,
+  gate: Gate,
+  now: () => number = Date.now,
+): Promise<NextResult> {
+  if (isRecord(selection) && 'targetNumber' in selection) {
+    return { outcome: 'stale' }
+  }
+  return activateManualCore(selection, port, gate, now)
 }

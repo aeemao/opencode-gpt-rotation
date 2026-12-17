@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import {
   GOAL_SETTLE_MS,
   RECOVERY_TEXT,
+  RECOVERY_TEXT_RU,
   RECOVERY_TIMEOUT_MS,
   buildRecoveryAdmission,
   decideRecovery,
   goalRecoveryKey,
+  isRecoveryText,
   recoveryKey,
   sameModel,
 } from "../plugins/opencode-gpt-rotation/continuation.ts";
@@ -79,10 +81,19 @@ function snapshot(
 
 describe("continuation policy", () => {
   describe("frozen constants", () => {
-    test("exports a fixed non-empty Russian recovery instruction", () => {
-      assert.equal(typeof RECOVERY_TEXT, "string");
-      assert.ok(RECOVERY_TEXT.length > 0);
-      assert.match(RECOVERY_TEXT, /[А-Яа-яЁё]/);
+    test("exports the English recovery instruction as the default", () => {
+      assert.equal(
+        RECOVERY_TEXT,
+        "Continue the unfinished response within the scope of the original request. Do not repeat actions already completed.",
+      );
+      assert.ok(!/[А-Яа-яЁё]/.test(RECOVERY_TEXT));
+    });
+
+    test("exports the original Russian recovery instruction unchanged", () => {
+      assert.equal(
+        RECOVERY_TEXT_RU,
+        "Продолжи незавершённый ответ в рамках исходного запроса. Не повторяй уже выполненные действия.",
+      );
     });
 
     test("exports the 5000ms recovery timeout", () => {
@@ -91,6 +102,35 @@ describe("continuation policy", () => {
 
     test("exports the 500ms goal settle window", () => {
       assert.equal(GOAL_SETTLE_MS, 500);
+    });
+  });
+
+  describe("isRecoveryText", () => {
+    test("accepts both exact recovery instructions", () => {
+      assert.equal(isRecoveryText(RECOVERY_TEXT), true);
+      assert.equal(isRecoveryText(RECOVERY_TEXT_RU), true);
+    });
+
+    test("rejects near matches and non-exact values", () => {
+      const near = [
+        ` ${RECOVERY_TEXT}`,
+        `${RECOVERY_TEXT} `,
+        `${RECOVERY_TEXT}.`,
+        RECOVERY_TEXT.slice(0, -1),
+        RECOVERY_TEXT.toLowerCase(),
+        RECOVERY_TEXT.toUpperCase(),
+        `x${RECOVERY_TEXT}`,
+        `${RECOVERY_TEXT}${RECOVERY_TEXT_RU}`,
+        `${RECOVERY_TEXT_RU} `,
+        "Продолжи незавершённый ответ.",
+        "",
+      ];
+      for (const value of near) {
+        assert.equal(isRecoveryText(value), false, JSON.stringify(value));
+      }
+      for (const value of [null, undefined, 1, true, {}, [], ["ru"]]) {
+        assert.equal(isRecoveryText(value), false, JSON.stringify(value));
+      }
     });
   });
 
@@ -281,6 +321,34 @@ describe("continuation policy", () => {
         () => buildRecoveryAdmission({} as never),
         TypeError,
       );
+      assert.throws(
+        () => buildRecoveryAdmission({} as never, "ru"),
+        TypeError,
+      );
+    });
+
+    test("uses the requested language for the text while identity stays stable", () => {
+      const c = candidate();
+      const english = buildRecoveryAdmission(c, "en");
+      const russian = buildRecoveryAdmission(c, "ru");
+      assert.equal(english.text, RECOVERY_TEXT);
+      assert.equal(russian.text, RECOVERY_TEXT_RU);
+      assert.deepEqual(russian, { ...english, text: RECOVERY_TEXT_RU });
+      assert.equal(russian.id, `msg_${recoveryKey(c)}`);
+      assert.deepEqual(russian.metadata, { openaiOAuthRecovery: 1 });
+      assert.equal(russian.delivery, "queue");
+      assert.equal(russian.sessionID, "ses-1");
+    });
+
+    test("falls back to English for an unrecognised language without changing identity", () => {
+      const c = candidate();
+      const base = buildRecoveryAdmission(c);
+      for (const language of ["de", "EN", "", null, 1, {}]) {
+        const admission = buildRecoveryAdmission(c, language as never);
+        assert.equal(admission.text, RECOVERY_TEXT, JSON.stringify(language));
+        assert.deepEqual(admission, base, JSON.stringify(language));
+      }
+      assert.deepEqual(buildRecoveryAdmission(c, undefined), base);
     });
   });
 

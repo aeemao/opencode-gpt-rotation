@@ -266,6 +266,9 @@ const DASHBOARD_ERRORS_KEY = Symbol.for(
 const DASHBOARD_NUMBERS_KEY = Symbol.for(
   "opencode-gpt-rotation.test.dashboard-numbers",
 );
+const DASHBOARD_PREFS_KEY = Symbol.for(
+  "opencode-gpt-rotation.test.dashboard-preferences",
+);
 
 const ADAPTER_PLUGIN_SOURCE = `
 const generic = new Proxy(function () {}, {
@@ -311,9 +314,43 @@ function errors() {
   const list = globalThis[ERRORS_KEY];
   return Array.isArray(list) ? list : [];
 }
+// Canonical preference state of this fixture. A dashboard-enabled plugin reads
+// it once at start; without the two methods the control treats preferences as
+// unavailable and fails closed, suppressing every automatic rotation.
+const PREFS_KEY = Symbol.for("opencode-gpt-rotation.test.dashboard-preferences");
+const DEFAULT_PREFERENCES = Object.freeze({
+  language: "en",
+  automaticTraversal: true,
+});
+function canonicalPreferences(value) {
+  const source = value !== null && typeof value === "object" ? value : {};
+  return {
+    language: source.language === "ru" ? "ru" : "en",
+    automaticTraversal: source.automaticTraversal !== false,
+  };
+}
+function mergePreferencePatch(current, patch) {
+  const source = patch !== null && typeof patch === "object" ? patch : {};
+  return {
+    language:
+      source.language === "ru"
+        ? "ru"
+        : source.language === "en"
+          ? "en"
+          : current.language,
+    automaticTraversal:
+      typeof source.automaticTraversal === "boolean"
+        ? source.automaticTraversal
+        : current.automaticTraversal,
+  };
+}
 function makeUsage() {
   let attempts = 0;
   let handles = 0;
+  const override = globalThis[PREFS_KEY];
+  let preferences = canonicalPreferences(
+    override === undefined ? DEFAULT_PREFERENCES : override,
+  );
   return {
     inventory() {},
     profileNumbers(ids) {
@@ -336,6 +373,17 @@ function makeUsage() {
     },
     updateError(handle, entry) {
       errors().push({ kind: "update", handle, entry });
+    },
+    async getPreferences() {
+      return canonicalPreferences(preferences);
+    },
+    async updatePreferences(patch) {
+      // One-field patch merged over the current value. A malformed patch leaves
+      // it unchanged; the control validates the canonical result again.
+      preferences = canonicalPreferences(
+        mergePreferencePatch(preferences, patch),
+      );
+      return canonicalPreferences(preferences);
     },
     async flush() {},
   };
@@ -451,6 +499,18 @@ type CapturedHost = {
     revision: string;
     resume: boolean;
   }): Promise<{ outcome: string; recovery: string }>;
+  /**
+   * Optional preference and traversal actions of the same host contract. They
+   * are declared optional because an older adapter omits them; a test that
+   * exercises one must check `typeof` first so missing wiring is reported by
+   * name rather than as a `TypeError`.
+   */
+  getPreferences?(): Promise<unknown>;
+  updatePreferences?(patch: unknown): Promise<unknown>;
+  next?(request: {
+    revision: string;
+    resume: boolean;
+  }): Promise<{ outcome: string; recovery: string }>;
 };
 
 type CapturedDashboard = {
@@ -546,6 +606,10 @@ type AdapterEnvOptions = {
    */
   connectionStatus?: Record<string, string> | undefined;
   sessionMock?: ((sessionID: string) => AdapterSessionMock | undefined) | undefined;
+  /** Initial stored preferences of this fixture, read once at plugin setup. */
+  preferences?:
+    | { language?: "en" | "ru"; automaticTraversal?: boolean }
+    | undefined;
 };
 
 function createAdapterEnv(options: AdapterEnvOptions) {
@@ -725,6 +789,10 @@ async function withAdapter<T>(
     Reflect.set(globalThis, DASHBOARD_NUMBERS_KEY, (ids: readonly string[]) =>
       ids.map((_id, index) => index + 1),
     );
+    Reflect.set(globalThis, DASHBOARD_PREFS_KEY, {
+      language: options.preferences?.language ?? "en",
+      automaticTraversal: options.preferences?.automaticTraversal ?? true,
+    });
 
     const env = createAdapterEnv(options);
     const mod = await loadAdapterForDashboard();
@@ -1526,6 +1594,228 @@ describe("adapter switch-and-resume binding", () => {
           assert.equal(prompt.text, RECOVERY_TEXT);
           assert.deepEqual(prompt.metadata, { openaiOAuthRecovery: 1 });
           assert.equal(prompt.delivery, "queue");
+        },
+      );
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Manual traversal with automatic traversal switched off.
+//
+// The stored preference is read once at setup. With `automaticTraversal:false`
+// a qualifying failure must capture exactly one interruption for the dashboard
+// and activate nothing; only the explicit host actions may switch.
+// ---------------------------------------------------------------------------
+
+describe("adapter manual traversal with preferences off", () => {
+  const QUOTA_ERROR = {
+    type: "provider.chatgpt-limit",
+    message: "quota exhausted",
+  };
+
+  test(
+    "keeps one recoverable interruption and activates no profile automatically",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter(
+        { preferences: { automaticTraversal: false } },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, "s-off-quota", QUOTA_ERROR);
+          await adapter.settle(100);
+
+          assert.deepEqual(
+            adapter.activated,
+            [],
+            "automatic traversal off must not switch to another profile",
+          );
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the single captured confirmed interruption must stay recoverable",
+          );
+          assert.equal(
+            view.data.active,
+            1,
+            "the failed profile stays active until an explicit action",
+          );
+
+          // A second independent failure makes two candidates: `recoverable`
+          // drops, which proves the first view reported exactly one.
+          await failBoundStep(adapter, "s-off-quota-second", QUOTA_ERROR);
+          await adapter.settle(100);
+          const ambiguous = await captured.host.view();
+          assert.equal(
+            ambiguous.recoverable,
+            false,
+            "two captured interruptions must not be offered as one",
+          );
+          assert.deepEqual(
+            adapter.activated,
+            [],
+            "no automatic activation even with two failures",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "host.next resume:false activates the next eligible profile once and sends nothing",
+    { timeout: 8000 },
+    async () => {
+      await withAdapter(
+        { preferences: { automaticTraversal: false } },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, "s-next-bare", QUOTA_ERROR);
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the bare next needs a displayed interruption",
+          );
+          const next = captured.host.next;
+          assert.ok(
+            typeof next === "function",
+            "index.ts must wire the optional host.next(request) action",
+          );
+
+          const reply = await next.call(captured.host, {
+            revision: view.revision,
+            resume: false,
+          });
+          assert.deepEqual(reply, {
+            outcome: "activated",
+            recovery: "not-requested",
+          });
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "a bare next activates the next eligible profile exactly once",
+          );
+
+          await adapter.settle(600);
+          assert.equal(
+            adapter.prompts.length,
+            0,
+            "a bare next sends no recovery prompt",
+          );
+          assert.equal(
+            adapter.commands.length,
+            0,
+            "a bare next runs no command",
+          );
+
+          const reused = await next.call(captured.host, {
+            revision: view.revision,
+            resume: false,
+          });
+          assert.equal(
+            reused.outcome,
+            "stale",
+            "the revision is single-use",
+          );
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "a consumed revision activates nothing further",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "host.next resume:true schedules the continuation for the unique interruption or reports it unavailable",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-next-resume";
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID ? recoverySessionMock(id) : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the unique interruption must be offered for resume",
+          );
+          const next = captured.host.next;
+          assert.ok(
+            typeof next === "function",
+            "index.ts must wire the optional host.next(request) action",
+          );
+
+          const reply = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+
+          if (reply.outcome === "activated") {
+            assert.equal(
+              reply.recovery,
+              "scheduled",
+              "a verified activation must schedule the captured continuation",
+            );
+            assert.deepEqual(
+              adapter.activated,
+              ["b"],
+              "the recovery hop activates exactly one verified profile",
+            );
+            const prompts = await waitForPrompts(adapter, 1);
+            await adapter.settle(500);
+            assert.equal(
+              adapter.prompts.length,
+              1,
+              "the recovery message is sent exactly once",
+            );
+            const prompt = prompts[0] as Record<string, unknown>;
+            assert.equal(prompt.sessionID, sessionID);
+            assert.equal(prompt.text, RECOVERY_TEXT);
+            assert.deepEqual(prompt.metadata, { openaiOAuthRecovery: 1 });
+          } else {
+            // The contract allows a truthful refusal when no verified
+            // continuation can be produced; then nothing may be activated or
+            // prompted, and the reply may not claim one.
+            assert.equal(
+              reply.outcome,
+              "unavailable",
+              `unexpected next resume outcome ${String(reply.outcome)}`,
+            );
+            assert.equal(reply.recovery, "not-requested");
+            assert.deepEqual(
+              adapter.activated,
+              [],
+              "a refused resume activates nothing",
+            );
+            assert.equal(
+              adapter.prompts.length,
+              0,
+              "a refused resume sends no recovery prompt",
+            );
+          }
+
+          const reused = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(
+            reused.outcome,
+            "stale",
+            "the revision cannot resume twice",
+          );
         },
       );
     },

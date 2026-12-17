@@ -1,6 +1,6 @@
 # opencode-gpt-rotation
 
-OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request fails with an explicit quota error or a confirmed account failure, then continues the interrupted turn in the same session. A private loopback dashboard adds manual switching and live status; an offline HTML page reports usage and failures.
+OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request fails with an explicit quota error or a confirmed account failure, then continues the interrupted turn in the same session. A private loopback dashboard adds manual switching, live status and an EN/RU language switch; offline HTML pages report usage and failures.
 
 - Plugin id: `opencode-gpt-rotation`.
 - Built against OpenCode V2 internal APIs and events. Other versions are unverified.
@@ -53,7 +53,7 @@ The `OpenCodeRotation` data directory is shared by both versions and is not dele
 - **Continuation.** After a verified switch the interrupted work is resumed in the same session: `/goal resume` when the failure paused a goal, otherwise one recovery message inside the same session, admitted only within the opt-in `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window of the failure. Default `5000` ms; the value is capped at `30000` ms, so a larger setting is clamped.
 - **No unsolicited prompt.** The plugin never prompts, opens a dialog or asks for confirmation. A manual Switch in the dashboard switches profile only; it starts no prompt. Switch and resume continues work in exactly two cases: a unique fresh interruption whose Goal is paused for failure, or a deterministic chat — a root session with no fork at the interrupted assistant message.
 - **Persistence is automatic and separate.** On supported systems `rotation.log`, `error-history.json`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
-- **Deliberately absent:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions and exponential backoff.
+- **Deliberately absent:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions, exponential backoff, optional branch pools, guards and fallbacks, and re-enabling automatic traversal from a manual request.
 
 ## Options
 
@@ -87,10 +87,33 @@ The dashboard is opt-in: it exists only when `OPENAI_OAUTH_DASHBOARD` and `OPENA
 - **The link is sensitive.** The link is valid for 60 seconds and only once. Anyone holding it can act on the dashboard while it is valid, so do not copy or share the file. When the link expires or has been used, reopen `dashboard-launch.html` to obtain a fresh one.
 - **Profile capacity.** The dashboard shows all profiles at once; four connected logins are kept, and a fifth valid login replaces the least recently used of the four.
 - **Navigation.** Views are reached from the header navigation.
+- **Language.** The live dashboard opens in English; an EN/RU selector switches it to Russian and back. The choice and the automatic-traversal setting are saved together in a private `preferences.json`, described under [Automatic traversal](#automatic-traversal).
 - **Dark mode.** Appearance follows the operating system's dark-mode setting.
-- **Session lifetime.** An authenticated session is idle for 15 minutes and then ends. The dashboard's own idle clock restarts only when the listener starts, on a successful bootstrap and on an authenticated Switch; read polling does not touch it. After 15 idle minutes the listener closes and the plugin removes `dashboard-launch.html`, so the dashboard is gone rather than suspended. Run a plugin reload (`/reload`) to start a new listener and get a fresh launcher; reopening the old file does nothing once it is gone.
+- **Session lifetime.** An authenticated session is idle for 15 minutes and then ends. The dashboard's own idle clock restarts on a successful bootstrap and on an authenticated Switch, and a visible view that polls successfully renews only the session that polls. Saving a preference or requesting Next does not renew an idle session. The opt-in listener and the private launcher stay up until the plugin is disposed or the server closes, so an abandoned session is resumed by opening `dashboard-launch.html` again — no `/reload` is needed. The four kept logins and the single-use 60-second link are unchanged by this.
 - **Manual switching.** Switch activates another already-connected profile and nothing else — it starts no prompt. Switch and resume activates the profile and continues the interrupted turn, but only for a unique eligible interruption; otherwise it behaves like Switch. The eligibility conditions are the ones in [Behaviour](#behaviour).
 - **Read-only views.** The dashboard shows live status and the log and error views described under [Data and reporting](#data-and-reporting); those views change nothing.
+
+### Control endpoints
+
+The dashboard's writes are two authenticated `POST` requests. Both use the same loopback, bearer-token and origin protections as every other dashboard request, saves never switch a profile, and neither route renews an idle session.
+
+| Request | Body | Effect |
+|---|---|---|
+| `POST /preferences` | exactly one of `{"language":"en"}` / `{"language":"ru"}`, or `{"automaticTraversal":true}` / `{"automaticTraversal":false}` | Saves one preference. Both keys at once, neither key, extra keys and unknown values are rejected. |
+| `POST /next` | exactly `{"revision": string, "resume": boolean}` | Switches to the next eligible working profile; see [Automatic traversal](#automatic-traversal). |
+
+## Automatic traversal
+
+Autonomous rotation on a qualifying failure is governed by the `automaticTraversal` preference, which defaults to `true`. The setting applies without a restart and changes nothing else: triggers, attribution, the fixed 30-minute exclusion and `OPENAI_OAUTH_PATCHES` behave as described under [Behaviour](#behaviour).
+
+- **Storage.** `preferences.json` holds exactly `{"language":"en"|"ru","automaticTraversal":true|false}`, defaulting to `en` and `true` when absent. It is private, like the other state files.
+- **Fail closed.** A missing, malformed, oversized or unsafely permissioned `preferences.json` suppresses autonomous switching and leaves the preference controls unavailable. Read-only views keep working; the file must be repaired or removed.
+- **On (default).** A qualifying quota failure or a confirmed `provider.auth` account failure switches profiles automatically.
+- **Off.** The failure is still logged, but no profile switches on its own. A unique resumable interruption is retained, and manual Switch and Switch and resume stay available: manual switching is never gated by this preference.
+- **Bounded traversal.** With the preference off, `POST /next` with `resume: false` activates the next circular eligible connected OAuth profile, skipping the active profile and anything unavailable, excluded or not selectable. It may report `Profile activated. Quota not verified.` and sends no test prompt.
+- **Resume.** `POST /next` with `resume: true` is accepted only when exactly one unique, unexpired recoverable interruption exists; it switches first and then resumes that turn. Traversal then advances only when the recovered request independently hits a further confirmed quota or account failure — never on a bare attempt — and only while inside the original absolute recovery deadline and the eligible membership frozen at the start. Each profile is tried at most once.
+- **Cancellation.** Verified success, a denial, exhaustion, the deadline, new user input, an unrelated profile, model or epoch, ambiguity, or a change of mode or owner cancels the chain. A `next` request never re-enables automatic mode.
+- **Lineage caveat.** The OpenCode `model.request` event carries no user message id or text, so continuation after an admitted recovery is limited to the single next primary request in the same session, agent and model. Unsupported is only lineage tracking for a goal-resumed request followed across a manual bounded traversal; `/goal resume` behaviour is unchanged and is not removed.
 
 ## Data and reporting
 
@@ -103,7 +126,9 @@ On supported systems, `OpenCodeRotation` lives in the platform state/log locatio
 | `rotation.log` | switches and suppression reasons; rolled to `rotation.log.1` at 256 KB |
 | `error-history.json` | the latest 100 sanitized errors and alerts, bounded and private, separate from `rotation.log` |
 | `usage.json` | per-profile counters: numbers `#N`, requests, errors, tokens. Credential ids are stored as SHA-256 with a local salt |
-| `usage.html` | passive static panel rendered from `usage.json` and the error history: every profile at once and 10 combined log rows per page, no JavaScript and no controls |
+| `usage.html` | passive static panel rendered from `usage.json` and the error history: every profile at once and 10 combined log rows per page, no JavaScript and no controls; English page, with its Russian sibling linked beside it |
+| `usage.ru.html` | Russian translation of `usage.html`: static, scriptless and report-only, a sibling link and never a global control |
+| `preferences.json` | private dashboard preferences: `language` (`en` or `ru`) and `automaticTraversal` (boolean); see [Automatic traversal](#automatic-traversal) |
 | `dashboard-launch.html` | private browser launcher for the opt-in dashboard; holds the one-use 60-second link described under [Dashboard](#dashboard) |
 
 No tokens, email addresses or raw credential ids are written to these files. Profile numbers `#N` are stable across upgrades on supported systems. `dashboard-launch.html` is a live access link, not a report: anyone who can read it can act on the dashboard while the link is valid.
@@ -115,6 +140,10 @@ No tokens, email addresses or raw credential ids are written to these files. Pro
 - When every profile is excluded, automatic rotation stops and waits for an exclusion to expire. A manual switch is available only through the opt-in dashboard.
 - On Windows and where the required POSIX protections are unavailable, no report or statistics files are produced, so `#N` numbering and usage history are unavailable there; rotation itself still works.
 - Statistics are derived from OpenCode events, an estimate rather than OpenAI billing data; some requests land in `unattributed`.
+- Only `language` and `automaticTraversal` are runtime preferences. The recovery window, the exclusion and the environment flags are not dashboard controls.
+- Because `model.request` carries no user message id or text, a recovered turn can only be linked to the single next primary request in the same session, agent and model; lineage tracking for a goal-resumed request followed across a manual bounded traversal is not tracked, while `/goal resume` itself is unchanged and not removed.
+- Invalid, oversized or unsafely permissioned `preferences.json` fails closed: no autonomous switching and no preference controls until the file is repaired or removed.
+- A manual Next does not verify quota; it reports `Profile activated. Quota not verified.` and sends no test prompt.
 - Internal event and API names may change between OpenCode versions.
 
 ## Diagnostics
@@ -138,6 +167,8 @@ Common reasons for seeing no switch:
 - The error was not attributable to a single tracked request, so rotation was suppressed.
 - The error was not `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit` (for example a plain `429` or a timeout).
 - Another rotation was already in progress; concurrent switches are suppressed.
+- `automaticTraversal` is off in `preferences.json`, so the failure was logged without an automatic switch; use Next or a manual switch.
+- `preferences.json` is unreadable, malformed or oversized, which also suppresses autonomous switching.
 - The old `openai-oauth-rotation` plugin is still installed. Remove it and run `/reload`.
 
 Plugin load errors are reported in the OpenCode log; see the root guide for its location.

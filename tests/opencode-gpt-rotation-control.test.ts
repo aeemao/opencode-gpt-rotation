@@ -428,6 +428,7 @@ const OPT_IN = {
 async function withDashboard(
   run: (flow: Flow) => Promise<void>,
   reply?: SwitchReply,
+  makeHost: (calls: Calls) => unknown = (calls) => fakeHost(calls, reply),
 ): Promise<void> {
   await withFlags(OPT_IN, async () => {
     const startDashboard = await loadStartDashboard();
@@ -436,7 +437,7 @@ async function withDashboard(
     const controller = new AbortController();
     let handle: unknown;
     try {
-      handle = await startDashboard(fakeHost(calls, reply), directory, controller.signal);
+      handle = await startDashboard(makeHost(calls), directory, controller.signal);
       const { origin } = readLauncher(directory);
       await run({ directory, origin, calls });
     } finally {
@@ -694,148 +695,435 @@ describe("dashboard control lifecycle", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* idle expiry (mocked timer)                                          */
+/* persistent listener and successful-view renewal                     */
 /* ------------------------------------------------------------------ */
 
-const IDLE_WINDOW_MS = 15 * 60_000;
-
-type MockClock = {
-  advance: (ms: number) => void;
-  fire: () => Promise<void>;
-};
-
 /**
- * Capture the dashboard's own timers without waiting 15 real minutes.
- * Only the callbacks the controller registered are recorded; the real
- * timers are restored before any assertion polls the listener.
+ * Idleness ends a session, never the listener: only plugin disposal or
+ * server close stops the loopback surface and its rotating launcher, so a
+ * launcher reopened after fifteen quiet minutes still yields a session.
+ * A visible, successful `/view` is the only read that renews its own
+ * session; a failed view, a view that completes after expiry and a revoked
+ * session renew nothing. `Date.now` is frozen per case so the fifteen
+ * minute idle window and the sixty second launch TTL advance without
+ * sleeps, while real timers keep the loopback round trips working.
  */
-async function withMockedTimers<T>(run: (clock: MockClock) => Promise<T>): Promise<T> {
-  const realNow = Date.now;
-  const realSetTimeout = globalThis.setTimeout;
-  const realSetInterval = globalThis.setInterval;
-  const realClearTimeout = globalThis.clearTimeout;
-  const realClearInterval = globalThis.clearInterval;
-  let now = realNow();
-  type Entry = {
-    callback: (...args: unknown[]) => void;
-    args: unknown[];
-    active: boolean;
-    repeat: boolean;
-  };
-  const entries = new Map<object, Entry>();
-  const record =
-    (repeat: boolean) =>
-    (callback: unknown, _delay?: unknown, ...args: unknown[]): object => {
-      const handle: Record<string | symbol, unknown> = {
-        ref: () => handle,
-        unref: () => handle,
-        hasRef: () => false,
-        refresh: () => handle,
-        [Symbol.toPrimitive]: () => 0,
-      };
-      entries.set(handle, {
-        callback: callback as (...value: unknown[]) => void,
-        args,
-        active: true,
-        repeat,
-      });
-      return handle;
-    };
-  const clear = (handle: unknown): void => {
-    if (typeof handle === "object" && handle !== null) {
-      const entry = entries.get(handle);
-      if (entry) entry.active = false;
-    }
-  };
-  Date.now = () => now;
-  const globals = globalThis as Record<string, unknown>;
-  globals.setTimeout = record(false);
-  globals.setInterval = record(true);
-  globals.clearTimeout = clear;
-  globals.clearInterval = clear;
-  try {
-    return await run({
-      advance(ms: number): void {
-        now += ms;
-      },
-      async fire(): Promise<void> {
-        for (const entry of [...entries.values()]) {
-          if (!entry.active) continue;
-          if (!entry.repeat) entry.active = false;
-          try {
-            entry.callback(...entry.args);
-          } catch {
-            /* a timer callback must not mask the assertion */
-          }
-        }
-        await new Promise((resolve) => realSetTimeout(resolve, 25));
-      },
-    });
-  } finally {
-    Date.now = realNow;
-    globals.setTimeout = realSetTimeout;
-    globals.setInterval = realSetInterval;
-    globals.clearTimeout = realClearTimeout;
-    globals.clearInterval = realClearInterval;
-  }
+const IDLE_WINDOW_MS = 15 * 60_000;
+const RENEWAL_SPAN_MS = 30 * 60_000;
+
+type Deferred = Readonly<{ promise: Promise<void>; resolve: () => void }>;
+
+/** One externally resolved signal, used to hold a host view open. */
+function deferred(): Deferred {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
-describe("dashboard control idle expiry", () => {
+/** A host whose `/view` is scripted; its switch still records activation. */
+function hostWithView(
+  calls: Calls,
+  view: () => Promise<unknown>,
+): { view: () => Promise<unknown>; switch: (request: unknown) => Promise<SwitchReply> } {
+  return {
+    async view() {
+      calls.view += 1;
+      return view();
+    },
+    async switch(request: unknown) {
+      calls.switch.push(request);
+      return { outcome: "activated", recovery: "scheduled" };
+    },
+  };
+}
+
+type VanishingCall = Readonly<{
+  response: Promise<{ status?: number; error?: Error }>;
+  disconnected: Promise<void>;
+  disconnect: () => void;
+}>;
+
+/**
+ * Open an authenticated `POST /view` and keep its socket, so the caller can
+ * vanish while the host is still working. `response` settles with the server's
+ * status when a reply arrives and with the transport error when none can.
+ */
+function openVanishingView(origin: string, token: string): VanishingCall {
+  const url = new URL("/view", origin);
+  const payload = Buffer.from("{}", "utf8");
+  let request!: http.ClientRequest;
+  let markDisconnected: () => void = () => {};
+  const disconnected = new Promise<void>((resolve) => {
+    markDisconnected = resolve;
+  });
+  const response = new Promise<{ status?: number; error?: Error }>((resolve) => {
+    request = http.request(
+      {
+        host: url.hostname,
+        port: Number(url.port),
+        path: url.pathname,
+        method: "POST",
+        headers: {
+          ...trustedHeaders(origin),
+          Authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "Content-Length": String(payload.length),
+        },
+        agent: false,
+        timeout: 3_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0 }));
+        res.on("error", (error: Error) => resolve({ error }));
+      },
+    );
+    request.on("timeout", () =>
+      request.destroy(new Error("vanishing view timed out")),
+    );
+    request.on("error", (error: Error) => resolve({ error }));
+    request.on("close", () => {
+      markDisconnected();
+      resolve({ error: new Error("the caller's socket closed") });
+    });
+    request.end(payload);
+  });
+  return {
+    response,
+    disconnected,
+    disconnect(): void {
+      request.destroy();
+    },
+  };
+}
+
+describe("dashboard control persistence and renewal", () => {
   test(
-    "stops listening after fifteen idle minutes",
+    "keeps listening with a usable rotating launcher after fifteen idle minutes",
     { skip: CONTROL_PENDING },
     async () => {
-      await withFlags(OPT_IN, async () => {
-        const startDashboard = await loadStartDashboard();
-        const directory = mkdtempSync(join(tmpdir(), "gpt-rotation-control-"));
-        const controller = new AbortController();
-        let handle: unknown;
-        let origin = "";
-        try {
-          await withMockedTimers(async (clock) => {
-            handle = await startDashboard(
-              fakeHost(newCalls()),
-              directory,
-              controller.signal,
-            );
-            origin = readLauncher(directory).origin;
-            const shell = await send(origin, { method: "GET", path: "/" });
-            assert.equal(
-              shell.status,
-              200,
-              "the dashboard must serve before it idles out",
-            );
-            clock.advance(IDLE_WINDOW_MS + 1);
-            await clock.fire();
+      await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
+        assert.equal(
+          (await send(origin, { method: "GET", path: "/" })).status,
+          200,
+          "the shell must be served before the idle window",
+        );
+        const stale = readLauncher(directory);
+        assert.equal(stale.mode, 0o600, "the launcher must stay owner-only");
+
+        clock.advance(IDLE_WINDOW_MS + 1);
+
+        assert.equal(
+          (await send(origin, { method: "GET", path: "/" })).status,
+          200,
+          "fifteen idle minutes must not close the listener",
+        );
+        assert.equal(
+          existsSync(join(directory, LAUNCHER)),
+          true,
+          "the launcher must survive idleness",
+        );
+
+        const refused = await attemptBootstrap(origin, stale.launchToken);
+        assert.equal(
+          refused.status,
+          403,
+          "the capability on disk must be stale after fifteen minutes",
+        );
+        const rotated = await waitForNewLauncher(directory, stale.launchToken);
+        assert.notEqual(
+          rotated.launchToken,
+          stale.launchToken,
+          "the stale capability must be replaced",
+        );
+
+        const fresh = await openSession(directory);
+        await assertSessionStatus(
+          origin,
+          "the session opened from the rotated launcher",
+          fresh.token,
+          200,
+        );
+      });
+    },
+  );
+
+  test(
+    "serves a fresh session after an abandoned session expires",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
+        const abandoned = await openSession(directory);
+        clock.advance(IDLE_WINDOW_MS + 1);
+
+        await assertSessionStatus(
+          origin,
+          "the abandoned session",
+          abandoned.token,
+          403,
+        );
+        assert.equal(
+          (await send(origin, { method: "GET", path: "/" })).status,
+          200,
+          "an expired session must not take the listener with it",
+        );
+
+        const staleLaunch = readLauncher(directory).launchToken;
+        assert.equal(
+          (await attemptBootstrap(origin, staleLaunch)).status,
+          403,
+          "the on-disk capability must expire with its session",
+        );
+        await waitForNewLauncher(directory, staleLaunch);
+
+        const fresh = await openSession(directory);
+        await assertSessionStatus(origin, "the fresh session", fresh.token, 200);
+        await assertSessionStatus(
+          origin,
+          "the abandoned session after reopening",
+          abandoned.token,
+          403,
+        );
+      });
+    },
+  );
+
+  test(
+    "renews a visible session across thirty minutes of successful views",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
+        const session = await openSession(directory);
+
+        clock.advance(14 * 60_000);
+        await assertSessionStatus(
+          origin,
+          "the session after fourteen minutes",
+          session.token,
+          200,
+        );
+        clock.advance(14 * 60_000);
+        await assertSessionStatus(
+          origin,
+          "the session after twenty-eight minutes",
+          session.token,
+          200,
+        );
+        clock.advance(RENEWAL_SPAN_MS - 28 * 60_000);
+        await assertSessionStatus(
+          origin,
+          "the session at thirty minutes",
+          session.token,
+          200,
+        );
+
+        clock.advance(IDLE_WINDOW_MS + 1);
+        await assertSessionStatus(
+          origin,
+          "the session after a full idle window without a view",
+          session.token,
+          403,
+        );
+      });
+    },
+  );
+
+  test(
+    "does not renew a session when the view fails",
+    { skip: CONTROL_PENDING },
+    async () => {
+      let remainingFailures = 1;
+      const failing = (calls: Calls) =>
+        hostWithView(calls, async () => {
+          if (remainingFailures > 0) {
+            remainingFailures -= 1;
+            throw new Error("host view failed");
+          }
+          return VIEW_PAYLOAD;
+        });
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const session = await openSession(directory);
+
+          clock.advance(IDLE_WINDOW_MS - 1);
+          assert.equal(
+            await viewStatus(origin, session.token),
+            503,
+            "a failed host view must answer 503",
+          );
+          assert.equal(calls.view, 1, "the failing view must reach the host");
+
+          clock.advance(2_000);
+          await assertSessionStatus(
+            origin,
+            "the session after a failed view",
+            session.token,
+            403,
+          );
+        },
+        failing,
+      );
+    },
+  );
+
+  test(
+    "does not renew a view that completes after the session expires",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const entered = deferred();
+      const release = deferred();
+      const slow = (calls: Calls) =>
+        hostWithView(calls, async () => {
+          entered.resolve();
+          await release.promise;
+          return VIEW_PAYLOAD;
+        });
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const session = await openSession(directory);
+          const pending = send(origin, {
+            method: "POST",
+            path: "/view",
+            headers: {
+              ...trustedHeaders(origin),
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: "{}",
           });
 
-          let reachable = true;
-          for (let attempt = 0; attempt < 40 && reachable; attempt += 1) {
-            reachable =
-              (await sendSafely(origin, { method: "GET", path: "/" })).status !==
-              undefined;
-            if (reachable) {
-              await new Promise((resolve) => setTimeout(resolve, 50));
-            }
-          }
+          await entered.promise;
+          clock.advance(IDLE_WINDOW_MS + 1);
+          release.resolve();
+
           assert.equal(
-            reachable,
-            false,
-            "the control surface must stop listening after fifteen idle minutes",
+            (await pending).status,
+            403,
+            "a view that completes after expiry must be refused",
           );
-        } finally {
-          try {
-            const close = (handle as { close?: unknown } | undefined)?.close;
-            if (typeof close === "function") {
-              await (close as () => Promise<void>).call(handle);
-            }
-          } catch {
-            /* cleanup must never mask the assertion */
-          }
-          controller.abort();
-          rmSync(directory, { recursive: true, force: true });
-        }
-      });
+          assert.equal(calls.view, 1, "the late view must reach the host");
+          await assertSessionStatus(
+            origin,
+            "the expired session after a late view",
+            session.token,
+            403,
+          );
+        },
+        slow,
+      );
+    },
+  );
+
+  test(
+    "does not renew a view whose caller disconnects while the host is awaited",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const entered = deferred();
+      const release = deferred();
+      const slow = (calls: Calls) =>
+        hostWithView(calls, async () => {
+          entered.resolve();
+          await release.promise;
+          return VIEW_PAYLOAD;
+        });
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const session = await openSession(directory);
+
+          /* One second short of the idle window: the session is still live. */
+          clock.advance(IDLE_WINDOW_MS - 1_000);
+          const caller = openVanishingView(origin, session.token);
+          await entered.promise;
+
+          caller.disconnect();
+          await caller.disconnected;
+          /* A closed caller reaches the server through the socket, not a reply. */
+          await yieldToServer(8);
+
+          release.resolve();
+          await caller.response;
+          /* Let the handler finish its post-await work before time moves on. */
+          await yieldToServer(3);
+
+          clock.advance(1_001);
+          /*
+           * The view was never delivered, so it renewed nothing: the session
+           * keeps the expiry it had and dies one millisecond past the window.
+           */
+          await assertSessionStatus(
+            origin,
+            "the session whose only view lost its caller",
+            session.token,
+            403,
+          );
+          assert.equal(
+            calls.view,
+            1,
+            "the doomed view must still reach the host before the disconnect",
+          );
+        },
+        slow,
+      );
+    },
+  );
+
+  test(
+    "denies a view whose session is revoked while the host is awaited",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const entered = deferred();
+      const release = deferred();
+      const slow = (calls: Calls) =>
+        hostWithView(calls, async () => {
+          entered.resolve();
+          await release.promise;
+          return VIEW_PAYLOAD;
+        });
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const first = await openSession(directory);
+          const second = await openSession(directory);
+          const third = await openSession(directory);
+          const fourth = await openSession(directory);
+          const pending = send(origin, {
+            method: "POST",
+            path: "/view",
+            headers: {
+              ...trustedHeaders(origin),
+              Authorization: `Bearer ${first.token}`,
+            },
+            body: "{}",
+          });
+
+          await entered.promise;
+          /*
+           * Frozen time ties all four `lastSeen` values, so the fifth exchange
+           * replaces the earliest inserted session: exactly the one whose view
+           * is waiting on the host.
+           */
+          const fifth = await openSession(directory);
+          release.resolve();
+
+          assert.equal(
+            (await pending).status,
+            403,
+            "a view revoked during the host await must be refused",
+          );
+          assert.equal(calls.view, 1, "the revoked view must reach the host");
+          await assertSessionStatus(origin, "the revoked session", first.token, 403);
+          await assertSessionStatus(origin, "the second session", second.token, 200);
+          await assertSessionStatus(origin, "the third session", third.token, 200);
+          await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
+          await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
+        },
+        slow,
+      );
     },
   );
 });
@@ -1822,8 +2110,11 @@ describe("policy.activateManual", () => {
  * replace the session with the minimum `lastSeen`, an exact `lastSeen` tie must
  * go to the earliest inserted session, and only a successful exchange may
  * displace a session: an invalid, expired, replayed or malformed launch is
- * refused and leaves every live session intact. Only `/switch` renews a
- * session, so `/view` can probe a token without changing the replacement order.
+ * refused and leaves every live session intact. A successful `/view` and a
+ * successful `/switch` both renew only the session that made the request; a
+ * failed view, a refused request or a launch exchange renews nothing. Probes
+ * therefore change the replacement order, and each case polls in the order
+ * that keeps the intended victim oldest.
  *
  * `Date.now` is replaced for the duration of a case, so the 60 second launch
  * TTL and the 15 minute idle window are exercised with controlled timestamps
@@ -1840,17 +2131,21 @@ type FakeClock = Readonly<{ advance: (ms: number) => void }>;
 async function withDashboardAt(
   start: number,
   run: (flow: Flow, clock: FakeClock) => Promise<void>,
+  makeHost?: (calls: Calls) => unknown,
 ): Promise<void> {
   const realNow = Date.now;
   let current = start;
   Date.now = () => current;
   try {
-    await withDashboard((flow) =>
-      run(flow, {
-        advance(ms: number): void {
-          current += ms;
-        },
-      }),
+    await withDashboard(
+      (flow) =>
+        run(flow, {
+          advance(ms: number): void {
+            current += ms;
+          },
+        }),
+      undefined,
+      makeHost,
     );
   } finally {
     Date.now = realNow;
@@ -1867,7 +2162,7 @@ async function openSession(directory: string): Promise<ControlSession> {
   return { token, spentLaunch: launchToken };
 }
 
-/** `/view` is a read: it never renews, so a probe keeps the order unchanged. */
+/** A successful `/view` renews the probed session; a refusal renews nothing. */
 async function viewStatus(origin: string, token: string): Promise<number> {
   const response = await send(origin, {
     method: "POST",
@@ -1913,7 +2208,7 @@ async function assertSessionStatus(
   );
 }
 
-/** A refused exchange must leave every live session served. */
+/** A refused exchange must leave every live session served; each 200 renews. */
 async function assertEverySessionServed(
   origin: string,
   sessions: readonly ControlSession[],
@@ -1936,11 +2231,11 @@ type HeldPost = Readonly<{
 }>;
 
 /**
- * Open an authenticated `POST` and hold its body back. The server reads and
- * authenticates the headers, then waits for the rest, so the completion window
- * is explicit. `deniedBeforeBody()` reports whether a response arrived while the
- * body was still held, which lets a case prove that the request really was
- * authenticated before its body was completed instead of assuming it.
+ * Open an authenticated `POST` whose body is only partly written. The server
+ * waits for the remaining body before it authenticates the request, so the
+ * completion window is explicit. `deniedBeforeBody()` reports whether a
+ * response arrived while the body was still held, which lets a case prove that
+ * the eventual refusal followed the completed body instead of arriving early.
  */
 function holdProtectedPost(
   origin: string,
@@ -2025,8 +2320,11 @@ describe("dashboard control session capacity", () => {
         const third = await openSession(directory);
         clock.advance(STEP_MS);
         const fourth = await openSession(directory);
-        await assertSessionStatus(origin, "the first session", first.token, 200);
 
+        /*
+         * No probe before the fifth exchange: a successful `/view` renews, so
+         * checking the first session now would lift it above the real victim.
+         */
         clock.advance(STEP_MS);
         const fifth = await openSession(directory);
 
@@ -2308,9 +2606,10 @@ describe("dashboard control session capacity", () => {
         const fourth = await openSession(directory);
 
         /*
-         * Tied frozen time: the renewing switch cannot lift `first` above its
-         * peers, so `first` stays the earliest inserted session and is exactly
-         * the one the next exchange replaces while its requests are in flight.
+         * Tied frozen time: neither held request has been authenticated yet, so
+         * neither can renew, and `first` stays the earliest inserted session —
+         * exactly the one the next exchange replaces while its requests are
+         * still in flight.
          */
         const switchBody = jsonBody({ target: 3, revision: "r1", resume: false });
         const heldSwitch = holdProtectedPost(origin, "/switch", first.token, switchBody, 8);
@@ -2331,12 +2630,12 @@ describe("dashboard control session capacity", () => {
         assert.equal(
           heldSwitch.deniedBeforeBody(),
           false,
-          "the held switch must be authenticated before its body is completed",
+          "the held switch must not be refused before its body completes",
         );
         assert.equal(
           heldView.deniedBeforeBody(),
           false,
-          "the held view must be authenticated before its body is completed",
+          "the held view must not be refused before its body completes",
         );
         assert.equal(
           switchReply.status,
@@ -2386,6 +2685,1361 @@ describe("dashboard control session capacity", () => {
         );
         await assertEverySessionServed(origin, live, "a launch at the sixty second boundary");
         assert.deepEqual(calls.switch, [], "an expired launch must never switch");
+      });
+    },
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* optional host preferences and next dispatch                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Three optional host methods sit behind the same authenticated surface:
+ * `getPreferences()` decorates `/view` without changing its body,
+ * `updatePreferences(patch)` backs `/preferences`, and `next(request)` backs
+ * `/next`. Each is optional and asynchronous. A missing, throwing or malformed
+ * answer fails closed; a refused, stale or expired-body request mutates
+ * nothing; `/preferences` and `/next` renew no session; and `/switch` keeps
+ * exactly its old request and reply shape.
+ */
+type RichCalls = Calls & {
+  getPreferences?: number;
+  updatePreferences?: unknown[];
+  next?: unknown[];
+};
+
+function richCalls(calls: Calls): Required<RichCalls> {
+  const rich = calls as RichCalls;
+  rich.getPreferences ??= 0;
+  rich.updatePreferences ??= [];
+  rich.next ??= [];
+  return rich as Required<RichCalls>;
+}
+
+type OptionalHostMethods = Readonly<{
+  getPreferences?: () => Promise<unknown>;
+  updatePreferences?: (patch: unknown) => Promise<unknown>;
+  next?: (request: unknown) => Promise<unknown>;
+}>;
+
+/** The usual fake view and switch, plus only the optional methods supplied. */
+function optionalHost(
+  calls: Calls,
+  methods: OptionalHostMethods = {},
+): unknown {
+  const rich = richCalls(calls);
+  const host: Record<string, unknown> = {
+    async view() {
+      rich.view += 1;
+      return VIEW_PAYLOAD;
+    },
+    async switch(request: unknown) {
+      rich.switch.push(request);
+      return { outcome: "activated", recovery: "scheduled" };
+    },
+  };
+  const getPreferences = methods.getPreferences;
+  if (getPreferences !== undefined) {
+    host.getPreferences = async () => {
+      rich.getPreferences += 1;
+      return getPreferences();
+    };
+  }
+  const updatePreferences = methods.updatePreferences;
+  if (updatePreferences !== undefined) {
+    host.updatePreferences = async (patch: unknown) => {
+      rich.updatePreferences.push(patch);
+      return updatePreferences(patch);
+    };
+  }
+  const next = methods.next;
+  if (next !== undefined) {
+    host.next = async (request: unknown) => {
+      rich.next.push(request);
+      return next(request);
+    };
+  }
+  return host;
+}
+
+const HOST_PREFERENCES: Readonly<Record<string, unknown>> = Object.freeze({
+  language: "ru",
+  automaticTraversal: false,
+});
+
+function patchPreferences(
+  current: Readonly<Record<string, unknown>>,
+  patch: unknown,
+): Record<string, unknown> {
+  return { ...current, ...(patch as Record<string, unknown>) };
+}
+
+/** One authenticated POST with the exact loopback Origin and Host. */
+function postRoute(
+  origin: string,
+  path: string,
+  token: string,
+  body: string,
+  headers: Record<string, string | number> = {},
+): Promise<RawResponse> {
+  return send(origin, {
+    method: "POST",
+    path,
+    headers: {
+      ...trustedHeaders(origin),
+      Authorization: `Bearer ${token}`,
+      ...headers,
+    },
+    body,
+  });
+}
+
+function assertNoPreferenceHeaders(
+  response: RawResponse,
+  label: string,
+): void {
+  assert.equal(
+    response.headers["x-rotation-language"],
+    undefined,
+    `${label} must omit X-Rotation-Language`,
+  );
+  assert.equal(
+    response.headers["x-rotation-automatic-traversal"],
+    undefined,
+    `${label} must omit X-Rotation-Automatic-Traversal`,
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* view preference headers                                             */
+/* ------------------------------------------------------------------ */
+
+describe("view preference headers", () => {
+  test(
+    "pairs the unchanged view with the exact language and traversal headers",
+    { skip: CONTROL_PENDING },
+    async () => {
+      let current: unknown = HOST_PREFERENCES;
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+
+          const first = await postRoute(origin, "/view", session.token, "{}");
+          assert.equal(first.status, 200);
+          assert.deepEqual(
+            JSON.parse(first.body),
+            VIEW_PAYLOAD,
+            "the view body must stay byte-for-byte the host view",
+          );
+          assert.equal(first.headers["x-rotation-language"], "ru");
+          assert.equal(first.headers["x-rotation-automatic-traversal"], "0");
+
+          current = { language: "en", automaticTraversal: true };
+          const second = await postRoute(origin, "/view", session.token, "{}");
+          assert.equal(second.status, 200);
+          assert.deepEqual(JSON.parse(second.body), VIEW_PAYLOAD);
+          assert.equal(second.headers["x-rotation-language"], "en");
+          assert.equal(second.headers["x-rotation-automatic-traversal"], "1");
+
+          assert.equal(rich.getPreferences, 2, "each view reads preferences once");
+          assert.equal(rich.view, 2);
+          assert.deepEqual(rich.switch, [], "reading preferences must not switch");
+        },
+        (calls) => optionalHost(calls, { getPreferences: async () => current }),
+      );
+    },
+  );
+
+  test(
+    "omits both headers when the host has no preference reader",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(origin, "/view", session.token, "{}");
+          assert.equal(response.status, 200);
+          assert.deepEqual(JSON.parse(response.body), VIEW_PAYLOAD);
+          assertNoPreferenceHeaders(response, "a host without getPreferences");
+          assert.equal(rich.getPreferences, 0);
+        },
+        (calls) => optionalHost(calls),
+      );
+    },
+  );
+
+  test(
+    "omits both headers when the preference read is invalid or throws",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const replies: readonly (unknown | Error)[] = [
+        undefined,
+        null,
+        "en",
+        [],
+        { language: "fr", automaticTraversal: true },
+        { language: "en" },
+        { language: "en", automaticTraversal: "1" },
+        { language: "en", automaticTraversal: 1 },
+        { language: "en", automaticTraversal: true, extra: true },
+        new Error("preferences unavailable"),
+      ];
+      let index = 0;
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const reply of replies) {
+            const response = await postRoute(origin, "/view", session.token, "{}");
+            assert.equal(
+              response.status,
+              200,
+              `view with ${String(reply)} must still succeed`,
+            );
+            assert.deepEqual(
+              JSON.parse(response.body),
+              VIEW_PAYLOAD,
+              "an unusable preference must not change the view",
+            );
+            assertNoPreferenceHeaders(
+              response,
+              `an invalid preference (${String(reply)})`,
+            );
+          }
+          assert.equal(rich.getPreferences, replies.length);
+          assert.equal(rich.view, replies.length);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            getPreferences: async () => {
+              const reply = replies[index];
+              index += 1;
+              if (reply instanceof Error) throw reply;
+              return reply;
+            },
+          }),
+      );
+    },
+  );
+
+  test(
+    "refuses a view whose session expires while preferences are read",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const entered = deferred();
+      const release = deferred();
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          clock.advance(IDLE_WINDOW_MS - 1_000);
+          const pending = postRoute(origin, "/view", session.token, "{}");
+          await entered.promise;
+          clock.advance(2_000);
+          release.resolve();
+
+          const response = await pending;
+          assert.equal(
+            response.status,
+            403,
+            "a view that completes after expiry must be refused",
+          );
+          assertNoPreferenceHeaders(response, "an expired view");
+          assert.equal(rich.view, 1, "the doomed view must still reach the host");
+          await assertSessionStatus(
+            origin,
+            "the expired session",
+            session.token,
+            403,
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            getPreferences: async () => {
+              entered.resolve();
+              await release.promise;
+              return HOST_PREFERENCES;
+            },
+          }),
+      );
+    },
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* preferences route                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("preferences route", () => {
+  test(
+    "applies one exact language patch and returns the complete pair",
+    { skip: CONTROL_PENDING },
+    async () => {
+      let current: Record<string, unknown> = { ...HOST_PREFERENCES };
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+          );
+          assert.equal(response.status, 200);
+          assert.deepEqual(JSON.parse(response.body), {
+            language: "en",
+            automaticTraversal: false,
+          });
+          assert.deepEqual(
+            rich.updatePreferences,
+            [{ language: "en" }],
+            "exactly the single-field patch must reach the host",
+          );
+          assert.equal(response.body.includes(session.token), false);
+          assert.equal(rich.getPreferences, 0, "the writer alone serves the patch");
+          assert.equal(rich.view, 0);
+          assert.deepEqual(rich.switch, []);
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => {
+              current = patchPreferences(current, patch);
+              return current;
+            },
+          }),
+      );
+    },
+  );
+
+  test(
+    "applies one exact automaticTraversal patch and returns the complete pair",
+    { skip: CONTROL_PENDING },
+    async () => {
+      let current: Record<string, unknown> = { ...HOST_PREFERENCES };
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ automaticTraversal: true }),
+          );
+          assert.equal(response.status, 200);
+          assert.deepEqual(JSON.parse(response.body), {
+            language: "ru",
+            automaticTraversal: true,
+          });
+          assert.deepEqual(rich.updatePreferences, [{ automaticTraversal: true }]);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => {
+              current = patchPreferences(current, patch);
+              return current;
+            },
+          }),
+      );
+    },
+  );
+
+  test(
+    "rejects every other patch shape without touching the host",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const bodies = [
+            "{}",
+            jsonBody({ language: "en", automaticTraversal: true }),
+            jsonBody({ language: "en", extra: true }),
+            jsonBody({ language: "fr" }),
+            jsonBody({ language: "EN" }),
+            jsonBody({ language: 1 }),
+            jsonBody({ language: null }),
+            jsonBody({ automaticTraversal: "true" }),
+            jsonBody({ automaticTraversal: 1 }),
+            jsonBody({ automaticTraversal: null }),
+            jsonBody({ automatic_traversal: true }),
+            jsonBody({ automaticTraversal: true, language: "en" }),
+            "[]",
+            "null",
+            '"text"',
+            "7",
+            "{",
+          ];
+          for (const body of bodies) {
+            const response = await postRoute(
+              origin,
+              "/preferences",
+              session.token,
+              body,
+            );
+            assert.equal(
+              response.status,
+              400,
+              `patch ${body.slice(0, 80)} must be refused`,
+            );
+          }
+          const wrongType = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+            { "content-type": "text/plain" },
+          );
+          assert.equal(wrongType.status, 400, "a non-JSON body must be refused");
+          assert.deepEqual(
+            rich.updatePreferences,
+            [],
+            "a refused patch must never reach the host",
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => patch,
+          }),
+      );
+    },
+  );
+
+  test(
+    "returns 503 when the host has no preference writer",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+          );
+          assert.equal(response.status, 503);
+          const body = JSON.parse(response.body) as Record<string, unknown>;
+          assert.equal("language" in body, false, "no pair may be fabricated");
+          assert.equal("automaticTraversal" in body, false);
+          assert.deepEqual(rich.updatePreferences, []);
+        },
+        (calls) => optionalHost(calls, { getPreferences: async () => HOST_PREFERENCES }),
+      );
+    },
+  );
+
+  test(
+    "returns 503 when the preference writer is invalid or throws",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const replies: readonly (unknown | Error)[] = [
+        undefined,
+        null,
+        { language: "fr", automaticTraversal: false },
+        { language: "en" },
+        { language: "en", automaticTraversal: "true" },
+        { language: "en", automaticTraversal: true, extra: true },
+        new Error("write failed"),
+      ];
+      let index = 0;
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const reply of replies) {
+            const response = await postRoute(
+              origin,
+              "/preferences",
+              session.token,
+              jsonBody({ language: "en" }),
+            );
+            assert.equal(
+              response.status,
+              503,
+              `writer reply ${String(reply)} must fail closed`,
+            );
+            const body = JSON.parse(response.body) as Record<string, unknown>;
+            assert.equal("language" in body, false);
+            assert.equal("automaticTraversal" in body, false);
+          }
+          assert.equal(rich.updatePreferences.length, replies.length);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async () => {
+              const reply = replies[index];
+              index += 1;
+              if (reply instanceof Error) throw reply;
+              return reply;
+            },
+          }),
+      );
+    },
+  );
+
+  test(
+    "requires the exact Origin and Host",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const port = Number(new URL(origin).port);
+          const attempts: Array<Record<string, string>> = [
+            { Host: new URL(origin).host, Authorization: `Bearer ${session.token}` },
+            ...[
+              `http://localhost:${port}`,
+              `https://127.0.0.1:${port}`,
+              `http://127.0.0.1:${port + 1}`,
+              "null",
+              "https://evil.example",
+            ].map((candidate) => ({
+              Origin: candidate,
+              Host: new URL(origin).host,
+              Authorization: `Bearer ${session.token}`,
+            })),
+            ...[
+              "evil.example",
+              `127.0.0.1:${port + 1}`,
+              `localhost:${port}`,
+              `evil.example:${port}`,
+            ].map((host) => ({
+              Origin: origin,
+              Host: host,
+              Authorization: `Bearer ${session.token}`,
+            })),
+          ];
+          for (const headers of attempts) {
+            const response = await send(origin, {
+              method: "POST",
+              path: "/preferences",
+              headers,
+              body: jsonBody({ language: "en" }),
+            });
+            assert.equal(
+              response.status,
+              403,
+              `headers ${JSON.stringify(headers)} must be refused`,
+            );
+          }
+          assert.deepEqual(rich.updatePreferences, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => patch,
+          }),
+      );
+    },
+  );
+
+  test(
+    "requires a live bearer session",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const { launchToken } = readLauncher(directory);
+          const session = await openSession(directory);
+          const attempts = [
+            { ...trustedHeaders(origin) },
+            { ...trustedHeaders(origin), Authorization: "Bearer" },
+            { ...trustedHeaders(origin), Authorization: "Basic abc" },
+            { ...trustedHeaders(origin), Authorization: `Bearer ${launchToken}` },
+            { ...trustedHeaders(origin), Authorization: `Bearer ${session.token}x` },
+            { ...trustedHeaders(origin), Authorization: `Bearer ${"0".repeat(43)}` },
+          ];
+          for (const headers of attempts) {
+            const response = await send(origin, {
+              method: "POST",
+              path: "/preferences",
+              headers,
+              body: jsonBody({ language: "en" }),
+            });
+            assert.equal(response.status, 403);
+          }
+          assert.deepEqual(
+            rich.updatePreferences,
+            [],
+            "an unauthenticated patch must never reach the host",
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => patch,
+          }),
+      );
+    },
+  );
+
+  test(
+    "does not renew the session or rotate the launcher",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin }, clock) => {
+          const session = await openSession(directory);
+          const before = readLauncher(directory).launchToken;
+          clock.advance(IDLE_WINDOW_MS - 1_000);
+
+          const response = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+          );
+          assert.equal(response.status, 200, "a live session may patch");
+          assert.equal(
+            readLauncher(directory).launchToken,
+            before,
+            "a preference patch must not rotate the launcher",
+          );
+
+          clock.advance(2_000);
+          await assertSessionStatus(
+            origin,
+            "the session after a preference patch",
+            session.token,
+            403,
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) =>
+              patchPreferences(HOST_PREFERENCES, patch),
+          }),
+      );
+    },
+  );
+
+  test(
+    "refuses an expired session before mutating",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          clock.advance(IDLE_WINDOW_MS + 1);
+          const response = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+          );
+          assert.equal(response.status, 403);
+          assert.deepEqual(rich.updatePreferences, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => patch,
+          }),
+      );
+    },
+  );
+
+  test(
+    "refuses a patch whose session expires while the body is held",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const held = holdProtectedPost(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+            7,
+          );
+          await held.flushed;
+          await yieldToServer();
+          clock.advance(IDLE_WINDOW_MS + 1);
+          held.finish();
+
+          const response = await held.response;
+          assert.equal(
+            held.deniedBeforeBody(),
+            false,
+            "the held patch must not be refused before its body completes",
+          );
+          assert.equal(
+            response.status,
+            403,
+            "a patch completed after expiry must be refused",
+          );
+          assert.deepEqual(
+            rich.updatePreferences,
+            [],
+            "an expired body must never mutate preferences",
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            updatePreferences: async (patch) => patch,
+          }),
+      );
+    },
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* next route                                                          */
+/* ------------------------------------------------------------------ */
+
+describe("next route", () => {
+  test(
+    "forwards the exact request and returns each allowed activated recovery",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const bodies = [
+        { revision: "rev-1", resume: false },
+        { revision: "rev-2", resume: true },
+        { revision: "a".repeat(256), resume: false },
+      ];
+      const recoveries = ["not-requested", "scheduled", "ineligible"] as const;
+      let reply: unknown = {
+        outcome: "activated",
+        recovery: "not-requested",
+      };
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const [index, body] of bodies.entries()) {
+            const recovery = recoveries[index];
+            reply = { outcome: "activated", recovery };
+            const response = await postRoute(
+              origin,
+              "/next",
+              session.token,
+              jsonBody(body),
+            );
+            assert.equal(response.status, 200, `recovery ${recovery} must activate`);
+            assert.deepEqual(JSON.parse(response.body), {
+              outcome: "activated",
+              recovery,
+            });
+            assert.deepEqual(
+              rich.next[index],
+              body,
+              "the exact revision and resume must reach the host",
+            );
+          }
+          assert.equal(rich.next.length, bodies.length);
+          assert.equal(rich.getPreferences, 0);
+          assert.equal(rich.view, 0);
+          assert.deepEqual(rich.switch, []);
+          assert.deepEqual(rich.updatePreferences, []);
+        },
+        (calls) => optionalHost(calls, { next: async () => reply }),
+      );
+    },
+  );
+
+  test(
+    "maps no-candidate, stale and failed to a conflict with not-requested",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const outcomes = ["no-candidate", "stale", "failed"] as const;
+      let reply: unknown = { outcome: "no-candidate", recovery: "not-requested" };
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const outcome of outcomes) {
+            reply = { outcome, recovery: "not-requested" };
+            const response = await postRoute(
+              origin,
+              "/next",
+              session.token,
+              jsonBody({ revision: "rev-1", resume: true }),
+            );
+            assert.equal(response.status, 409, `${outcome} must be a conflict`);
+            assert.deepEqual(JSON.parse(response.body), {
+              outcome,
+              recovery: "not-requested",
+            });
+          }
+          assert.equal(rich.next.length, outcomes.length);
+        },
+        (calls) => optionalHost(calls, { next: async () => reply }),
+      );
+    },
+  );
+
+  test(
+    "maps unavailable to 503 with not-requested",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(
+            origin,
+            "/next",
+            session.token,
+            jsonBody({ revision: "rev-1", resume: false }),
+          );
+          assert.equal(response.status, 503);
+          assert.deepEqual(JSON.parse(response.body), {
+            outcome: "unavailable",
+            recovery: "not-requested",
+          });
+          assert.equal(rich.next.length, 1);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "unavailable", recovery: "not-requested" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "rejects every other request shape without dispatching",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const bodies = [
+            "{}",
+            jsonBody({ revision: "rev-1" }),
+            jsonBody({ resume: true }),
+            jsonBody({ revision: "", resume: false }),
+            jsonBody({ revision: "a".repeat(257), resume: false }),
+            jsonBody({ revision: "rev\n1", resume: false }),
+            jsonBody({ revision: "rev\t1", resume: false }),
+            jsonBody({ revision: 7, resume: false }),
+            jsonBody({ revision: "rev-1", resume: "false" }),
+            jsonBody({ revision: "rev-1", resume: 0 }),
+            jsonBody({ revision: "rev-1", resume: 1 }),
+            jsonBody({ revision: "rev-1", resume: false, target: 3 }),
+            jsonBody({ revision: "rev-1", resume: false, language: "en" }),
+            "[]",
+            "null",
+            '"text"',
+            "{",
+          ];
+          for (const body of bodies) {
+            const response = await postRoute(
+              origin,
+              "/next",
+              session.token,
+              body,
+            );
+            assert.equal(
+              response.status,
+              400,
+              `next body ${body.slice(0, 80)} must be refused`,
+            );
+          }
+          assert.deepEqual(
+            rich.next,
+            [],
+            "a refused request must never reach the host",
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "returns 503 unavailable when the host has no next handler",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const response = await postRoute(
+            origin,
+            "/next",
+            session.token,
+            jsonBody({ revision: "rev-1", resume: false }),
+          );
+          assert.equal(response.status, 503);
+          assert.deepEqual(JSON.parse(response.body), {
+            outcome: "unavailable",
+            recovery: "not-requested",
+          });
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) => optionalHost(calls),
+      );
+    },
+  );
+
+  test(
+    "returns 503 when the next reply is invalid or throws",
+    { skip: CONTROL_PENDING },
+    async () => {
+      const replies: readonly (unknown | Error)[] = [
+        undefined,
+        null,
+        { outcome: "activated", recovery: "bogus" },
+        { outcome: "activated" },
+        { outcome: "no-candidate", recovery: "scheduled" },
+        { outcome: "unknown", recovery: "not-requested" },
+        { outcome: "activated", recovery: "scheduled", extra: true },
+        new Error("dispatch failed"),
+      ];
+      let index = 0;
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const reply of replies) {
+            const response = await postRoute(
+              origin,
+              "/next",
+              session.token,
+              jsonBody({ revision: "rev-1", resume: false }),
+            );
+            assert.equal(
+              response.status,
+              503,
+              `next reply ${String(reply)} must fail closed`,
+            );
+            assert.deepEqual(JSON.parse(response.body), {
+              outcome: "unavailable",
+              recovery: "not-requested",
+            });
+          }
+          assert.equal(rich.next.length, replies.length);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => {
+              const reply = replies[index];
+              index += 1;
+              if (reply instanceof Error) throw reply;
+              return reply;
+            },
+          }),
+      );
+    },
+  );
+
+  test(
+    "requires the exact Origin, Host and live session",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const { launchToken } = readLauncher(directory);
+          const session = await openSession(directory);
+          const port = Number(new URL(origin).port);
+          const attempts: Array<Record<string, string>> = [
+            { Host: new URL(origin).host, Authorization: `Bearer ${session.token}` },
+            ...[
+              `http://localhost:${port}`,
+              `http://127.0.0.1:${port + 1}`,
+              "null",
+              "https://evil.example",
+            ].map((candidate) => ({
+              Origin: candidate,
+              Host: new URL(origin).host,
+              Authorization: `Bearer ${session.token}`,
+            })),
+            ...[
+              "evil.example",
+              `127.0.0.1:${port + 1}`,
+              `localhost:${port}`,
+              `evil.example:${port}`,
+            ].map((host) => ({
+              Origin: origin,
+              Host: host,
+              Authorization: `Bearer ${session.token}`,
+            })),
+            { ...trustedHeaders(origin) },
+            { ...trustedHeaders(origin), Authorization: "Bearer" },
+            { ...trustedHeaders(origin), Authorization: "Basic abc" },
+            { ...trustedHeaders(origin), Authorization: `Bearer ${launchToken}` },
+            { ...trustedHeaders(origin), Authorization: `Bearer ${"0".repeat(43)}` },
+          ];
+          for (const headers of attempts) {
+            const response = await send(origin, {
+              method: "POST",
+              path: "/next",
+              headers,
+              body: jsonBody({ revision: "rev-1", resume: false }),
+            });
+            assert.equal(
+              response.status,
+              403,
+              `headers ${JSON.stringify(headers)} must be refused`,
+            );
+          }
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "does not renew the session or rotate the launcher",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin }, clock) => {
+          const session = await openSession(directory);
+          const before = readLauncher(directory).launchToken;
+          clock.advance(IDLE_WINDOW_MS - 1_000);
+
+          const response = await postRoute(
+            origin,
+            "/next",
+            session.token,
+            jsonBody({ revision: "rev-1", resume: false }),
+          );
+          assert.equal(response.status, 200);
+          assert.equal(
+            readLauncher(directory).launchToken,
+            before,
+            "a next dispatch must not rotate the launcher",
+          );
+
+          clock.advance(2_000);
+          await assertSessionStatus(
+            origin,
+            "the session after a next dispatch",
+            session.token,
+            403,
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "refuses an expired session before dispatching",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          clock.advance(IDLE_WINDOW_MS + 1);
+          const response = await postRoute(
+            origin,
+            "/next",
+            session.token,
+            jsonBody({ revision: "rev-1", resume: false }),
+          );
+          assert.equal(response.status, 403);
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "refuses a dispatch whose session expires while the body is held",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }, clock) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const held = holdProtectedPost(
+            origin,
+            "/next",
+            session.token,
+            jsonBody({ revision: "rev-1", resume: true }),
+            9,
+          );
+          await held.flushed;
+          await yieldToServer();
+          clock.advance(IDLE_WINDOW_MS + 1);
+          held.finish();
+
+          const response = await held.response;
+          assert.equal(
+            held.deniedBeforeBody(),
+            false,
+            "the held dispatch must not be refused before its body completes",
+          );
+          assert.equal(
+            response.status,
+            403,
+            "a dispatch completed after expiry must be refused",
+          );
+          assert.deepEqual(
+            rich.next,
+            [],
+            "an expired body must never dispatch",
+          );
+        },
+        (calls) =>
+          optionalHost(calls, {
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* route isolation                                                     */
+/* ------------------------------------------------------------------ */
+
+describe("optional host route isolation", () => {
+  test(
+    "dispatches each route to only its own host method",
+    { skip: CONTROL_PENDING },
+    async () => {
+      let current: Record<string, unknown> = { ...HOST_PREFERENCES };
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+
+          const view = await postRoute(origin, "/view", session.token, "{}");
+          assert.equal(view.status, 200);
+          assert.equal(rich.getPreferences, 1);
+          assert.deepEqual(rich.switch, []);
+          assert.deepEqual(rich.updatePreferences, []);
+          assert.deepEqual(rich.next, []);
+
+          const switchBody = { target: 2, revision: "rev-1", resume: false };
+          const switched = await postRoute(
+            origin,
+            "/switch",
+            session.token,
+            jsonBody(switchBody),
+          );
+          assert.equal(switched.status, 200);
+          assert.deepEqual(rich.switch, [switchBody]);
+          assert.equal(rich.getPreferences, 1, "/switch must not read preferences");
+          assert.deepEqual(rich.updatePreferences, []);
+          assert.deepEqual(rich.next, []);
+
+          const patched = await postRoute(
+            origin,
+            "/preferences",
+            session.token,
+            jsonBody({ language: "en" }),
+          );
+          assert.equal(patched.status, 200);
+          assert.deepEqual(rich.updatePreferences, [{ language: "en" }]);
+          assert.equal(rich.getPreferences, 1);
+          assert.equal(rich.switch.length, 1);
+          assert.deepEqual(rich.next, []);
+
+          const nextBody = { revision: "rev-1", resume: true };
+          const dispatched = await postRoute(
+            origin,
+            "/next",
+            session.token,
+            jsonBody(nextBody),
+          );
+          assert.equal(dispatched.status, 200);
+          assert.deepEqual(rich.next, [nextBody]);
+          assert.equal(rich.getPreferences, 1);
+          assert.equal(rich.switch.length, 1);
+          assert.equal(rich.updatePreferences.length, 1);
+          assert.equal(current.language, "en", "the fake writer applies one patch");
+        },
+        (calls) =>
+          optionalHost(calls, {
+            getPreferences: async () => HOST_PREFERENCES,
+            updatePreferences: async (patch) => {
+              current = patchPreferences(current, patch);
+              return current;
+            },
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "keeps the switch request and reply shape unchanged",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          const body = { target: 1, revision: "rev-1", resume: true };
+          const response = await postRoute(
+            origin,
+            "/switch",
+            session.token,
+            jsonBody(body),
+          );
+          assert.equal(response.status, 200);
+          assert.deepEqual(JSON.parse(response.body), {
+            outcome: "activated",
+            recovery: "scheduled",
+          });
+          assert.deepEqual(
+            Object.keys(JSON.parse(response.body) as Record<string, unknown>).sort(),
+            ["outcome", "recovery"],
+            "the switch reply must carry exactly outcome and recovery",
+          );
+          assert.deepEqual(rich.switch, [body]);
+          assert.equal(
+            response.headers["x-rotation-language"],
+            undefined,
+            "a switch must not be decorated with preferences",
+          );
+          assert.equal(response.headers["x-rotation-automatic-traversal"], undefined);
+          assert.equal(rich.getPreferences, 0);
+          assert.deepEqual(rich.updatePreferences, []);
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            getPreferences: async () => HOST_PREFERENCES,
+            updatePreferences: async (patch) =>
+              patchPreferences(HOST_PREFERENCES, patch),
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "rejects the other routes' bodies on /switch without dispatching",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withDashboardAt(
+        BASE_TIME,
+        async ({ directory, origin, calls }) => {
+          const rich = richCalls(calls);
+          const session = await openSession(directory);
+          for (const body of [
+            { language: "en" },
+            { automaticTraversal: true },
+            { revision: "rev-1", resume: false },
+            { target: 1, revision: "rev-1", resume: false, automaticTraversal: true },
+          ]) {
+            const response = await postRoute(
+              origin,
+              "/switch",
+              session.token,
+              jsonBody(body),
+            );
+            assert.equal(
+              response.status,
+              400,
+              `switch body ${JSON.stringify(body)} must be refused`,
+            );
+          }
+          assert.deepEqual(rich.switch, []);
+          assert.equal(rich.getPreferences, 0);
+          assert.deepEqual(rich.updatePreferences, []);
+          assert.deepEqual(rich.next, []);
+        },
+        (calls) =>
+          optionalHost(calls, {
+            getPreferences: async () => HOST_PREFERENCES,
+            updatePreferences: async (patch) =>
+              patchPreferences(HOST_PREFERENCES, patch),
+            next: async () => ({ outcome: "activated", recovery: "scheduled" }),
+          }),
+      );
+    },
+  );
+
+  test(
+    "rejects a host whose optional methods are not functions",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const base = {
+          async view() {
+            return VIEW_PAYLOAD;
+          },
+          async switch() {
+            return { outcome: "activated", recovery: "scheduled" };
+          },
+        };
+        for (const override of [
+          { getPreferences: 1 },
+          { updatePreferences: "patch" },
+          { next: {} },
+          { onClose: true },
+        ]) {
+          const directory = mkdtempSync(join(tmpdir(), "gpt-rotation-control-"));
+          const controller = new AbortController();
+          try {
+            await assert.rejects(() =>
+              startDashboard(
+                { ...base, ...override },
+                directory,
+                controller.signal,
+              ),
+            );
+            assert.deepEqual(
+              readdirSync(directory),
+              [],
+              "an invalid host must write nothing",
+            );
+          } finally {
+            controller.abort();
+            rmSync(directory, { recursive: true, force: true });
+          }
+        }
       });
     },
   );

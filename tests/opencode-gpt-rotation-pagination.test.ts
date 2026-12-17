@@ -158,7 +158,10 @@ function alertBlock(html: string): string {
 
 describe("renderDashboard profile summary", () => {
   test("renders all eight profiles without pagination", () => {
-    const html = renderDashboard(dashboardData(), EMPTY_OPTIONS);
+    const html = renderDashboard(dashboardData(), {
+      ...EMPTY_OPTIONS,
+      language: "ru",
+    });
     const headings = html.match(/Профиль #(\d+)/g) ?? [];
     assert.deepEqual(
       headings,
@@ -180,7 +183,10 @@ describe("renderDashboard profile summary", () => {
 
   test("keeps every profile beyond eight in one grid", () => {
     const many = Array.from({ length: 12 }, (_, index) => profile(index + 1));
-    const html = renderDashboard(dashboardData(many), EMPTY_OPTIONS);
+    const html = renderDashboard(dashboardData(many), {
+      ...EMPTY_OPTIONS,
+      language: "ru",
+    });
     assert.equal(cardCount(html), many.length, "every profile renders");
     assert.deepEqual(
       html.match(/Профиль #(\d+)/g) ?? [],
@@ -231,6 +237,7 @@ describe("renderDashboard timeline pagination", () => {
     const html = renderDashboard(dashboardData(), {
       history: history(12),
       liveAvailable: false,
+      language: "ru",
     });
     assert.match(html, /id="log-page-2"/, "the fragment target exists");
     assert.match(
@@ -290,6 +297,7 @@ describe("renderDashboard timeline pagination", () => {
     const forward = renderDashboard(dashboardData(), {
       history: [newer, tiedA, tiedB],
       liveAvailable: false,
+      language: "ru",
     });
     const firstA = forward.indexOf("Затронуто профилей: 21");
     const firstB = forward.indexOf("Затронуто профилей: 22");
@@ -299,6 +307,7 @@ describe("renderDashboard timeline pagination", () => {
     const reversed = renderDashboard(dashboardData(), {
       history: [newer, tiedB, tiedA],
       liveAvailable: false,
+      language: "ru",
     });
     const secondB = reversed.indexOf("Затронуто профилей: 22");
     const secondA = reversed.indexOf("Затронуто профилей: 21");
@@ -330,6 +339,7 @@ describe("renderDashboard exhaustion alert", () => {
         errorEntry(1),
       ],
       liveAvailable: false,
+      language: "ru",
     });
     const alert = alertBlock(html);
     assert.notEqual(alert, "", "an exhaustion event raises the alert");
@@ -342,10 +352,12 @@ describe("renderDashboard exhaustion alert", () => {
     const mixed = renderDashboard(dashboardData(), {
       history: [exhaustionEntry(0, { reason: "mixed" })],
       liveAvailable: false,
+      language: "ru",
     });
     const quota = renderDashboard(dashboardData(), {
       history: [exhaustionEntry(0, { reason: "quota" })],
       liveAvailable: false,
+      language: "ru",
     });
     assert.match(alertBlock(mixed), /лимиты и аккаунты/i);
     assert.match(alertBlock(quota), /лимиты профилей/i);
@@ -491,8 +503,10 @@ describe("renderLiveShell", () => {
 /**
  * Section navigation contract, from the task acceptance criteria:
  *
- * - Both views expose one `<div class="dashboard-nav" role="navigation"
- *   aria-label="Разделы панели">`. It is a div so the fragment pager keeps
+ * - Both views expose one `<div class="dashboard-nav" role="navigation">` with a
+ *   language-appropriate `aria-label` (`Разделы панели` on the Russian static
+ *   copy, `Dashboard sections` on the English static copy and the live shell).
+ *   It is a div so the fragment pager keeps
  *   being the only `<nav>` landmark and single-page views stay `<nav>`-free.
  * - Each view links `#summary`, `#profiles-section` and `#log-section`, and
  *   every target id occurs exactly once in the document, so the anchors land
@@ -510,6 +524,7 @@ describe("renderLiveShell", () => {
 
 const NAV_TARGETS = ["summary", "profiles-section", "log-section"] as const;
 const NAV_LABEL = "Разделы панели";
+const LIVE_NAV_LABEL = "Dashboard sections";
 const BRAND_TOKENS = ["#F7F3E9", "#151411", "#EC4020"] as const;
 
 function occurrences(haystack: string, needle: string): number {
@@ -551,14 +566,18 @@ function navFragmentLinks(html: string): string[] {
   );
 }
 
-function assertSectionNavigation(html: string, view: string): void {
+function assertSectionNavigation(
+  html: string,
+  view: string,
+  label: string,
+): void {
   const nav = divWithClass(html, "dashboard-nav");
   assert.notEqual(nav, "", `${view} renders the dashboard section navigation`);
   assert.match(nav, /^<div\b/, `${view} uses a div for navigation, not a <nav>`);
   assert.match(nav, /role="navigation"/, `${view} exposes the navigation role`);
   assert.match(
     nav,
-    new RegExp(`aria-label="${NAV_LABEL}"`),
+    new RegExp(`aria-label="${label}"`),
     `${view} labels the navigation`,
   );
 
@@ -603,8 +622,9 @@ describe("renderDashboard section navigation", () => {
     const html = renderDashboard(dashboardData(), {
       history: history(12),
       liveAvailable: false,
+      language: "ru",
     });
-    assertSectionNavigation(html, "the offline dashboard");
+    assertSectionNavigation(html, "the offline dashboard", NAV_LABEL);
 
     // `fragmentById` slices until the next fragment opener, so a last fragment
     // would also swallow the sibling section that starts after its closing
@@ -647,6 +667,7 @@ describe("renderDashboard section navigation", () => {
     const html = renderDashboard(dashboardData(), {
       history: history(12),
       liveAvailable: false,
+      language: "ru",
     });
     const header = headerBlock(html);
     assert.notEqual(header, "", "the offline dashboard has a header");
@@ -711,11 +732,90 @@ describe("renderDashboard section navigation", () => {
   });
 });
 
+/**
+ * Language contract for the static pair: `usage.html` is English by default and
+ * `usage.ru.html` its Russian sibling. The switch is report-only — two fixed
+ * relative links, with the Russian one omitted when the sibling was not
+ * published — and neither copy gains a script or a live control.
+ */
+describe("renderDashboard language default", () => {
+  test("renders English by default and Russian on request", () => {
+    const english = renderDashboard(dashboardData(), EMPTY_OPTIONS);
+    assert.match(english, /<html lang="en">/, "the default document is English");
+    assert.match(english, /Profile #1/, "the default profile heading is English");
+
+    const russian = renderDashboard(dashboardData(), {
+      ...EMPTY_OPTIONS,
+      language: "ru",
+    });
+    assert.match(russian, /<html lang="ru">/, "an explicit ru renders the Russian copy");
+    assert.match(
+      russian,
+      /Профиль #1/,
+      "the Russian copy keeps the Russian profile heading",
+    );
+  });
+
+  test("links the fixed sibling files and hides an unpublished translation", () => {
+    const published = renderDashboard(dashboardData(), {
+      ...EMPTY_OPTIONS,
+      alternateAvailable: true,
+    });
+    assert.match(
+      published,
+      /href="usage\.html"/,
+      "English links the fixed English file",
+    );
+    assert.match(
+      published,
+      /href="usage\.ru\.html"/,
+      "the published Russian sibling is linked",
+    );
+    assert.ok(!/https?:\/\//i.test(published), "the sibling links stay relative");
+
+    const single = renderDashboard(dashboardData(), {
+      ...EMPTY_OPTIONS,
+      alternateAvailable: false,
+    });
+    assert.ok(
+      !single.includes('href="usage.ru.html"'),
+      "an unpublished Russian sibling is not linked",
+    );
+    assert.match(
+      single,
+      /href="usage\.html"/,
+      "English still links its own file",
+    );
+  });
+
+  test("keeps both copies scriptless without live controls", () => {
+    const copies = [
+      renderDashboard(dashboardData(), EMPTY_OPTIONS),
+      renderDashboard(dashboardData(), {
+        ...EMPTY_OPTIONS,
+        language: "ru",
+        alternateAvailable: true,
+      }),
+    ];
+    for (const html of copies) {
+      assert.ok(!/<script\b/i.test(html), "the static pair stays scriptless");
+      assert.ok(
+        !/<select\b|<button\b|<form\b/i.test(html),
+        "the static pair ships no live control",
+      );
+      assert.ok(
+        !html.includes("dashboard-launch.html"),
+        "a static copy without the live view links no live control",
+      );
+    }
+  });
+});
+
 describe("renderLiveShell section navigation", () => {
   test("links three unique persistent sections from one navigation landmark", async () => {
     const { renderLiveShell } = await liveModule();
     const html = renderLiveShell("n0nce-nav01");
-    assertSectionNavigation(html, "the live shell");
+    assertSectionNavigation(html, "the live shell", LIVE_NAV_LABEL);
     assert.match(html, /id="summary"/, "the live summary section keeps its id");
     assert.match(html, /id="profiles-section"/, "the live profile section keeps its id");
     assert.match(html, /id="log-section"/, "the live log section keeps its id");

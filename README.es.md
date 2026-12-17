@@ -143,6 +143,8 @@ Los archivos viven en `~/Library/Logs/OpenCodeRotation/` y no aparecen a la vez:
 | `rotation.log` | Conmutaciones confirmadas y motivos por los que se descartó una | Con el primer evento registrado |
 | `rotation.log.1` | Registro anterior | Al superar 256 KiB |
 
+`usage.html` está en inglés y `usage.ru.html` en ruso; ambas son informes estáticos sin scripts, y sus enlaces de idioma solo cambian de informe, no son controles globales.
+
 Antes de la primera conmutación o del primer rechazo, `rotation.log` puede no existir; es normal.
 
 ```bash
@@ -181,8 +183,20 @@ Con `OPENAI_OAUTH_PATCHES=1` y `OPENAI_OAUTH_DASHBOARD=1` definidas literalmente
 - Se relee cada 2 segundos; `usage.html` estático se relee cada 10 segundos.
 - `error-history.json` conserva los 100 últimos errores, para consultar el motivo de uno concreto.
 - Permite el cambio manual de perfil y, opcionalmente, una única recuperación apta del chat o del goal, con las mismas condiciones descritas en Uso.
+- Interfaz en inglés por defecto, con un selector de idioma EN/RU.
+- Interruptor «Automatically switch profiles» (cambiar perfiles automáticamente).
 
-El acceso es local. El enlace de lanzamiento es de un solo uso y caduca a los 60 segundos; es distinto de las sesiones autenticadas del panel. El panel se cierra tras 15 minutos de inactividad. Puede haber como máximo cuatro sesiones autenticadas; el quinto inicio de sesión correcto sustituye a la sesión usada menos recientemente, no al enlace.
+El idioma y el interruptor se guardan juntos en `preferences.json`, privado, con la forma `{"language":"en"|"ru","automaticTraversal":true|false}`; por defecto `en` y `true`. Un almacenamiento inválido o inseguro falla cerrado: la automatización no se ejecuta.
+
+Las rutas autenticadas son `POST /preferences`, con un solo campo por petición (`language` o `automaticTraversal`), y `POST /next` con `{revision, resume}`. Usan las mismas protecciones de loopback, bearer y `Origin`, no renuevan la sesión y las preferencias no cambian el perfil.
+
+Con «Automatically switch profiles» en OFF se suprime la rotación autónoma ante fallos elegibles de cuota y de `provider.auth` confirmados, pero la interrupción se registra y se conserva una única interrupción reanudable. La selección manual de perfil sigue disponible.
+
+«Next working profile»: sin `resume`, activa el siguiente perfil OAuth apto en orden circular sin enviar ninguna prueba, y el panel muestra que la cuota no está verificada. `resume: true` solo se acepta con una interrupción única vigente: activa el perfil y reanuda, y solo los fallos confirmados posteriores atribuibles a esa continuación avanzan el recorrido, dentro de la ventana original y del conjunto inicial congelado, con cada perfil una sola vez. Un éxito, una denegación, un agotamiento, una entrada nueva, un cambio no relacionado, un cambio de modo o de propietario cancelan la continuación. El modo automático nunca se reactiva.
+
+Limitación: `model.request` no incluye el identificador ni el texto del mensaje del usuario, así que el linaje se limita a la siguiente solicitud `primary` única de la misma sesión, agente y modelo después de una recuperación admitida. Lo único no admitido es el seguimiento del linaje de una solicitud reanudada por goal a través de un recorrido manual acotado; el comportamiento de `/goal resume` se mantiene y no se elimina. La exclusión tras una interrupción es fija de 30 minutos y, si coinciden dos, gana el vencimiento anterior. Las funciones opcionales de la rama no están incluidas.
+
+El acceso es local. El enlace de lanzamiento es de un solo uso y caduca a los 60 segundos; es distinto de las sesiones autenticadas del panel. Una vez habilitados, el oyente local y el lanzador siguen disponibles mientras el plugin está en marcha. Un refresco correcto en una pestaña visible mantiene viva esa sesión; 15 minutos sin actividad cierran solo esa sesión, no el oyente. Puede haber como máximo cuatro sesiones autenticadas; el quinto inicio de sesión correcto sustituye a la sesión usada menos recientemente, no al enlace. Cuando una sesión se ha cerrado, vuelve a abrir `dashboard-launch.html` para obtener un enlace nuevo; no hace falta `/reload`.
 
 <a id="privacy"></a>
 

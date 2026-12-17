@@ -12,6 +12,17 @@
  * `textContent`; there is no `innerHTML` and no inline event handler. The only
  * script is the nonce-bound module below, and the only outbound requests are
  * same-origin `POST`s to the loopback control surface.
+ *
+ * The page is bilingual with English as the default and Russian available from
+ * the preference control. One dictionary below supplies both the server-rendered
+ * English chrome and the client copy, so static labels, dynamic label maps,
+ * aria labels, notices and log rows all switch together. The language and the
+ * automatic-traversal preference are server state: the shell only reads them
+ * from the `POST /view` response headers (`X-Rotation-Language`,
+ * `X-Rotation-Automatic-Traversal`) and writes them through
+ * `POST /preferences`. No storage participates, and a missing or invalid
+ * header pair disables the preference controls, hides the single next-profile
+ * action and leaves the current language untouched.
  */
 import type {
   LiveView,
@@ -41,7 +52,382 @@ const SWITCH_REPLY_KEYS: readonly (keyof SwitchReply)[] = [
   'recovery',
 ]
 
+/**
+ * Exact `/preferences` request body: exactly one of these keys per save, never
+ * both. The reply carries the complete preference record.
+ */
+const PREFERENCE_KEYS = ['language', 'automaticTraversal'] as const
+
+/** Exact `/preferences` reply keys: the full record, nothing else. */
+const PREFERENCES_REPLY_KEYS = [
+  'language',
+  'automaticTraversal',
+] as const
+
+/** Exact `/next` body, in wire order: explicit revision and resume only. */
+const NEXT_BODY_KEYS = ['revision', 'resume'] as const
+
+/** Exact `/next` reply keys. */
+const NEXT_REPLY_KEYS = ['outcome', 'recovery'] as const
+
 const NONCE_PATTERN = /^[A-Za-z0-9+/=_-]{8,256}$/
+
+type TextPair = { readonly en: string; readonly ru: string }
+
+/**
+ * Every visible string in both languages. The server renders `en` into the
+ * static chrome and the same table is embedded for the inline client, so a
+ * language change rewrites the page from one source of truth.
+ */
+const TEXT: Readonly<Record<string, TextPair>> = {
+  docTitle: {
+    en: 'opencode-gpt-rotation — profile rotation control',
+    ru: 'opencode-gpt-rotation — управление профилями',
+  },
+  navLabel: { en: 'Dashboard sections', ru: 'Разделы панели' },
+  navSummary: { en: 'Summary', ru: 'Статистика' },
+  navProfiles: { en: 'Controls', ru: 'Управление' },
+  navLog: { en: 'Event log', ru: 'Журнал' },
+  heroTitle: {
+    en: 'Rotation control panel',
+    ru: 'Панель управления ротацией',
+  },
+  heroLede: {
+    en: 'Switch profiles and continue an interrupted turn. Profile data lives only in this tab.',
+    ru: 'Переключение профиля и продолжение прерванного хода. Данные профилей существуют только в этой вкладке.',
+  },
+  prefsTitle: { en: 'Dashboard preferences', ru: 'Настройки панели' },
+  prefLanguageLabel: { en: 'Language', ru: 'Язык' },
+  prefAutoLabel: {
+    en: 'Automatically switch profiles',
+    ru: 'Автоматически переключать профили',
+  },
+  prefAutoHint: {
+    en: 'Switch on confirmed quota or account failures.',
+    ru: 'Переключение при подтверждённых лимитах или сбоях аккаунта.',
+  },
+  prefsUnavailable: {
+    en: 'Preferences unavailable.',
+    ru: 'Настройки недоступны.',
+  },
+  noticeConnecting: {
+    en: 'Connecting to the local server… If this message stays, reopen the dashboard through the private dashboard-launch.html file in the OpenCodeRotation folder.',
+    ru: 'Подключение к локальному серверу… Если сообщение не исчезло, откройте панель заново через приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.',
+  },
+  noticeNoScript: {
+    en: 'This dashboard needs JavaScript. Open it through the launch page and try again.',
+    ru: 'Для панели управления нужен JavaScript. Откройте панель через страницу запуска и повторите.',
+  },
+  summaryLabel: { en: 'Key figures', ru: 'Ключевые показатели' },
+  statActiveLabel: { en: 'Active profile', ru: 'Активный профиль' },
+  statProfilesLabel: { en: 'Profiles', ru: 'Профилей' },
+  statProfilesHint: {
+    en: 'In the current summary',
+    ru: 'В текущей сводке',
+  },
+  statSwitchesLabel: { en: 'Switches', ru: 'Переключений' },
+  statSwitchesHint: { en: 'In history', ru: 'В истории' },
+  statUnattributedLabel: { en: 'Unattributed', ru: 'Вне профилей' },
+  statUnattributedHint: {
+    en: 'Not attributed to a profile',
+    ru: 'Не отнесено к профилю',
+  },
+  profilesTitle: { en: 'Profiles', ru: 'Профили' },
+  profilesNote: {
+    en: 'Switch to a profile from the current connection',
+    ru: 'Переключить можно профиль из текущего подключения',
+  },
+  logTitle: { en: 'Event log', ru: 'Журнал событий' },
+  logNote: {
+    en: 'Switches, errors and alerts — newest first',
+    ru: 'Переключения, ошибки и оповещения — сначала новые',
+  },
+  nextHint: {
+    en: 'Switches to the next eligible profile in rotation order. If an interrupted turn can be recovered it is resumed; otherwise the profile is activated without testing its quota.',
+    ru: 'Переключает на следующий доступный профиль в порядке ротации. Если прерванный ход можно продолжить, он возобновляется; иначе профиль активируется без проверки лимита.',
+  },
+  nextAction: { en: 'Next working profile', ru: 'Следующий рабочий профиль' },
+  launcherTitle: { en: 'Session ended', ru: 'Сессия завершена' },
+  launcherIntro: {
+    en: 'The dashboard key is no longer valid: it expired, the dashboard restarted, or another open dashboard replaced it. Data in this tab is no longer requested. Opening the dashboard again needs a fresh one-time key:',
+    ru: 'Ключ панели больше не действует: истёк срок, панель перезапущена или её заменила другая открытая панель. Данные в этой вкладке больше не запрашиваются. Чтобы открыть панель снова, нужен новый одноразовый ключ:',
+  },
+  launcherStep1Prefix: { en: 'Find the private file', ru: 'Найдите приватный файл' },
+  launcherStep1Suffix: {
+    en: 'in the OpenCodeRotation folder.',
+    ru: 'в папке OpenCodeRotation.',
+  },
+  launcherStep2: {
+    en: 'Open this file in a browser — it issues a new key and opens the dashboard.',
+    ru: 'Откройте этот файл в браузере — он выдаст новый ключ и перейдёт в панель.',
+  },
+  launcherStep3: {
+    en: 'If the file is missing, the control surface is off: enable it in the plugin. While the plugin is on, the file refreshes itself, so after 15 idle minutes opening it again is enough.',
+    ru: 'Если файла нет, панель управления выключена: включите её в плагине. Пока плагин включён, файл обновляется сам, поэтому после 15 минут бездействия достаточно открыть его снова.',
+  },
+  launcherNote: {
+    en: 'A link to the file is deliberately absent here: this address is served by the plugin’s local server and does not serve the launch page, so following a relative link would close the dashboard with an error.',
+    ru: 'Ссылки на файл здесь нет намеренно: этот адрес обслуживает локальный сервер плагина и страницу запуска не отдаёт, поэтому переход по относительной ссылке закрыл бы панель ошибкой.',
+  },
+  footerDisclaimer: {
+    en: 'Local data: the session lives only in this tab’s memory, keys are not stored.',
+    ru: 'Данные локальные: сессия живёт только в памяти вкладки, ключи не сохраняются.',
+  },
+  footerNote: {
+    en: 'The dashboard talks only to the plugin’s local server: view, switch and preference requests go to this same address, with no third-party resources. The session key travels only in the request header and never reaches the page address or links. While the plugin is on, the dashboard stays available, and a 2-second auto-refresh in a visible tab keeps the session active. A hidden tab sends no requests, and returning to it refreshes the data at once. After 15 idle minutes the session closes and profile data is removed from the page: reopen dashboard-launch.html then. Dates use local time.',
+    ru: 'Панель общается только с локальным сервером плагина: запросы вида, переключения и настроек отправляются на этот же адрес, без сторонних ресурсов. Ключ сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Пока плагин включён, панель доступна, а автообновление каждые 2 секунды в видимой вкладке поддерживает сессию активной. В скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия сессия закрывается и данные профилей удаляются со страницы: тогда откройте dashboard-launch.html заново. Даты — по местному времени.',
+  },
+  statusConnecting: { en: 'Connecting…', ru: 'Подключение…' },
+  statusConnected: { en: 'Connected · {time}', ru: 'Подключено · {time}' },
+  statusNoData: { en: 'No data', ru: 'Нет данных' },
+  statusRenderError: { en: 'Display error', ru: 'Ошибка отображения' },
+  statusNoConnection: { en: 'No connection', ru: 'Нет связи' },
+  statusSessionClosed: { en: 'Session closed', ru: 'Сессия закрыта' },
+  statusSessionEnded: { en: 'Session ended', ru: 'Сессия завершена' },
+  statusNoLaunch: { en: 'No launch key', ru: 'Нет ключа запуска' },
+  statusLaunchRejected: { en: 'Key rejected', ru: 'Ключ отклонён' },
+  statusServerUnavailable: { en: 'Server unavailable', ru: 'Сервер недоступен' },
+  noData: { en: 'No data', ru: 'Нет данных' },
+  noticeNoLaunch: {
+    en: 'The dashboard was opened without a launch key. Open the private dashboard-launch.html file in the OpenCodeRotation folder — no data is requested without a key.',
+    ru: 'Панель открыта без ключа запуска. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation — без ключа данные не запрашиваются.',
+  },
+  noticeLaunchRejected: {
+    en: 'The launch key was rejected or already used. Open the private dashboard-launch.html file in the OpenCodeRotation folder again and retry.',
+    ru: 'Ключ запуска отклонён или уже использован. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation заново и повторите.',
+  },
+  noticeBootstrapFailed: {
+    en: 'The server did not issue a session. Open the private dashboard-launch.html file again and retry.',
+    ru: 'Сервер не выдал сессию. Откройте приватный файл запуска dashboard-launch.html заново и повторите.',
+  },
+  noticeNoPrelaunchReply: {
+    en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. After 15 idle minutes the session closes — open the private dashboard-launch.html file again and retry.',
+    ru: 'Локальный сервер не ответил. Убедитесь, что плагин включён: панель доступна, пока он работает. После 15 минут бездействия сессия закрывается — откройте приватный файл запуска dashboard-launch.html заново и повторите.',
+  },
+  noticeNoData: {
+    en: 'The server returned no data. Retrying in 2 seconds.',
+    ru: 'Сервер не вернул данные. Повтор через 2 секунды.',
+  },
+  noticeRenderFailed: {
+    en: 'Data arrived but could not be displayed. Retrying in 2 seconds.',
+    ru: 'Данные получены, но отобразить их не удалось. Повтор через 2 секунды.',
+  },
+  noticeNoConnection: {
+    en: 'No connection to the local server. Retrying in 2 seconds. The dashboard is available while the plugin is on; if there is still no connection after 15 idle minutes, open dashboard-launch.html again.',
+    ru: 'Нет связи с локальным сервером. Повтор через 2 секунды. Панель доступна, пока включён плагин; если связи нет после 15 минут бездействия, откройте файл запуска dashboard-launch.html заново.',
+  },
+  noticeSessionExpired: {
+    en: 'Session closed after 15 idle minutes: profile data has been removed from the page. While the tab is visible, auto-refresh keeps the session open; to continue now, open the private dashboard-launch.html file in the OpenCodeRotation folder.',
+    ru: 'Сессия закрыта после 15 минут бездействия: данные профилей удалены со страницы. Пока вкладка видима, автообновление не даёт сессии закрыться; чтобы продолжить сейчас, откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.',
+  },
+  noticeHalted: {
+    en: 'The dashboard key is no longer valid. Open the private dashboard-launch.html file in the OpenCodeRotation folder and retry.',
+    ru: 'Ключ панели больше не действует. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation и повторите.',
+  },
+  noticeHaltReplaced: {
+    en: 'The session expired or was replaced when another dashboard was opened. Open dashboard-launch.html again.',
+    ru: 'Сессия истекла или была заменена при открытии другой панели. Откройте dashboard-launch.html заново.',
+  },
+  noticeBadSwitchBody: {
+    en: 'The switch request was not formed: unexpected field set.',
+    ru: 'Запрос переключения не сформирован: неожиданный набор полей.',
+  },
+  noticeSwitching: { en: 'Switching…', ru: 'Переключение…' },
+  noticeSwitchingResume: {
+    en: 'Switching and continuing…',
+    ru: 'Переключение с продолжением…',
+  },
+  noticeSwitchStale409: {
+    en: 'State changed during the request. Data refreshed — choose the profile again.',
+    ru: 'Состояние изменилось во время запроса. Данные обновлены — выберите профиль ещё раз.',
+  },
+  noticeSwitchHttpError: {
+    en: 'The switch did not run: the server answered error {status}. Retrying happens on the next choice.',
+    ru: 'Переключение не выполнено: сервер ответил ошибкой {status}. Повтор произойдёт при следующем выборе.',
+  },
+  noticeSwitchSent: {
+    en: 'Request sent. See the event log for the outcome.',
+    ru: 'Запрос отправлен. Итог смотрите в журнале событий.',
+  },
+  noticeSwitchNoReply: {
+    en: 'No reply: the switch was not confirmed. Check the log in 2 seconds.',
+    ru: 'Ответ не получен: переключение не подтверждено. Проверьте журнал через 2 секунды.',
+  },
+  noticePreferenceSaving: {
+    en: 'Saving preferences…',
+    ru: 'Сохранение настроек…',
+  },
+  noticePreferencesSaved: {
+    en: 'Preferences saved.',
+    ru: 'Настройки сохранены.',
+  },
+  noticePreferencesFailed: {
+    en: 'Could not save preferences.',
+    ru: 'Не удалось сохранить настройки.',
+  },
+  noticePreferencesUnavailable: {
+    en: 'Preferences unavailable.',
+    ru: 'Настройки недоступны.',
+  },
+  noticeBadNextBody: {
+    en: 'The next-profile request was not formed: unexpected field set.',
+    ru: 'Запрос следующего профиля не сформирован: неожиданный набор полей.',
+  },
+  noticeNextSwitching: {
+    en: 'Switching to the next working profile…',
+    ru: 'Переключение на следующий рабочий профиль…',
+  },
+  noticeNextStale: {
+    en: 'State changed during the request. Data refreshed — try again.',
+    ru: 'Состояние изменилось во время запроса. Данные обновлены — повторите.',
+  },
+  noticeNextUnavailable: {
+    en: 'The next profile is unavailable: the profile list could not be read.',
+    ru: 'Следующий профиль недоступен: список профилей прочитать не удалось.',
+  },
+  noticeNextMismatch: {
+    en: 'The reply did not match the request: no activation was confirmed. Data refreshed.',
+    ru: 'Ответ не соответствует запросу: активация не подтверждена. Данные обновлены.',
+  },
+  noticeNextNoReply: {
+    en: 'No reply: the activation was not confirmed. Check the log in 2 seconds.',
+    ru: 'Ответ не получен: активация не подтверждена. Проверьте журнал через 2 секунды.',
+  },
+  nextActivatedPlain: {
+    en: 'Profile activated. Quota not verified.',
+    ru: 'Профиль активирован. Лимит не проверен.',
+  },
+  nextActivatedScheduled: {
+    en: 'Profile activated. Continuation scheduled.',
+    ru: 'Профиль активирован. Продолжение запланировано.',
+  },
+  nextActivatedIneligible: {
+    en: 'Profile activated. No interrupted turn to continue.',
+    ru: 'Профиль активирован. Продолжать нечего.',
+  },
+  nextNoCandidate: {
+    en: 'No eligible profiles remain.',
+    ru: 'Доступных профилей не осталось.',
+  },
+  nextStale: {
+    en: 'State changed before the request was handled: no profile was activated. Data refreshed — try again.',
+    ru: 'Состояние изменилось до обработки запроса: профиль не активирован. Данные обновлены — повторите.',
+  },
+  nextFailed: {
+    en: 'The profile was not activated. The reason is in the event log.',
+    ru: 'Профиль не активирован. Причина — в журнале событий.',
+  },
+  nextUnavailable: {
+    en: 'The next profile is unavailable: the profile list could not be read.',
+    ru: 'Следующий профиль недоступен: список профилей прочитать не удалось.',
+  },
+  nextMismatch: {
+    en: 'The reply did not match the request: no activation was confirmed. Data refreshed.',
+    ru: 'Ответ не соответствует запросу: активация не подтверждена. Данные обновлены.',
+  },
+  statActiveNone: { en: 'Not determined', ru: 'Не определён' },
+  statActiveHintNone: {
+    en: 'No active profile data',
+    ru: 'Нет данных об активном профиле',
+  },
+  statActiveHintCurrent: { en: 'Current profile', ru: 'Текущий профиль' },
+  statActiveHintMissing: {
+    en: 'Not found in the profile list',
+    ru: 'В списке профилей не найден',
+  },
+  profileTitle: { en: 'Profile #{number}', ru: 'Профиль #{number}' },
+  profileActive: { en: 'Active', ru: 'Активный' },
+  profileLastLabel: { en: 'Last used:', ru: 'Последнее использование:' },
+  profileNeverUsed: { en: 'Not used yet', ru: 'Ещё не использовался' },
+  profileRequests: { en: 'Requests', ru: 'Запросы' },
+  profileErrors: { en: 'Errors', ru: 'Ошибки' },
+  actionSwitch: { en: 'Switch', ru: 'Переключить' },
+  actionSwitchResume: {
+    en: 'Switch and continue',
+    ru: 'Переключить и продолжить',
+  },
+  blockActive: {
+    en: 'Current profile — no switch needed.',
+    ru: 'Текущий профиль — переключение не требуется.',
+  },
+  blockMissing: {
+    en: 'Not in the current connection: the profile remains only in history.',
+    ru: 'Нет в текущем подключении: профиль остался только в истории.',
+  },
+  blockUnselectable: {
+    en: 'This profile cannot be switched to.',
+    ru: 'Профиль недоступен для переключения.',
+  },
+  profilesEmptyTitle: { en: 'No profiles yet', ru: 'Профилей пока нет' },
+  profilesEmptyText: {
+    en: 'The list appears once OpenCode reports connected profiles.',
+    ru: 'Список появится, когда OpenCode сообщит о подключённых профилях.',
+  },
+  logEmptyTitle: { en: 'No events yet', ru: 'Событий пока нет' },
+  logEmptyText: {
+    en: 'Switches, errors and exhaustion alerts will appear here.',
+    ru: 'Здесь появятся переключения, ошибки и оповещения об исчерпании профилей.',
+  },
+  pagerBack: { en: 'Back', ru: 'Назад' },
+  pagerForward: { en: 'Forward', ru: 'Вперёд' },
+  pagerPage: { en: 'Page {page} of {pageCount}', ru: 'Страница {page} из {pageCount}' },
+  pagerLog: { en: 'Log pages', ru: 'Страницы журнала' },
+  logRoute: {
+    en: 'profile {from} → profile {to}',
+    ru: 'профиль {from} → профиль {to}',
+  },
+  profileUnknown: { en: 'not determined', ru: 'не определён' },
+  logSources: { en: 'Sources: {sources}', ru: 'Источники: {sources}' },
+  logReason: { en: 'Reason: {reason}', ru: 'Причина: {reason}' },
+  logAffected: {
+    en: 'Profiles affected: {count}',
+    ru: 'Затронуто профилей: {count}',
+  },
+  logExhausted: { en: 'All profiles exhausted', ru: 'Все профили исчерпаны' },
+  logStopped: { en: 'Rotation stopped', ru: 'Ротация остановлена' },
+  srOutcome: { en: 'Outcome: ', ru: 'Исход: ' },
+  alertTitle: {
+    en: 'All profiles are exhausted',
+    ru: 'Все профили исчерпаны',
+  },
+  alertText: {
+    en: 'Last event: {time}. Reason: {reason}. Profiles affected: {count}. Switching is not possible until at least one profile recovers.',
+    ru: 'Последнее событие: {time}. Причина: {reason}. Затронуто профилей: {count}. Пока хотя бы один профиль не восстановится, переключение невозможно.',
+  },
+  switchScheduled: {
+    en: 'Profile switched. Continuation scheduled.',
+    ru: 'Профиль переключён. Продолжение запланировано.',
+  },
+  switchIneligibleResume: {
+    en: 'Profile switched, but continuation was not scheduled: no suitable interrupted turn was found.',
+    ru: 'Профиль переключён, но продолжение не запланировано: подходящий прерванный ход не найден.',
+  },
+  switchDone: { en: 'Profile switched.', ru: 'Профиль переключён.' },
+  switchAlreadyActive: {
+    en: 'The profile is already active: no switch was needed.',
+    ru: 'Профиль уже активен: переключение не потребовалось.',
+  },
+  switchStale: {
+    en: 'State changed before the request was handled: the profile was not switched. Data refreshed — choose the profile again.',
+    ru: 'Состояние изменилось до обработки запроса: профиль не переключён. Данные обновлены — выберите профиль ещё раз.',
+  },
+  switchBusy: {
+    en: 'Another switch is still running: the request was not applied. Retry in a couple of seconds.',
+    ru: 'Другое переключение ещё выполняется: запрос не применён. Повторите через пару секунд.',
+  },
+  switchUnavailable: {
+    en: 'Switching is unavailable: the profile list could not be read. Check the dashboard and retry.',
+    ru: 'Переключение недоступно: список профилей прочитать не удалось. Проверьте панель и повторите.',
+  },
+  switchFailed: {
+    en: 'The switch failed: the profile was not activated. The reason is in the event log.',
+    ru: 'Переключение не удалось: профиль не активирован. Причина — в журнале событий.',
+  },
+  switchSent: {
+    en: 'Request sent. See the event log for the outcome.',
+    ru: 'Запрос отправлен. Итог смотрите в журнале событий.',
+  },
+}
 
 function escapeAttribute(value: string): string {
   return value
@@ -49,6 +435,38 @@ function escapeAttribute(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+}
+
+function escapeText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+/** English text for the server-rendered chrome. */
+function text(key: string): string {
+  const entry = TEXT[key]
+  return entry === undefined ? '' : escapeText(entry.en)
+}
+
+/** English text for an attribute value. */
+function attribute(key: string): string {
+  const entry = TEXT[key]
+  return entry === undefined ? '' : escapeAttribute(entry.en)
+}
+
+/**
+ * JSON that is safe inside the nonce-bound script: no `<` or `>` can close the
+ * element, and the two JavaScript line separators stay escaped.
+ */
+function jsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
 }
 
 const STYLES = `
@@ -150,6 +568,14 @@ ol { padding: 0; list-style: none; }
   margin-bottom: 20px;
 }
 .hero__copy { flex: 1 1 420px; min-width: min(100%, 280px); }
+.hero__aside {
+  display: flex;
+  flex: 0 1 340px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  min-width: min(100%, 240px);
+}
 .brand {
   display: inline-flex;
   align-items: center;
@@ -258,7 +684,6 @@ h1 {
   align-items: center;
   gap: 8px;
   align-self: flex-start;
-  margin-top: 4px;
   padding: 7px 12px;
   border: 1px solid var(--line);
   border-radius: 999px;
@@ -279,6 +704,80 @@ h1 {
 .live--ok .live__dot { background: var(--ok); box-shadow: 0 0 0 4px var(--ok-soft); }
 .live--wait .live__dot { background: var(--warn); box-shadow: 0 0 0 4px var(--warn-soft); }
 .live--error .live__dot { background: var(--danger); box-shadow: 0 0 0 4px var(--danger-soft); }
+/*
+ * Preference panel: language and the automatic-traversal toggle. It stays
+ * hidden until an authenticated view arrives, because both values are server
+ * state. With a missing or invalid header pair the controls stay visible but
+ * disabled and the note explains why, so the surface degrades to the plain
+ * per-profile switches instead of pretending a preference was read.
+ */
+.prefs {
+  display: grid;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.prefs__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.prefs__label {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.prefs__select {
+  flex: none;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.prefs__select:disabled { cursor: not-allowed; opacity: 0.55; }
+.prefs__select:focus-visible,
+.prefs__check:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+.prefs__row--switch { gap: 7px; }
+.prefs__check {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent-strong);
+}
+.prefs__row--switch .prefs__label {
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.prefs__check:disabled + .prefs__label { color: var(--faint); }
+.prefs__hint {
+  color: var(--faint);
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+.prefs__note {
+  color: var(--warn);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
 .notice {
   margin-bottom: 14px;
   padding: 10px 14px;
@@ -353,6 +852,30 @@ h1 {
   letter-spacing: -0.015em;
 }
 .section__note { color: var(--muted); font-size: 0.82rem; }
+/*
+ * The single manual-traversal action. It is the only switch affordance while
+ * automatic traversal is off, so it carries its own explanation instead of
+ * hiding behind a per-profile button.
+ */
+.next-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+.next-panel__hint {
+  flex: 1 1 320px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
 .profiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
@@ -723,6 +1246,7 @@ a:focus-visible {
 @media (max-width: 760px) {
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat--active, .stat:last-child { grid-column: 1 / -1; }
+  .hero__aside { flex-basis: 100%; }
 }
 @media (max-width: 520px) {
   .hero { margin-bottom: 16px; }
@@ -734,6 +1258,8 @@ a:focus-visible {
   .switch__detail { flex-basis: 100%; }
   .switch__outcome { flex-basis: 100%; margin-left: 0; }
   .pager__count { margin-left: 0; }
+  .next-panel { align-items: stretch; flex-direction: column; }
+  .next-panel .button { width: 100%; }
 }
 `
 
@@ -744,10 +1270,10 @@ a:focus-visible {
  */
 function renderLiveNavigation(): string {
   return (
-    '<div class="dashboard-nav" role="navigation" aria-label="Разделы панели">' +
-    '<a class="dashboard-nav__link" href="#summary">Статистика</a>' +
-    '<a class="dashboard-nav__link" href="#profiles-section">Управление</a>' +
-    '<a class="dashboard-nav__link" href="#log-section">Журнал</a>' +
+    `<div class="dashboard-nav" role="navigation" aria-label="${attribute('navLabel')}" data-label="navLabel">` +
+    `<a class="dashboard-nav__link" href="#summary" data-text="navSummary">${text('navSummary')}</a>` +
+    `<a class="dashboard-nav__link" href="#profiles-section" data-text="navProfiles">${text('navProfiles')}</a>` +
+    `<a class="dashboard-nav__link" href="#log-section" data-text="navLog">${text('navLog')}</a>` +
     '</div>'
   )
 }
@@ -759,16 +1285,21 @@ export function renderLiveShell(nonce: string): string {
   const viewKeys = JSON.stringify(VIEW_KEYS)
   const switchKeys = JSON.stringify(SWITCH_BODY_KEYS)
   const replyKeys = JSON.stringify(SWITCH_REPLY_KEYS)
+  const preferenceKeys = JSON.stringify(PREFERENCE_KEYS)
+  const preferencesReplyKeys = JSON.stringify(PREFERENCES_REPLY_KEYS)
+  const nextKeys = JSON.stringify(NEXT_BODY_KEYS)
+  const nextReplyKeys = JSON.stringify(NEXT_REPLY_KEYS)
+  const textTable = jsonForScript(TEXT)
 
   return `<!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${safeNonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
-  <title>opencode-gpt-rotation — управление профилями</title>
+  <title>${text('docTitle')}</title>
   <style>${STYLES}</style>
 </head>
 <body>
@@ -776,70 +1307,91 @@ export function renderLiveShell(nonce: string): string {
     <header class="hero">
       <div class="hero__copy">
         <p class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-mark__step"></span></span><span class="brand__wordmark">opencode-gpt-rotation</span></p>
-        <h1>Панель управления ротацией</h1>
-        <p class="lede">Переключение профиля и продолжение прерванного хода. Данные профилей существуют только в этой вкладке.</p>
+        <h1 data-text="heroTitle">${text('heroTitle')}</h1>
+        <p class="lede" data-text="heroLede">${text('heroLede')}</p>
       </div>
-      <p class="live live--wait" id="status"><span class="live__dot" aria-hidden="true"></span><span id="status-text">Подключение…</span></p>
+      <div class="hero__aside">
+        <p class="live live--wait" id="status"><span class="live__dot" aria-hidden="true"></span><span id="status-text">${text('statusConnecting')}</span></p>
+        <div class="prefs" id="prefs-panel" role="group" aria-label="${attribute('prefsTitle')}" data-label="prefsTitle" hidden>
+          <div class="prefs__row">
+            <label class="prefs__label" for="prefs-language" data-text="prefLanguageLabel">${text('prefLanguageLabel')}</label>
+            <select class="prefs__select" id="prefs-language" disabled>
+              <option value="en">English</option>
+              <option value="ru">Русский</option>
+            </select>
+          </div>
+          <div class="prefs__row prefs__row--switch">
+            <input class="prefs__check" type="checkbox" id="prefs-auto" aria-describedby="prefs-auto-hint" disabled>
+            <label class="prefs__label" for="prefs-auto" data-text="prefAutoLabel">${text('prefAutoLabel')}</label>
+          </div>
+          <p class="prefs__hint" id="prefs-auto-hint" data-text="prefAutoHint">${text('prefAutoHint')}</p>
+          <p class="prefs__note" id="prefs-note" hidden></p>
+        </div>
+      </div>
       ${renderLiveNavigation()}
     </header>
     <main>
-      <p class="notice" id="notice" role="status">Подключение к локальному серверу… Если сообщение не исчезло, откройте панель заново через приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.</p>
+      <p class="notice" id="notice" role="status">${text('noticeConnecting')}</p>
       <noscript>
-        <p class="notice">Для панели управления нужен JavaScript. Откройте панель через страницу запуска и повторите.</p>
+        <p class="notice">${text('noticeNoScript')}</p>
       </noscript>
       <div id="alert"></div>
-      <section class="summary" id="summary" aria-label="Ключевые показатели" hidden>
+      <section class="summary" id="summary" aria-label="${attribute('summaryLabel')}" data-label="summaryLabel" hidden>
         <div class="stat" id="stat-active">
-          <span class="stat__label">Активный профиль</span>
+          <span class="stat__label" data-text="statActiveLabel">${text('statActiveLabel')}</span>
           <span class="stat__value" id="stat-active-value">—</span>
-          <span class="stat__hint" id="stat-active-hint">Нет данных</span>
+          <span class="stat__hint" id="stat-active-hint">${text('statActiveHintNone')}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Профилей</span>
+          <span class="stat__label" data-text="statProfilesLabel">${text('statProfilesLabel')}</span>
           <span class="stat__value" id="stat-profiles">—</span>
-          <span class="stat__hint">В текущей сводке</span>
+          <span class="stat__hint" data-text="statProfilesHint">${text('statProfilesHint')}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Переключений</span>
+          <span class="stat__label" data-text="statSwitchesLabel">${text('statSwitchesLabel')}</span>
           <span class="stat__value" id="stat-switches">—</span>
-          <span class="stat__hint">В истории</span>
+          <span class="stat__hint" data-text="statSwitchesHint">${text('statSwitchesHint')}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Вне профилей</span>
+          <span class="stat__label" data-text="statUnattributedLabel">${text('statUnattributedLabel')}</span>
           <span class="stat__value" id="stat-unattributed">—</span>
-          <span class="stat__hint">Не отнесено к профилю</span>
+          <span class="stat__hint" data-text="statUnattributedHint">${text('statUnattributedHint')}</span>
         </div>
       </section>
       <section class="section" id="profiles-section" aria-labelledby="profiles-title" hidden>
         <div class="section__head">
-          <h2 class="section__title" id="profiles-title">Профили</h2>
-          <p class="section__note">Переключить можно профиль из текущего подключения</p>
+          <h2 class="section__title" id="profiles-title" data-text="profilesTitle">${text('profilesTitle')}</h2>
+          <p class="section__note" data-text="profilesNote">${text('profilesNote')}</p>
+        </div>
+        <div class="next-panel" id="next-panel" hidden>
+          <p class="next-panel__hint" id="next-hint" data-text="nextHint">${text('nextHint')}</p>
+          <button class="button button--primary" type="button" id="next-button" data-text="nextAction" disabled>${text('nextAction')}</button>
         </div>
         <div id="profiles-body"></div>
       </section>
       <section class="section" id="log-section" aria-labelledby="log-title" hidden>
         <div class="section__head">
-          <h2 class="section__title" id="log-title">Журнал событий</h2>
-          <p class="section__note">Переключения, ошибки и оповещения — сначала новые</p>
+          <h2 class="section__title" id="log-title" data-text="logTitle">${text('logTitle')}</h2>
+          <p class="section__note" data-text="logNote">${text('logNote')}</p>
         </div>
         <div id="log-body"></div>
       </section>
       <section class="section" id="launcher-section" aria-labelledby="launcher-title" hidden>
         <div class="empty">
-          <p class="empty__title" id="launcher-title">Сессия завершена</p>
-          <p class="empty__text">Ключ панели больше не действует: истёк срок, панель перезапущена или её заменила другая открытая панель. Данные в этой вкладке больше не запрашиваются. Чтобы открыть панель снова, нужен новый одноразовый ключ:</p>
+          <p class="empty__title" id="launcher-title" data-text="launcherTitle">${text('launcherTitle')}</p>
+          <p class="empty__text" data-text="launcherIntro">${text('launcherIntro')}</p>
           <ol class="empty__list">
-            <li>Найдите приватный файл <strong>dashboard-launch.html</strong> в папке <strong>OpenCodeRotation</strong>.</li>
-            <li>Откройте этот файл в браузере — он выдаст новый ключ и перейдёт в панель.</li>
-            <li>Если файл не найден или панель перестала отвечать после 15 минут бездействия, включите панель управления заново — перезагрузите плагин — и перезапустите сервер.</li>
+            <li><span data-text="launcherStep1Prefix">${text('launcherStep1Prefix')}</span> <strong>dashboard-launch.html</strong> <span data-text="launcherStep1Suffix">${text('launcherStep1Suffix')}</span></li>
+            <li data-text="launcherStep2">${text('launcherStep2')}</li>
+            <li data-text="launcherStep3">${text('launcherStep3')}</li>
           </ol>
-          <p class="empty__text">Ссылки на файл здесь нет намеренно: этот адрес обслуживает локальный сервер плагина и страницу запуска не отдаёт, поэтому переход по относительной ссылке закрыл бы панель ошибкой.</p>
+          <p class="empty__text" data-text="launcherNote">${text('launcherNote')}</p>
         </div>
       </section>
     </main>
     <footer class="footer">
-      <p class="disclaimer">Данные локальные: сессия живёт только в памяти вкладки, ключи не сохраняются.</p>
-      <p class="footer__note">Панель общается только с локальным сервером плагина: запросы вида и переключения отправляются на этот же адрес, без сторонних ресурсов. Ключ сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Обновление каждые 2 секунды, пока вкладка видима; в скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия сервер прекращает приём запросов: тогда панель нужно включить заново перезагрузкой плагина и открыть свежий файл запуска. Панель также закрывает сессию через 15 минут без переключений и удаляет данные профилей со страницы. Даты — по местному времени.</p>
+      <p class="disclaimer" data-text="footerDisclaimer">${text('footerDisclaimer')}</p>
+      <p class="footer__note" data-text="footerNote">${text('footerNote')}</p>
     </footer>
   </div>
   <script nonce="${safeNonce}">
@@ -848,67 +1400,88 @@ export function renderLiveShell(nonce: string): string {
 
   var POLL_MS = 2000;
   var NOTICE_HOLD_MS = 8000;
+  /*
+   * Abandoned-session expiry. A visible tab renews this window on every view
+   * it accepts, so polling keeps the session open; only a hidden, failing,
+   * malformed or halted tab ever reaches fifteen minutes and loses its data.
+   */
   var SESSION_IDLE_MS = 900000;
   var LOG_PAGE_SIZE = 10;
-  var ROUTES = { bootstrap: '/bootstrap', view: '/view', switching: '/switch' };
+  var ROUTES = {
+    bootstrap: '/bootstrap',
+    view: '/view',
+    switching: '/switch',
+    preferences: '/preferences',
+    next: '/next'
+  };
   var VIEW_KEYS = ${viewKeys};
   var SWITCH_KEYS = ${switchKeys};
   var REPLY_KEYS = ${replyKeys};
+  var PREFERENCE_KEYS = ${preferenceKeys};
+  var PREFERENCES_REPLY_KEYS = ${preferencesReplyKeys};
+  var NEXT_KEYS = ${nextKeys};
+  var NEXT_REPLY_KEYS = ${nextReplyKeys};
+  var TEXT = ${textTable};
+
+  var LANGUAGE_HEADER = 'X-Rotation-Language';
+  var TRAVERSAL_HEADER = 'X-Rotation-Automatic-Traversal';
 
   var CAUSES = {
-    quota: ['Лимит ChatGPT', 'warn'],
-    'workspace-quota': ['Лимит рабочего пространства', 'warn'],
-    'account-needs-auth': ['Требуется вход в аккаунт', 'warn'],
-    'account-invalid-user': ['Недопустимый пользователь', 'warn'],
-    'account-invalid-context': ['Недопустимый контекст входа', 'warn'],
-    'region-restricted': ['Ограничение по стране или региону', 'danger'],
-    forbidden: ['Доступ запрещён (403)', 'danger'],
-    transport: ['Сетевой сбой', 'unknown'],
-    timeout: ['Тайм-аут', 'unknown'],
-    'rate-limit': ['Общий лимит запросов (429)', 'unknown'],
-    'provider-error': ['Ошибка провайдера', 'unknown'],
-    'auth-unconfirmed': ['Вход без подтверждения', 'unknown'],
-    'invalid-error': ['Некорректная ошибка в ответе', 'unknown'],
-    unknown: ['Неизвестная причина', 'unknown']
+    quota: { en: 'ChatGPT limit', ru: 'Лимит ChatGPT', tone: 'warn' },
+    'workspace-quota': { en: 'Workspace limit', ru: 'Лимит рабочего пространства', tone: 'warn' },
+    'account-needs-auth': { en: 'Account sign-in required', ru: 'Требуется вход в аккаунт', tone: 'warn' },
+    'account-invalid-user': { en: 'Invalid user', ru: 'Недопустимый пользователь', tone: 'warn' },
+    'account-invalid-context': { en: 'Invalid sign-in context', ru: 'Недопустимый контекст входа', tone: 'warn' },
+    'region-restricted': { en: 'Country or region block', ru: 'Ограничение по стране или региону', tone: 'danger' },
+    forbidden: { en: 'Forbidden (403)', ru: 'Доступ запрещён (403)', tone: 'danger' },
+    transport: { en: 'Network failure', ru: 'Сетевой сбой', tone: 'unknown' },
+    timeout: { en: 'Timeout', ru: 'Тайм-аут', tone: 'unknown' },
+    'rate-limit': { en: 'Generic rate limit (429)', ru: 'Общий лимит запросов (429)', tone: 'unknown' },
+    'provider-error': { en: 'Provider error', ru: 'Ошибка провайдера', tone: 'unknown' },
+    'auth-unconfirmed': { en: 'Sign-in unconfirmed', ru: 'Вход без подтверждения', tone: 'unknown' },
+    'invalid-error': { en: 'Invalid error payload', ru: 'Некорректная ошибка в ответе', tone: 'unknown' },
+    unknown: { en: 'Unknown cause', ru: 'Неизвестная причина', tone: 'unknown' }
   };
 
   var OUTCOMES = {
-    observed: ['Наблюдение', 'unknown'],
-    stopped: ['Ротация остановлена', 'danger'],
-    suppressed: ['Подавлено', 'unknown'],
-    switched: ['Переключено', 'ok'],
-    'activation-failed': ['Активация не удалась', 'danger']
+    observed: { en: 'Observed', ru: 'Наблюдение', tone: 'unknown' },
+    stopped: { en: 'Rotation stopped', ru: 'Ротация остановлена', tone: 'danger' },
+    suppressed: { en: 'Suppressed', ru: 'Подавлено', tone: 'unknown' },
+    switched: { en: 'Switched', ru: 'Переключено', tone: 'ok' },
+    'activation-failed': { en: 'Activation failed', ru: 'Активация не удалась', tone: 'danger' }
   };
 
   var SOURCES = {
-    step: 'шаг',
-    execution: 'выполнение',
-    tool: 'инструмент',
-    compaction: 'уплотнение',
-    retry: 'повтор'
+    step: { en: 'step', ru: 'шаг' },
+    execution: { en: 'execution', ru: 'выполнение' },
+    tool: { en: 'tool', ru: 'инструмент' },
+    compaction: { en: 'compaction', ru: 'уплотнение' },
+    retry: { en: 'retry', ru: 'повтор' }
   };
 
   var REASONS = {
-    quota: 'Лимиты профилей',
-    account: 'Недоступность аккаунтов',
-    mixed: 'Лимиты и аккаунты'
+    quota: { en: 'Profile quotas', ru: 'Лимиты профилей' },
+    account: { en: 'Account unavailability', ru: 'Недоступность аккаунтов' },
+    mixed: { en: 'Quotas and accounts', ru: 'Лимиты и аккаунты' }
   };
 
   var SWITCH_KINDS = {
-    manual: 'Вручную',
-    auto: 'Автоматически — сбой',
-    unknown: 'Источник не определён'
+    manual: { en: 'Manual', ru: 'Вручную' },
+    auto: { en: 'Automatic — failure', ru: 'Автоматически — сбой' },
+    unknown: { en: 'Source not determined', ru: 'Источник не определён' }
   };
 
   var session = '';
   var inFlight = 0;
   var viewSeq = 0;
   var appliedSeq = 0;
+  var preferenceEpoch = 0;
   var noticeHoldUntil = 0;
   var idleDeadline = 0;
   var idleTimer = null;
   var timer = null;
   var busy = false;
+  var saving = false;
   var halted = false;
   var view = null;
   var entries = [];
@@ -916,15 +1489,32 @@ export function renderLiveShell(nonce: string): string {
   var buttons = [];
   var renderedStamp = '';
 
+  /*
+   * Presentation state. 'preferenceReady' is true only after a view carried a
+   * valid header pair; until then both values are unknown and every
+   * preference control stays disabled. Language starts at English, which is
+   * also what the server rendered, and is never reset by a bad header pair.
+   */
+  var currentLanguage = 'en';
+  var preferenceReady = false;
+  var automaticTraversal = false;
+
+  /* Status and notice are stored as keys so a language change re-renders them. */
+  var statusKey = 'statusConnecting';
+  var statusVars = null;
+  var statusTone = 'wait';
+  var noticeKey = 'noticeConnecting';
+  var noticeVars = null;
+
   function byId(id) { return document.getElementById(id); }
 
-  function node(tag, className, text) {
+  function node(tag, className, label) {
     var element = document.createElement(tag);
     if (typeof className === 'string' && className !== '') {
       element.className = className;
     }
-    if (text !== undefined && text !== null) {
-      element.textContent = String(text);
+    if (label !== undefined && label !== null) {
+      element.textContent = String(label);
     }
     return element;
   }
@@ -934,9 +1524,9 @@ export function renderLiveShell(nonce: string): string {
     while (target.firstChild) target.removeChild(target.firstChild);
   }
 
-  function setText(id, text) {
+  function setText(id, label) {
     var element = byId(id);
-    if (element) element.textContent = text;
+    if (element) element.textContent = label;
   }
 
   function show(id) {
@@ -983,9 +1573,23 @@ export function renderLiveShell(nonce: string): string {
     return String(value).padStart(2, '0');
   }
 
+  function t(key) {
+    if (!own(TEXT, key)) return '';
+    var entry = TEXT[key];
+    return currentLanguage === 'ru' ? entry.ru : entry.en;
+  }
+
+  function format(key, vars) {
+    var pattern = t(key);
+    if (pattern === '') return '';
+    return pattern.replace(/\\{([a-zA-Z0-9]+)\\}/g, function (match, name) {
+      return isObject(vars) && own(vars, name) ? String(vars[name]) : '';
+    });
+  }
+
   function formatDate(at) {
     var date = new Date(at);
-    if (isNaN(date.getTime())) return 'Нет данных';
+    if (isNaN(date.getTime())) return t('noData');
     return (
       pad2(date.getDate()) +
       '.' +
@@ -1010,29 +1614,86 @@ export function renderLiveShell(nonce: string): string {
     return element;
   }
 
-  function setStatus(text, tone) {
-    setText('status-text', text);
+  /*
+   * Static chrome carries a 'data-text' key for visible copy and 'data-label'
+   * for aria labels, so one pass rewrites the whole frame after a language
+   * change. Every value is written with textContent: no markup is parsed.
+   */
+  function applyChrome() {
+    var root = document.documentElement;
+    if (root && typeof root.setAttribute === 'function') {
+      root.setAttribute('lang', currentLanguage);
+    }
+    document.title = t('docTitle');
+    if (typeof document.querySelectorAll !== 'function') return;
+    var texts = document.querySelectorAll('[data-text]');
+    for (var index = 0; index < texts.length; index += 1) {
+      var key = texts[index].getAttribute('data-text');
+      var value = key ? t(key) : '';
+      if (value !== '') texts[index].textContent = value;
+    }
+    var labels = document.querySelectorAll('[data-label]');
+    for (var other = 0; other < labels.length; other += 1) {
+      var labelKey = labels[other].getAttribute('data-label');
+      var labelValue = labelKey ? t(labelKey) : '';
+      if (labelValue !== '') labels[other].setAttribute('aria-label', labelValue);
+    }
+  }
+
+  /** Applies a language and rewrites every rendered surface from it. */
+  function applyLanguage(language) {
+    currentLanguage = language === 'ru' ? 'ru' : 'en';
+    applyChrome();
+    if (view === null || halted) {
+      renderNotice();
+      return;
+    }
+    renderStatus();
+    renderNotice();
+    renderSummary();
+    renderAlert();
+    renderProfiles();
+    renderLog();
+    renderPreferenceControls();
+  }
+
+  function renderStatus() {
+    setText('status-text', format(statusKey, statusVars));
     var pill = byId('status');
     if (!pill) return;
     pill.className =
       'live ' +
-      (tone === 'ok' ? 'live--ok' : tone === 'error' ? 'live--error' : 'live--wait');
+      (statusTone === 'ok' ? 'live--ok' : statusTone === 'error' ? 'live--error' : 'live--wait');
   }
 
-  function setNotice(text) {
+  function setStatus(key, tone, vars) {
+    statusKey = typeof key === 'string' && key !== '' ? key : 'statusConnecting';
+    statusTone = tone === 'ok' || tone === 'error' ? tone : 'wait';
+    statusVars = vars === undefined ? null : vars;
+    renderStatus();
+  }
+
+  function renderNotice() {
     var element = byId('notice');
     if (!element) return;
-    if (typeof text === 'string' && text !== '') {
-      element.textContent = text;
-      element.hidden = false;
-    } else {
+    var message = noticeKey === '' ? '' : format(noticeKey, noticeVars);
+    if (message === '') {
       element.textContent = '';
       element.hidden = true;
+      return;
     }
+    element.textContent = message;
+    element.hidden = false;
   }
 
-  function holdNotice(text) {
-    setNotice(text);
+  function setNotice(key, vars) {
+    noticeKey = typeof key === 'string' ? key : '';
+    noticeVars = vars === undefined ? null : vars;
+    renderNotice();
+  }
+
+  function holdNotice(key, vars) {
+    setNotice(key, vars);
     noticeHoldUntil = Date.now() + NOTICE_HOLD_MS;
   }
 
@@ -1056,13 +1717,217 @@ export function renderLiveShell(nonce: string): string {
     }).then(function (response) {
       return response.json().then(
         function (data) {
-          return { status: response.status, ok: response.ok, data: data };
+          return {
+            status: response.status,
+            ok: response.ok,
+            data: data,
+            response: response
+          };
         },
         function () {
-          return { status: response.status, ok: response.ok, data: null };
+          return {
+            status: response.status,
+            ok: response.ok,
+            data: null,
+            response: response
+          };
         }
       );
     });
+  }
+
+  /**
+   * Reads the preference pair from an accepted /view response. Both headers
+   * must be present and valid together; a missing 'headers.get', a missing
+   * header or an out-of-range value returns null, which disables the
+   * preference controls and leaves the current language alone.
+   */
+  function readPreferenceHeaders(response) {
+    if (
+      !response ||
+      !response.headers ||
+      typeof response.headers.get !== 'function'
+    ) {
+      return null;
+    }
+    var language = null;
+    var traversal = null;
+    try {
+      language = response.headers.get(LANGUAGE_HEADER);
+      traversal = response.headers.get(TRAVERSAL_HEADER);
+    } catch (error) {
+      return null;
+    }
+    if (language !== 'en' && language !== 'ru') return null;
+    if (traversal !== '0' && traversal !== '1') return null;
+    return {
+      language: language,
+      automaticTraversal: traversal === '1'
+    };
+  }
+
+  /** Parses the complete preference record; an inexact payload is ignored. */
+  function parsePreferenceReply(payload) {
+    if (!isObject(payload)) return null;
+    if (Object.keys(payload).length !== PREFERENCES_REPLY_KEYS.length) return null;
+    if (!own(payload, 'language') || !own(payload, 'automaticTraversal')) {
+      return null;
+    }
+    if (payload.language !== 'en' && payload.language !== 'ru') return null;
+    if (typeof payload.automaticTraversal !== 'boolean') return null;
+    return {
+      language: payload.language,
+      automaticTraversal: payload.automaticTraversal
+    };
+  }
+
+  /**
+   * Applies a server-confirmed preference record. Nothing here is optimistic:
+   * the values come from a reply or from the view headers, never from the
+   * control the user just touched.
+   */
+  function applyPreferences(preferences) {
+    if (!isObject(preferences)) return;
+    preferenceReady = true;
+    automaticTraversal = preferences.automaticTraversal === true;
+    renderedStamp = '';
+    applyLanguage(preferences.language === 'ru' ? 'ru' : 'en');
+  }
+
+  /**
+   * Drops every view request already in flight. Their replies no longer match
+   * the counter, so a late poll cannot publish state that a write superseded.
+   */
+  function invalidatePolls() {
+    viewSeq += 1;
+    appliedSeq = viewSeq;
+  }
+
+  /**
+   * Saves exactly one preference field. The body carries a single key, the
+   * control stays disabled while the request runs, earlier polls are dropped
+   * and there is no retry: a failure restores the controls to server state and
+   * reports it, and the caller refreshes afterwards.
+   */
+  function savePreference(field, value) {
+    if (halted || session === '' || view === null) return;
+    if (busy || saving) {
+      renderPreferenceControls();
+      return;
+    }
+    if (!preferenceReady) {
+      renderPreferenceControls();
+      return;
+    }
+    var body;
+    if (field === 'language') {
+      if (value !== 'en' && value !== 'ru') return;
+      body = { language: value };
+    } else if (field === 'automaticTraversal') {
+      body = { automaticTraversal: value === true };
+    } else {
+      return;
+    }
+    var keys = Object.keys(body);
+    if (
+      keys.length !== 1 ||
+      keys[0] !== field ||
+      PREFERENCE_KEYS.indexOf(field) < 0
+    ) {
+      return;
+    }
+
+    saving = true;
+    preferenceEpoch += 1;
+    invalidatePolls();
+    setBusy(true);
+    setNotice('noticePreferenceSaving');
+
+    post(ROUTES.preferences, body, session)
+      .then(function (reply) {
+        saving = false;
+        setBusy(false);
+        if (halted) return;
+        if (reply.status === 401 || reply.status === 403) {
+          haltInactiveSession();
+          return;
+        }
+        var parsed = parsePreferenceReply(reply.data);
+        if (parsed !== null) {
+          applyPreferences(parsed);
+          holdNotice('noticePreferencesSaved');
+          refresh(true);
+          return;
+        }
+        if (reply.status === 503) {
+          setNotice('noticePreferencesUnavailable');
+        } else {
+          setNotice('noticePreferencesFailed');
+        }
+        renderPreferenceControls();
+        refresh(true);
+      })
+      .catch(function () {
+        saving = false;
+        setBusy(false);
+        if (halted) return;
+        if (idleExpired()) {
+          expireSession();
+          return;
+        }
+        setNotice('noticePreferencesFailed');
+        renderPreferenceControls();
+        refresh(true);
+      });
+  }
+
+  /**
+   * Validates one /next reply. Activation accepts a scheduled or ineligible
+   * continuation, and 'not-requested' only when no continuation was asked for;
+   * the terminal outcomes carry an optional recovery field. Anything else is a
+   * mismatch and is never treated as success.
+   */
+  function parseNextReply(payload, resume) {
+    if (!isObject(payload)) return null;
+    var outcome = typeof payload.outcome === 'string' ? payload.outcome : '';
+    var recovery = typeof payload.recovery === 'string' ? payload.recovery : '';
+    if (outcome === 'activated') {
+      if (recovery === 'scheduled' || recovery === 'ineligible') {
+        return { outcome: outcome, recovery: recovery };
+      }
+      if (recovery === 'not-requested' && resume !== true) {
+        return { outcome: outcome, recovery: recovery };
+      }
+      return null;
+    }
+    if (
+      outcome === 'no-candidate' ||
+      outcome === 'stale' ||
+      outcome === 'failed' ||
+      outcome === 'unavailable'
+    ) {
+      if (recovery !== '' && recovery !== 'not-requested') return null;
+      return {
+        outcome: outcome,
+        recovery: recovery === '' ? 'not-requested' : recovery
+      };
+    }
+    return null;
+  }
+
+  /** Copy key for a validated /next reply. */
+  function nextMessage(payload, resume) {
+    var reply = parseNextReply(payload, resume);
+    if (reply === null) return 'nextMismatch';
+    if (reply.outcome === 'activated') {
+      if (reply.recovery === 'scheduled') return 'nextActivatedScheduled';
+      if (reply.recovery === 'ineligible') return 'nextActivatedIneligible';
+      return 'nextActivatedPlain';
+    }
+    if (reply.outcome === 'no-candidate') return 'nextNoCandidate';
+    if (reply.outcome === 'stale') return 'nextStale';
+    if (reply.outcome === 'failed') return 'nextFailed';
+    return 'nextUnavailable';
   }
 
   function takeLaunch() {
@@ -1142,11 +2007,8 @@ export function renderLiveShell(nonce: string): string {
     idleDeadline = 0;
     stopIdle();
     halt();
-    setStatus('Сессия закрыта', 'error');
-    setNotice(
-      'Сессия закрыта после 15 минут без переключений: данные профилей удалены со страницы. ' +
-        'Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation, чтобы продолжить.'
-    );
+    setStatus('statusSessionClosed', 'error');
+    setNotice('noticeSessionExpired');
   }
 
   function refresh(force) {
@@ -1160,6 +2022,7 @@ export function renderLiveShell(nonce: string): string {
     if (inFlight > 0 && force !== true) return;
     var seq = viewSeq + 1;
     viewSeq = seq;
+    var epoch = preferenceEpoch;
     inFlight += 1;
     post(ROUTES.view, {}, session)
       .then(function (reply) {
@@ -1179,23 +2042,28 @@ export function renderLiveShell(nonce: string): string {
           return;
         }
         if (!reply.ok || !isObject(reply.data)) {
-          setStatus('Нет данных', 'error');
-          setNotice('Сервер не вернул данные. Повтор через 2 секунды.');
+          setStatus('statusNoData', 'error');
+          setNotice('noticeNoData');
           schedule();
           return;
         }
         releaseNotice();
         var failed = false;
+        var applied = false;
         try {
-          apply(reply.data);
+          applied = apply(reply.data, reply.response, epoch) === true;
         } catch (error) {
           failed = true;
         }
         if (failed) {
-          setStatus('Ошибка отображения', 'error');
-          setNotice(
-            'Данные получены, но отобразить их не удалось. Повтор через 2 секунды.'
-          );
+          setStatus('statusRenderError', 'error');
+          setNotice('noticeRenderFailed');
+        } else if (applied && !hidden()) {
+          /*
+           * Activity is a current, accepted view in a visible tab: hidden,
+           * stale, failed, malformed and expired replies never reach here.
+           */
+          renewIdle();
         }
         schedule();
       })
@@ -1206,12 +2074,8 @@ export function renderLiveShell(nonce: string): string {
           expireSession();
           return;
         }
-        setStatus('Нет связи', 'error');
-        setNotice(
-          'Нет связи с локальным сервером. Повтор через 2 секунды. ' +
-            'Если панель не отвечает после 15 минут бездействия, сервер остановил приём запросов: ' +
-            'включите панель заново — перезагрузите плагин, повторите включение и откройте новый файл запуска.'
-        );
+        setStatus('statusNoConnection', 'error');
+        setNotice('noticeNoConnection');
         schedule();
       });
   }
@@ -1239,20 +2103,20 @@ export function renderLiveShell(nonce: string): string {
     idleDeadline = 0;
     renderedStamp = '';
     noticeHoldUntil = 0;
+    saving = false;
     view = null;
     entries = [];
     logPage = 0;
     buttons = [];
-    setStatus('Сессия завершена', 'error');
-    setNotice(
-      'Ключ панели больше не действует. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation и повторите.'
-    );
+    setStatus('statusSessionEnded', 'error');
+    setNotice('noticeHalted');
     clear(byId('profiles-body'));
     clear(byId('log-body'));
     clear(byId('alert'));
     hide('summary');
     hide('profiles-section');
     hide('log-section');
+    renderPreferenceControls();
     show('launcher-section');
   }
 
@@ -1264,15 +2128,22 @@ export function renderLiveShell(nonce: string): string {
    */
   function haltInactiveSession() {
     halt();
-    setNotice(
-      'Сессия истекла или была заменена при открытии другой панели. ' +
-        'Откройте dashboard-launch.html заново.'
-    );
+    setNotice('noticeHaltReplaced');
   }
 
-  function apply(rawView) {
+  /**
+   * Applies one /view payload and reports acceptance. Returns true only when
+   * the reply carried a usable data object and the view reached the page; a
+   * malformed payload returns false, and a render failure propagates to the
+   * caller. Only true counts as activity for the session window.
+   *
+   * Preference headers are read only from a reply that belongs to the current
+   * write epoch and only while no save or switch owns the controls, so a poll
+   * issued before a save can never publish a superseded preference.
+   */
+  function apply(rawView, response, epoch) {
     var picked = pick(rawView, VIEW_KEYS);
-    if (!isObject(picked.data)) return;
+    if (!isObject(picked.data)) return false;
     var data = picked.data;
     view = {
       data: data,
@@ -1281,9 +2152,28 @@ export function renderLiveShell(nonce: string): string {
       recoverable: picked.recoverable === true
     };
     entries = mergeEntries(data, Array.isArray(picked.history) ? picked.history : []);
-    setStatus('Подключено · ' + formatDate(Date.now()), 'ok');
+    setStatus('statusConnected', 'ok', { time: formatDate(Date.now()) });
+
+    var languageChanged = false;
+    if (!busy && !saving && typeof epoch === 'number' && epoch === preferenceEpoch) {
+      var snapshot = readPreferenceHeaders(response);
+      if (snapshot === null) {
+        preferenceReady = false;
+      } else {
+        preferenceReady = true;
+        automaticTraversal = snapshot.automaticTraversal === true;
+        if (snapshot.language !== currentLanguage) {
+          currentLanguage = snapshot.language;
+          languageChanged = true;
+        }
+      }
+    }
+    if (languageChanged) applyChrome();
+
     var stamp = stampOf(picked);
-    if (stamp !== '' && stamp === renderedStamp && !busy) return;
+    if (stamp !== '' && stamp === renderedStamp && !busy && !languageChanged) {
+      return true;
+    }
     show('summary');
     show('profiles-section');
     show('log-section');
@@ -1292,7 +2182,9 @@ export function renderLiveShell(nonce: string): string {
     renderAlert();
     renderProfiles();
     renderLog();
+    renderPreferenceControls();
     renderedStamp = busy ? '' : stamp;
+    return true;
   }
 
   function stampOf(picked) {
@@ -1416,14 +2308,14 @@ export function renderLiveShell(nonce: string): string {
     if (statActive) {
       statActive.className = active === null ? 'stat' : 'stat stat--active';
     }
-    setText('stat-active-value', active === null ? 'Не определён' : '#' + active);
+    setText('stat-active-value', active === null ? t('statActiveNone') : '#' + active);
     setText(
       'stat-active-hint',
       active === null
-        ? 'Нет данных об активном профиле'
+        ? t('statActiveHintNone')
         : known
-          ? 'Текущий профиль'
-          : 'В списке профилей не найден'
+          ? t('statActiveHintCurrent')
+          : t('statActiveHintMissing')
     );
     setText('stat-profiles', String(cards.length));
     setText(
@@ -1441,25 +2333,31 @@ export function renderLiveShell(nonce: string): string {
     if (!newest || newest.entry !== 'exhausted') return;
     var alert = node('div', 'alert');
     alert.setAttribute('role', 'note');
-    alert.appendChild(node('p', 'alert__title', 'Все профили исчерпаны'));
+    alert.appendChild(node('p', 'alert__title', t('alertTitle')));
     alert.appendChild(
       node(
         'p',
         'alert__text',
-        'Последнее событие: ' +
-          formatDate(newest.at) +
-          '. Причина: ' +
-          reasonLabel(newest.reason) +
-          '. Затронуто профилей: ' +
-          newest.profiles +
-          '. Пока хотя бы один профиль не восстановится, переключение невозможно.'
+        format('alertText', {
+          time: formatDate(newest.at),
+          reason: reasonLabel(newest.reason),
+          count: String(newest.profiles)
+        })
       )
     );
     slot.appendChild(alert);
   }
 
   function reasonLabel(reason) {
-    return (own(REASONS, reason) ? REASONS[reason] : REASONS.mixed).toLowerCase();
+    var entry = own(REASONS, reason) ? REASONS[reason] : REASONS.mixed;
+    var label = currentLanguage === 'ru' ? entry.ru : entry.en;
+    return label.toLowerCase();
+  }
+
+  function sourceLabel(key) {
+    if (!own(SOURCES, key)) return '';
+    var entry = SOURCES[key];
+    return currentLanguage === 'ru' ? entry.ru : entry.en;
   }
 
   function liveLabel(live) {
@@ -1468,9 +2366,9 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function blockReason(isActive, live) {
-    if (isActive) return 'Текущий профиль — переключение не требуется.';
-    if (!live) return 'Нет в текущем подключении: профиль остался только в истории.';
-    if (live.selectable !== true) return 'Профиль недоступен для переключения.';
+    if (isActive) return t('blockActive');
+    if (!live) return t('blockMissing');
+    if (live.selectable !== true) return t('blockUnselectable');
     return '';
   }
 
@@ -1481,11 +2379,11 @@ export function renderLiveShell(nonce: string): string {
     return wrap;
   }
 
-  function actionButton(text, primary, target, resume, blockedReason) {
+  function actionButton(label, primary, target, resume, blockedReason) {
     var button = node(
       'button',
       primary ? 'button button--primary' : 'button',
-      text
+      label
     );
     button.type = 'button';
     var blocked = blockedReason !== '' || halted;
@@ -1507,6 +2405,12 @@ export function renderLiveShell(nonce: string): string {
       button.disabled =
         value || halted || button.getAttribute('data-blocked') === '1';
     }
+    renderPreferenceControls();
+  }
+
+  /** True only when the server confirmed that automatic traversal is off. */
+  function manualTraversal() {
+    return preferenceReady && !automaticTraversal;
   }
 
   function profileCard(card) {
@@ -1523,7 +2427,7 @@ export function renderLiveShell(nonce: string): string {
       'article',
       isActive ? 'profile profile--active' : 'profile'
     );
-    var heading = node('h3', null, 'Профиль #' + number);
+    var heading = node('h3', null, format('profileTitle', { number: String(number) }));
     heading.id = 'live-profile-' + number;
     element.setAttribute('aria-labelledby', heading.id);
 
@@ -1533,13 +2437,13 @@ export function renderLiveShell(nonce: string): string {
     var label = liveLabel(live);
     if (label !== '') title.appendChild(node('span', 'profile__label', label));
     if (isActive) {
-      title.appendChild(node('span', 'badge badge--active', 'Активный'));
+      title.appendChild(node('span', 'badge badge--active', t('profileActive')));
     }
     head.appendChild(title);
 
     var last = node('p', 'profile__last');
     last.appendChild(
-      node('span', 'profile__last-label', 'Последнее использование:')
+      node('span', 'profile__last-label', t('profileLastLabel'))
     );
     last.appendChild(
       node(
@@ -1547,26 +2451,34 @@ export function renderLiveShell(nonce: string): string {
         'profile__last-value',
         usage && typeof usage.lastUsedAt === 'number'
           ? formatDate(usage.lastUsedAt)
-          : 'Ещё не использовался'
+          : t('profileNeverUsed')
       )
     );
     head.appendChild(last);
     element.appendChild(head);
 
     var counts = node('dl', 'counts');
-    counts.appendChild(countField('Запросы', usage ? count(usage.requests) : '—', false));
+    counts.appendChild(countField(t('profileRequests'), usage ? count(usage.requests) : '—', false));
     var errors = usage && typeof usage.errors === 'number' ? usage.errors : null;
     counts.appendChild(
-      countField('Ошибки', usage ? count(usage.errors) : '—', errors !== null && errors > 0)
+      countField(t('profileErrors'), usage ? count(usage.errors) : '—', errors !== null && errors > 0)
     );
     element.appendChild(counts);
 
+    /*
+     * With automatic traversal off the single "next working profile" action is
+     * the only switch affordance, so the cards carry no buttons at all. When
+     * the preference pair is unknown the shell keeps the per-profile switches,
+     * exactly as it behaved before preferences existed.
+     */
+    if (manualTraversal()) return element;
+
     var reason = blockReason(isActive, live);
     var actions = node('div', 'actions');
-    actions.appendChild(actionButton('Переключить', false, number, false, reason));
+    actions.appendChild(actionButton(t('actionSwitch'), false, number, false, reason));
     if (view && view.recoverable === true) {
       actions.appendChild(
-        actionButton('Переключить и продолжить', true, number, true, reason)
+        actionButton(t('actionSwitchResume'), true, number, true, reason)
       );
     }
     element.appendChild(actions);
@@ -1582,11 +2494,11 @@ export function renderLiveShell(nonce: string): string {
     return index;
   }
 
-  function pager(page, pageCount, label, onSelect) {
+  function pager(page, pageCount, labelKey, onSelect) {
     var nav = node('nav', 'pager');
-    nav.setAttribute('aria-label', label);
+    nav.setAttribute('aria-label', t(labelKey));
     nav.tabIndex = -1;
-    var previous = node('button', 'pager__step', 'Назад');
+    var previous = node('button', 'pager__step', t('pagerBack'));
     previous.type = 'button';
     previous.disabled = page <= 0;
     previous.addEventListener('click', function () {
@@ -1594,9 +2506,13 @@ export function renderLiveShell(nonce: string): string {
     });
     nav.appendChild(previous);
     nav.appendChild(
-      node('span', 'pager__count', 'Страница ' + (page + 1) + ' из ' + pageCount)
+      node(
+        'span',
+        'pager__count',
+        format('pagerPage', { page: String(page + 1), pageCount: String(pageCount) })
+      )
     );
-    var next = node('button', 'pager__step', 'Вперёд');
+    var next = node('button', 'pager__step', t('pagerForward'));
     next.type = 'button';
     next.disabled = page >= pageCount - 1;
     next.addEventListener('click', function () {
@@ -1622,13 +2538,9 @@ export function renderLiveShell(nonce: string): string {
 
     if (cards.length === 0) {
       var empty = node('div', 'empty');
-      empty.appendChild(node('p', 'empty__title', 'Профилей пока нет'));
+      empty.appendChild(node('p', 'empty__title', t('profilesEmptyTitle')));
       empty.appendChild(
-        node(
-          'p',
-          'empty__text',
-          'Список появится, когда OpenCode сообщит о подключённых профилях.'
-        )
+        node('p', 'empty__text', t('profilesEmptyText'))
       );
       host.appendChild(empty);
       return;
@@ -1658,11 +2570,12 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function profileWord(number) {
-    return number === null ? 'не определён' : '#' + number;
+    return number === null ? t('profileUnknown') : '#' + number;
   }
 
   function switchLabel(kind) {
-    return own(SWITCH_KINDS, kind) ? SWITCH_KINDS[kind] : SWITCH_KINDS.unknown;
+    var entry = own(SWITCH_KINDS, kind) ? SWITCH_KINDS[kind] : SWITCH_KINDS.unknown;
+    return currentLanguage === 'ru' ? entry.ru : entry.en;
   }
 
   function switchRow(entry) {
@@ -1677,7 +2590,10 @@ export function renderLiveShell(nonce: string): string {
       node(
         'span',
         'sr-only',
-        'профиль ' + profileWord(entry.from) + ' → профиль ' + profileWord(entry.to)
+        format('logRoute', {
+          from: profileWord(entry.from),
+          to: profileWord(entry.to)
+        })
       )
     );
     var route = node('span', 'switch__route');
@@ -1690,22 +2606,22 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function errorRow(entry) {
-    var cause = own(CAUSES, entry.cause)
-      ? CAUSES[entry.cause]
-      : CAUSES.unknown;
+    var cause = own(CAUSES, entry.cause) ? CAUSES[entry.cause] : CAUSES.unknown;
     var outcome = own(OUTCOMES, entry.outcome)
       ? OUTCOMES[entry.outcome]
       : OUTCOMES.observed;
+    var causeLabel = currentLanguage === 'ru' ? cause.ru : cause.en;
+    var outcomeLabel = currentLanguage === 'ru' ? outcome.ru : outcome.en;
 
     var item = node('li', 'switch switch--log');
     item.appendChild(timeNode(entry.at));
     var kind = node('span', 'switch__kind');
-    kind.appendChild(node('span', 'badge badge--' + cause[1], cause[0]));
+    kind.appendChild(node('span', 'badge badge--' + cause.tone, causeLabel));
     item.appendChild(kind);
 
     var detail = node('span', 'switch__detail');
     if (entry.profile === null) {
-      detail.appendChild(node('span', 'sr-only', 'профиль не определён'));
+      detail.appendChild(node('span', 'sr-only', t('profileUnknown')));
       var placeholder = node('span', 'pill pill--empty', '—');
       placeholder.setAttribute('aria-hidden', 'true');
       detail.appendChild(placeholder);
@@ -1714,21 +2630,20 @@ export function renderLiveShell(nonce: string): string {
     }
     var labels = [];
     for (var index = 0; index < entry.sources.length; index += 1) {
-      if (own(SOURCES, entry.sources[index])) {
-        labels.push(SOURCES[entry.sources[index]]);
-      }
+      var one = sourceLabel(entry.sources[index]);
+      if (one !== '') labels.push(one);
     }
     if (labels.length > 0) {
       detail.appendChild(
-        node('span', 'switch__sources', 'Источники: ' + labels.join(', '))
+        node('span', 'switch__sources', format('logSources', { sources: labels.join(', ') }))
       );
     }
     item.appendChild(detail);
 
     var outcomeWrap = node('span', 'switch__outcome');
-    outcomeWrap.appendChild(node('span', 'sr-only', 'Исход: '));
+    outcomeWrap.appendChild(node('span', 'sr-only', t('srOutcome')));
     outcomeWrap.appendChild(
-      node('span', 'badge badge--' + outcome[1], outcome[0])
+      node('span', 'badge badge--' + outcome.tone, outcomeLabel)
     );
     item.appendChild(outcomeWrap);
     return item;
@@ -1739,20 +2654,20 @@ export function renderLiveShell(nonce: string): string {
     item.appendChild(timeNode(entry.at));
     var kind = node('span', 'switch__kind');
     kind.appendChild(
-      node('span', 'badge badge--danger', 'Все профили исчерпаны')
+      node('span', 'badge badge--danger', t('logExhausted'))
     );
     item.appendChild(kind);
     var detail = node('span', 'switch__detail');
     detail.appendChild(
-      node('span', 'switch__sources', 'Причина: ' + reasonLabel(entry.reason))
+      node('span', 'switch__sources', format('logReason', { reason: reasonLabel(entry.reason) }))
     );
     detail.appendChild(
-      node('span', 'switch__sources', 'Затронуто профилей: ' + entry.profiles)
+      node('span', 'switch__sources', format('logAffected', { count: String(entry.profiles) }))
     );
     item.appendChild(detail);
     var outcomeWrap = node('span', 'switch__outcome');
     outcomeWrap.appendChild(
-      node('span', 'badge badge--danger', 'Ротация остановлена')
+      node('span', 'badge badge--danger', t('logStopped'))
     );
     item.appendChild(outcomeWrap);
     return item;
@@ -1767,13 +2682,9 @@ export function renderLiveShell(nonce: string): string {
 
     if (entries.length === 0) {
       var empty = node('div', 'empty');
-      empty.appendChild(node('p', 'empty__title', 'Событий пока нет'));
+      empty.appendChild(node('p', 'empty__title', t('logEmptyTitle')));
       empty.appendChild(
-        node(
-          'p',
-          'empty__text',
-          'Здесь появятся переключения, ошибки и оповещения об исчерпании профилей.'
-        )
+        node('p', 'empty__text', t('logEmptyText'))
       );
       host.appendChild(empty);
       return;
@@ -1792,7 +2703,58 @@ export function renderLiveShell(nonce: string): string {
     panel.appendChild(list);
     host.appendChild(panel);
     if (pageCount > 1) {
-      host.appendChild(pager(logPage, pageCount, 'Страницы журнала', goLogPage));
+      host.appendChild(pager(logPage, pageCount, 'pagerLog', goLogPage));
+    }
+  }
+
+  /**
+   * Renders the preference panel and the single next-profile action from
+   * server state. It also restores the controls after a failed save, because
+   * nothing is applied optimistically: the select and the checkbox always show
+   * the last confirmed values.
+   */
+  function renderPreferenceControls() {
+    var panel = byId('prefs-panel');
+    var select = byId('prefs-language');
+    var toggle = byId('prefs-auto');
+    var note = byId('prefs-note');
+    var nextPanel = byId('next-panel');
+    var nextButton = byId('next-button');
+    var live = view !== null && !halted;
+    var ready = preferenceReady && live;
+    var locked = busy || saving || halted || !ready;
+
+    if (panel) panel.hidden = !live;
+    if (select) {
+      select.disabled = locked;
+      select.value = currentLanguage;
+    }
+    if (toggle) {
+      toggle.checked = automaticTraversal;
+      toggle.disabled = locked;
+    }
+    if (note) {
+      if (ready) {
+        note.textContent = '';
+        note.hidden = true;
+      } else if (live) {
+        note.textContent = t('prefsUnavailable');
+        note.hidden = false;
+      } else {
+        note.textContent = '';
+        note.hidden = true;
+      }
+    }
+
+    var manual = live && preferenceReady && !automaticTraversal;
+    if (nextPanel) nextPanel.hidden = !manual;
+    if (nextButton) {
+      nextButton.disabled =
+        !manual ||
+        locked ||
+        view === null ||
+        typeof view.revision !== 'string' ||
+        view.revision === '';
     }
   }
 
@@ -1804,32 +2766,18 @@ export function renderLiveShell(nonce: string): string {
       ? payload.recovery
       : '';
     if (outcome === 'activated') {
-      if (recovery === 'scheduled') {
-        return 'Профиль переключён. Продолжение запланировано.';
-      }
+      if (recovery === 'scheduled') return 'switchScheduled';
       if (recovery === 'ineligible') {
-        return resume
-          ? 'Профиль переключён, но продолжение не запланировано: подходящий прерванный ход не найден.'
-          : 'Профиль переключён.';
+        return resume ? 'switchIneligibleResume' : 'switchDone';
       }
-      return 'Профиль переключён.';
+      return 'switchDone';
     }
-    if (outcome === 'already-active') {
-      return 'Профиль уже активен: переключение не потребовалось.';
-    }
-    if (outcome === 'stale') {
-      return 'Состояние изменилось до обработки запроса: профиль не переключён. Данные обновлены — выберите профиль ещё раз.';
-    }
-    if (outcome === 'busy') {
-      return 'Другое переключение ещё выполняется: запрос не применён. Повторите через пару секунд.';
-    }
-    if (outcome === 'unavailable') {
-      return 'Переключение недоступно: список профилей прочитать не удалось. Проверьте панель и повторите.';
-    }
-    if (outcome === 'failed') {
-      return 'Переключение не удалось: профиль не активирован. Причина — в журнале событий.';
-    }
-    return 'Запрос отправлен. Итог смотрите в журнале событий.';
+    if (outcome === 'already-active') return 'switchAlreadyActive';
+    if (outcome === 'stale') return 'switchStale';
+    if (outcome === 'busy') return 'switchBusy';
+    if (outcome === 'unavailable') return 'switchUnavailable';
+    if (outcome === 'failed') return 'switchFailed';
+    return 'switchSent';
   }
 
   function submit(target, resume) {
@@ -1843,14 +2791,12 @@ export function renderLiveShell(nonce: string): string {
       exact = keys[index] === SWITCH_KEYS[index];
     }
     if (!exact) {
-      setNotice('Запрос переключения не сформирован: неожиданный набор полей.');
+      setNotice('noticeBadSwitchBody');
       return;
     }
 
     setBusy(true);
-    setNotice(
-      resume ? 'Переключение с продолжением…' : 'Переключение…'
-    );
+    setNotice(resume ? 'noticeSwitchingResume' : 'noticeSwitching');
 
     post(ROUTES.switching, body, session)
       .then(function (reply) {
@@ -1868,22 +2814,16 @@ export function renderLiveShell(nonce: string): string {
           return;
         }
         if (reply.status === 409) {
-          setNotice(
-            'Состояние изменилось во время запроса. Данные обновлены — выберите профиль ещё раз.'
-          );
+          setNotice('noticeSwitchStale409');
           refresh(true);
           return;
         }
         if (!reply.ok) {
-          setNotice(
-            'Переключение не выполнено: сервер ответил ошибкой ' +
-              reply.status +
-              '. Повтор произойдёт при следующем выборе.'
-          );
+          setNotice('noticeSwitchHttpError', { status: String(reply.status) });
           refresh(true);
           return;
         }
-        setNotice('Запрос отправлен. Итог смотрите в журнале событий.');
+        setNotice('noticeSwitchSent');
         refresh(true);
       })
       .catch(function () {
@@ -1893,28 +2833,85 @@ export function renderLiveShell(nonce: string): string {
           expireSession();
           return;
         }
-        setNotice(
-          'Ответ не получен: переключение не подтверждено. Проверьте журнал через 2 секунды.'
-        );
+        setNotice('noticeSwitchNoReply');
+      });
+  }
+
+  /**
+   * Advances to the next working profile when automatic traversal is off. The
+   * body is exactly the view revision plus the explicit resume flag, and the
+   * request never tests a quota: the reply says whether a continuation was
+   * scheduled, and the plain activation message states that quota is unverified.
+   */
+  function submitNext() {
+    if (busy || halted || session === '' || view === null) return;
+    if (!manualTraversal()) return;
+
+    var body = { revision: view.revision, resume: view.recoverable === true };
+    var keys = Object.keys(body);
+    var exact = keys.length === NEXT_KEYS.length;
+    for (var index = 0; exact && index < NEXT_KEYS.length; index += 1) {
+      exact = keys[index] === NEXT_KEYS[index];
+    }
+    if (!exact) {
+      setNotice('noticeBadNextBody');
+      return;
+    }
+
+    setBusy(true);
+    invalidatePolls();
+    setNotice('noticeNextSwitching');
+
+    post(ROUTES.next, body, session)
+      .then(function (reply) {
+        setBusy(false);
+        if (halted) return;
+        if (reply.status === 401 || reply.status === 403) {
+          haltInactiveSession();
+          return;
+        }
+        if (parseNextReply(reply.data, body.resume) !== null) {
+          holdNotice(nextMessage(reply.data, body.resume));
+          refresh(true);
+          return;
+        }
+        if (reply.status === 409) {
+          setNotice('noticeNextStale');
+          refresh(true);
+          return;
+        }
+        if (reply.status === 503) {
+          setNotice('noticeNextUnavailable');
+          refresh(true);
+          return;
+        }
+        setNotice('noticeNextMismatch');
+        refresh(true);
+      })
+      .catch(function () {
+        setBusy(false);
+        if (halted) return;
+        if (idleExpired()) {
+          expireSession();
+          return;
+        }
+        setNotice('noticeNextNoReply');
+        refresh(true);
       });
   }
 
   function start(capability) {
     if (capability === '') {
-      setStatus('Нет ключа запуска', 'error');
-      setNotice(
-        'Панель открыта без ключа запуска. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation — без ключа данные не запрашиваются.'
-      );
+      setStatus('statusNoLaunch', 'error');
+      setNotice('noticeNoLaunch');
       return;
     }
-    setStatus('Подключение…', 'wait');
+    setStatus('statusConnecting', 'wait');
     post(ROUTES.bootstrap, {}, capability)
       .then(function (reply) {
         if (reply.status === 401 || reply.status === 403) {
-          setStatus('Ключ отклонён', 'error');
-          setNotice(
-            'Ключ запуска отклонён или уже использован. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation заново и повторите.'
-          );
+          setStatus('statusLaunchRejected', 'error');
+          setNotice('noticeLaunchRejected');
           return;
         }
         if (
@@ -1923,29 +2920,47 @@ export function renderLiveShell(nonce: string): string {
           typeof reply.data.token !== 'string' ||
           reply.data.token === ''
         ) {
-          setStatus('Сервер недоступен', 'error');
-          setNotice(
-            'Сервер не выдал сессию. Откройте приватный файл запуска dashboard-launch.html заново и повторите.'
-          );
+          setStatus('statusServerUnavailable', 'error');
+          setNotice('noticeBootstrapFailed');
           return;
         }
         session = reply.data.token;
         renewIdle();
-        setStatus('Подключено', 'ok');
+        setStatus('statusConnecting', 'ok');
         refresh();
       })
       .catch(function () {
-        setStatus('Нет связи', 'error');
-        setNotice(
-          'Локальный сервер не ответил. Проверьте, что панель управления включена, откройте приватный файл запуска dashboard-launch.html заново и повторите. После 15 минут бездействия сервер прекращает приём запросов — в этом случае включите панель заново перезагрузкой плагина и возьмите новый файл запуска.'
-        );
+        setStatus('statusNoConnection', 'error');
+        setNotice('noticeNoPrelaunchReply');
       });
+  }
+
+  var languageSelect = byId('prefs-language');
+  if (languageSelect && typeof languageSelect.addEventListener === 'function') {
+    languageSelect.addEventListener('change', function () {
+      savePreference('language', languageSelect.value);
+    });
+  }
+
+  var traversalToggle = byId('prefs-auto');
+  if (traversalToggle && typeof traversalToggle.addEventListener === 'function') {
+    traversalToggle.addEventListener('change', function () {
+      savePreference('automaticTraversal', traversalToggle.checked === true);
+    });
+  }
+
+  var nextAction = byId('next-button');
+  if (nextAction && typeof nextAction.addEventListener === 'function') {
+    nextAction.addEventListener('click', function () {
+      submitNext();
+    });
   }
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', onVisibility);
   }
 
+  applyChrome();
   start(takeLaunch());
 })();
   </script>

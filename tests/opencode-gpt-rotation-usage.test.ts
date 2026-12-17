@@ -429,7 +429,7 @@ test("handles concurrent flushes without losing or corrupting state", async () =
   });
 });
 
-test("never writes raw identifiers and regenerates a Russian offline dashboard", async () => {
+test("never writes raw identifiers and regenerates English and Russian offline dashboards", async () => {
   await withDir(async (dir) => {
     let now = 1000;
     const rawA = "cred-RAW-7f3a9c";
@@ -449,23 +449,106 @@ test("never writes raw identifiers and regenerates a Russian offline dashboard",
     await usage.flush();
 
     const json = await readFile(join(dir, "usage.json"), "utf8");
-    const html1 = await readFile(join(dir, "usage.html"), "utf8");
+    const htmlEn = await readFile(join(dir, "usage.html"), "utf8");
+    const htmlRu = await readFile(join(dir, "usage.ru.html"), "utf8");
     for (const raw of [rawA, rawB, rawSession, rawMessage]) {
       assert.ok(!json.includes(raw), `usage.json leaked ${raw}`);
-      assert.ok(!html1.includes(raw), `usage.html leaked ${raw}`);
+      assert.ok(!htmlEn.includes(raw), `usage.html leaked ${raw}`);
+      assert.ok(!htmlRu.includes(raw), `usage.ru.html leaked ${raw}`);
     }
-    assert.match(html1, /[А-Яа-яЁё]/);
-    assert.ok(!/<script\b[^>]*\bsrc\s*=/i.test(html1));
-    assert.ok(!/<link\b[^>]*\bhref\s*=\s*["']https?:/i.test(html1));
-    assert.ok(!/<img\b[^>]*\bsrc\s*=\s*["']https?:/i.test(html1));
-    assert.ok(!/\bfetch\s*\(|\bXMLHttpRequest\b|\bWebSocket\b/.test(html1));
+    assert.match(htmlEn, /<html[^>]*\blang="en"/i);
+    assert.match(htmlRu, /<html[^>]*\blang="ru"/i);
+    assert.match(htmlEn, /Profile #1/);
+    assert.match(htmlRu, /Профиль #1/);
+    assert.match(htmlRu, /[А-Яа-яЁё]/);
+    for (const html of [htmlEn, htmlRu]) {
+      assert.ok(!/<script\b[^>]*\bsrc\s*=/i.test(html));
+      assert.ok(!/<link\b[^>]*\bhref\s*=\s*["']https?:/i.test(html));
+      assert.ok(!/<img\b[^>]*\bsrc\s*=\s*["']https?:/i.test(html));
+      assert.ok(!/\bfetch\s*\(|\bXMLHttpRequest\b|\bWebSocket\b/.test(html));
+    }
 
     now = 3000;
     usage.terminal(rawSession, `${rawMessage}-2`, rawB, true, { input: 9 });
     await usage.flush();
-    const html2 = await readFile(join(dir, "usage.html"), "utf8");
-    assert.notEqual(html2, html1);
-    assert.ok(!html2.includes(rawB));
+    const htmlEn2 = await readFile(join(dir, "usage.html"), "utf8");
+    const htmlRu2 = await readFile(join(dir, "usage.ru.html"), "utf8");
+    assert.notEqual(htmlEn2, htmlEn);
+    assert.notEqual(htmlRu2, htmlRu);
+    assert.ok(!htmlEn2.includes(rawB));
+    assert.ok(!htmlRu2.includes(rawB));
+  });
+});
+
+test("renders English and Russian dashboards from the same private snapshot", async () => {
+  await withDir(async (dir) => {
+    const rawA = "cred-RAW-EN-7f3a9c";
+    const rawB = "cred-RAW-RU-2b8d4e";
+    const rawSession = "sess-RAW-LANG-9b2c1d";
+    const rawMessage = "msg-RAW-LANG-4d1e6f";
+    const usage = createUsage(dir, () => 1000);
+    usage.inventory([rawA, rawB], rawA);
+    usage.terminal(rawSession, rawMessage, rawA, false, {
+      input: 12345,
+      output: 6789,
+    });
+    usage.switched(rawB);
+    await usage.flush();
+
+    const htmlEn = await readFile(join(dir, "usage.html"), "utf8");
+    const htmlRu = await readFile(join(dir, "usage.ru.html"), "utf8");
+    assert.match(htmlEn, /<html[^>]*\blang="en"/i);
+    assert.match(htmlRu, /<html[^>]*\blang="ru"/i);
+    assert.match(htmlEn, /Profile #1/);
+    assert.match(htmlRu, /Профиль #1/);
+    assert.notEqual(htmlEn, htmlRu);
+    for (const html of [htmlEn, htmlRu]) {
+      assert.ok(html.includes("12345"), "same input token snapshot");
+      assert.ok(html.includes("6789"), "same output token snapshot");
+      for (const raw of [rawA, rawB, rawSession, rawMessage]) {
+        assert.ok(!html.includes(raw), `dashboard leaked ${raw}`);
+      }
+    }
+    for (const name of ["usage.html", "usage.ru.html"]) {
+      const info = await stat(join(dir, name));
+      assert.equal(info.mode & 0o777, 0o600, `${name} must be owner-only`);
+    }
+  });
+});
+
+test("isolates a failed Russian dashboard write from the English page and accounting", async () => {
+  await withDir(async (dir) => {
+    await withDir(async (outside) => {
+      const victim = join(outside, "victim.html");
+      const victimContent = "<!doctype html><p>keep-me</p>";
+      await writeFile(victim, victimContent, { mode: 0o600 });
+      const link = join(dir, "usage.ru.html");
+      await symlink(victim, link);
+
+      const usage = createUsage(dir, () => 1000);
+      usage.inventory([ALPHA], ALPHA);
+      usage.terminal("s", "m1", ALPHA, false, { input: 43210 });
+      await usage.flush();
+
+      let state = await readState(dir);
+      assert.equal(state.profiles[0].requests, 1);
+      assert.equal(state.profiles[0].tokens.input, 43210);
+      const htmlEn = await readFile(join(dir, "usage.html"), "utf8");
+      assert.ok(htmlEn.includes("43210"));
+      assert.equal(await readFile(victim, "utf8"), victimContent);
+      assert.equal(await readlink(link), victim);
+
+      usage.terminal("s", "m2", ALPHA, false, { input: 7 });
+      await usage.flush();
+      state = await readState(dir);
+      assert.equal(state.profiles[0].requests, 2);
+      assert.equal(state.profiles[0].tokens.input, 43217);
+      const htmlEn2 = await readFile(join(dir, "usage.html"), "utf8");
+      assert.notEqual(htmlEn2, htmlEn);
+      assert.ok(htmlEn2.includes("43217"));
+      assert.equal(await readFile(victim, "utf8"), victimContent);
+      assert.equal(await readlink(link), victim);
+    });
   });
 });
 
@@ -475,7 +558,7 @@ test("writes private state and dashboard files", async () => {
     usage.inventory([ALPHA], ALPHA);
     usage.terminal("s", "m1", ALPHA, false, { input: 1 });
     await usage.flush();
-    for (const name of ["usage.json", "usage.html"]) {
+    for (const name of ["usage.json", "usage.html", "usage.ru.html"]) {
       const info = await stat(join(dir, name));
       assert.equal(info.mode & 0o777, 0o600, `${name} must be owner-only`);
     }

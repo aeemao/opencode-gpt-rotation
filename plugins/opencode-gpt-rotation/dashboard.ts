@@ -1,13 +1,20 @@
 /**
- * Self-contained Russian dashboard for opencode-gpt-rotation usage.
+ * Self-contained bilingual dashboard for opencode-gpt-rotation usage.
  *
  * Pure presentation: every interpolated value is a validated number, a bounded
- * enum member mapped to a fixed Russian label, or that label itself. No
- * scripts, remote resources, credentials or connection labels are emitted, and
- * pagination is plain fragment navigation so the page stays scriptless.
+ * enum member mapped to a fixed label in the rendered language, or that label
+ * itself. No scripts, remote resources, credentials or connection labels are
+ * emitted, and pagination is plain fragment navigation so the page stays
+ * scriptless.
+ *
+ * English renders `usage.html` and Russian renders `usage.ru.html`. The two are
+ * siblings: each links the other only when the sibling copy exists, and the
+ * switch is report-only — it reloads a static file and never writes the shared
+ * preference, which belongs to the live control panel.
  *
  * The page reloads itself locally every 10 seconds via meta refresh.
  */
+import type { Language } from './preferences.ts'
 import type {
   ErrorEntry,
   ExhaustionEntry,
@@ -18,6 +25,10 @@ import type { DashboardData } from './usage.ts'
 export type DashboardOptions = {
   history?: readonly HistoryEntry[]
   liveAvailable?: boolean
+  /** Output language; English by default, so `usage.html` stays canonical. */
+  language?: Language
+  /** Whether the Russian sibling `usage.ru.html` was published. */
+  alternateAvailable?: boolean
 }
 
 type TokenCounts = {
@@ -53,12 +64,6 @@ type SwitchView = {
 }
 
 const MAX_TIMESTAMP = 253_402_300_799_999
-
-const SWITCH_LABELS: Readonly<Record<SwitchKind, string>> = {
-  manual: 'Вручную',
-  auto: 'Автоматически — сбой',
-  unknown: 'Источник не определён',
-}
 
 const LOG_PAGE_SIZE = 10
 const MAX_SOURCES_PER_ENTRY = 5
@@ -96,23 +101,6 @@ type ExhaustionLogEntry = {
 }
 
 type LogEntry = SwitchLogEntry | ErrorLogEntry | ExhaustionLogEntry
-
-const CAUSE_LABELS: Readonly<Record<ErrorCause, string>> = {
-  quota: 'Лимит ChatGPT',
-  'workspace-quota': 'Лимит рабочего пространства',
-  'account-needs-auth': 'Требуется вход в аккаунт',
-  'account-invalid-user': 'Недопустимый пользователь',
-  'account-invalid-context': 'Недопустимый контекст входа',
-  'region-restricted': 'Ограничение по стране или региону',
-  forbidden: 'Доступ запрещён (403)',
-  transport: 'Сетевой сбой',
-  timeout: 'Тайм-аут',
-  'rate-limit': 'Общий лимит запросов (429)',
-  'provider-error': 'Ошибка провайдера',
-  'auth-unconfirmed': 'Вход без подтверждения',
-  'invalid-error': 'Некорректная ошибка в ответе',
-  unknown: 'Неизвестная причина',
-}
 
 const CAUSE_TONES: Readonly<Record<ErrorCause, BadgeTone>> = {
   quota: 'warn',
@@ -155,22 +143,389 @@ const OUTCOME_TONES: Readonly<Record<ErrorOutcome, BadgeTone>> = {
   'activation-failed': 'danger',
 }
 
-const EXHAUSTION_LABELS: Readonly<Record<ExhaustionReason, string>> = {
-  quota: 'Лимиты профилей',
-  account: 'Недоступность аккаунтов',
-  mixed: 'Лимиты и аккаунты',
+const TOKEN_KEYS: readonly (keyof TokenCounts)[] = [
+  'input',
+  'output',
+  'reasoning',
+  'cacheRead',
+  'cacheWrite',
+]
+
+/** The static copy carries both file names, so the pair never drifts apart. */
+const LANGUAGE_FILES: Readonly<Record<Language, string>> = {
+  en: 'usage.html',
+  ru: 'usage.ru.html',
 }
 
-const TOKEN_FIELDS: readonly {
-  key: keyof TokenCounts
-  label: string
-}[] = [
-  { key: 'input', label: 'Вход' },
-  { key: 'output', label: 'Выход' },
-  { key: 'reasoning', label: 'Рассуждения' },
-  { key: 'cacheRead', label: 'Кэш: чтение' },
-  { key: 'cacheWrite', label: 'Кэш: запись' },
-]
+const LANGUAGE_LABELS: Readonly<Record<Language, string>> = {
+  en: 'English',
+  ru: 'Русский',
+}
+
+/**
+ * Label sets. Every map is typed `Record<Union, string>`, so a new enum member
+ * fails to compile here instead of falling out of a page. The English maps are
+ * also the canonical closed sets that validate untrusted history input, which
+ * keeps validation independent of the language being rendered.
+ */
+type LabelSets = {
+  switch: Readonly<Record<SwitchKind, string>>
+  cause: Readonly<Record<ErrorCause, string>>
+  source: Readonly<Record<ErrorSource, string>>
+  outcome: Readonly<Record<ErrorOutcome, string>>
+  exhaustion: Readonly<Record<ExhaustionReason, string>>
+  token: Readonly<Record<keyof TokenCounts, string>>
+}
+
+type DateStyle = 'dotted' | 'iso'
+
+type LanguageStrings = LabelSets & {
+  /** Value of the document `lang` attribute. */
+  htmlLang: Language
+  dateStyle: DateStyle
+  title: string
+  eyebrow: string
+  heading: string
+  lede: string
+  live: string
+  navLabel: string
+  navSummary: string
+  navProfiles: string
+  navLog: string
+  launch: string
+  languageLabel: string
+  languageReportOnly: string
+  languageReportOnlyUnavailable: string
+  summaryLabel: string
+  statActive: string
+  statProfiles: string
+  statSwitches: string
+  statUnattributed: string
+  hintNoActive: string
+  hintCurrent: string
+  hintMissing: string
+  hintSnapshot: string
+  hintHistory: string
+  hintUnattributed: string
+  activeUnknown: string
+  timelineSince: string
+  timelineUpdated: string
+  noData: string
+  profilesTitle: string
+  profilesNote: string
+  logTitle: string
+  logNote: string
+  emptyProfilesTitle: string
+  emptyProfilesText: string
+  emptyLogTitle: string
+  emptyLogText: string
+  coverageLabel: string
+  coverageUnavailable: string
+  coverageZero: string
+  coverageZeroNote: string
+  coverageComplete: string
+  coverageOf: (covered: number, total: number) => string
+  coverageMissing: (missing: number) => string
+  coverageAria: (covered: number, total: number) => string
+  tokensTitle: string
+  tokensNone: string
+  tokensAbsent: string
+  tokensPartial: string
+  profileHeading: (number: number) => string
+  profileActive: string
+  profileLastUsed: string
+  profileNever: string
+  profileRequests: string
+  profileErrors: string
+  profileAriaUnknown: string
+  profileAria: (number: number) => string
+  sources: (sources: string) => string
+  outcomeLabel: string
+  exhaustedAll: string
+  exhaustedReason: (reason: string) => string
+  exhaustedAffected: (profiles: number) => string
+  rotationStopped: string
+  alertBody: (date: string, reason: string, profiles: number) => string
+  pageCaption: (page: number, total: number) => string
+  pageAria: (page: number, total: number) => string
+  pageLabel: string
+  pageOf: (total: number) => string
+  logPagerLabel: string
+  footerDisclaimer: string
+  footerNote: string
+  footerLive: string
+}
+
+/**
+ * All page copy. Counters, dates and enum labels are interpolated from
+ * validated values only, so no user data reaches the markup and the two
+ * documents stay byte-stable for a given input.
+ */
+const STRINGS: Readonly<Record<Language, LanguageStrings>> = {
+  en: {
+    htmlLang: 'en',
+    dateStyle: 'iso',
+    title: 'opencode-gpt-rotation — usage and switches',
+    eyebrow: 'Profile rotation',
+    heading: 'Usage and switches',
+    lede: 'A compact per-profile summary: requests, errors, tokens and the history of active-profile changes.',
+    live: 'Auto-refresh every 10 s',
+    navLabel: 'Dashboard sections',
+    navSummary: 'Statistics',
+    navProfiles: 'Profiles',
+    navLog: 'Journal',
+    launch: 'Open the control panel',
+    languageLabel: 'Language',
+    languageReportOnly:
+      'The language links switch only this static report. The shared language is set in the control panel and applies to every view.',
+    languageReportOnlyUnavailable:
+      'The language links switch only this static report. The shared language is set in the control panel, which is unavailable right now.',
+    summaryLabel: 'Key metrics',
+    statActive: 'Active profile',
+    statProfiles: 'Profiles',
+    statSwitches: 'Switches',
+    statUnattributed: 'Outside profiles',
+    hintNoActive: 'No active-profile data',
+    hintCurrent: 'Current profile',
+    hintMissing: 'Not in the profile list',
+    hintSnapshot: 'In the current snapshot',
+    hintHistory: 'In the history',
+    hintUnattributed: 'Not attributed to a profile',
+    activeUnknown: 'Not set',
+    timelineSince: 'Tracked since',
+    timelineUpdated: 'Updated',
+    noData: 'No data',
+    profilesTitle: 'Profiles',
+    profilesNote: 'Requests, errors and token coverage',
+    logTitle: 'Event journal',
+    logNote: 'Switches, errors and alerts — newest first',
+    emptyProfilesTitle: 'No profiles yet',
+    emptyProfilesText:
+      'The summary appears once OpenCode events are attributed to OpenAI OAuth profiles.',
+    emptyLogTitle: 'No events yet',
+    emptyLogText: 'Switches, errors and exhaustion alerts appear here.',
+    coverageLabel: 'Token coverage',
+    coverageUnavailable: 'Not enough data to estimate coverage.',
+    coverageZero: '0 of 0',
+    coverageZeroNote: 'No requests yet — token coverage is undefined.',
+    coverageComplete: 'Every request carries token data.',
+    coverageOf: (covered, total) => `${covered} of ${total}`,
+    coverageMissing: (missing) => `Requests without token data: ${missing}.`,
+    coverageAria: (covered, total) =>
+      `Token data recorded for ${covered} of ${total} requests`,
+    tokensTitle: 'Tokens',
+    tokensNone: 'No token data yet: no request carries an estimate.',
+    tokensAbsent: 'No token data.',
+    tokensPartial: 'Some token data is unavailable.',
+    profileHeading: (number) => `Profile #${number}`,
+    profileActive: 'Active',
+    profileLastUsed: 'Last used:',
+    profileNever: 'Never used',
+    profileRequests: 'Requests',
+    profileErrors: 'Errors',
+    profileAriaUnknown: 'profile not identified',
+    profileAria: (number) => `profile #${number}`,
+    sources: (sources) => `Sources: ${sources}`,
+    outcomeLabel: 'Outcome: ',
+    exhaustedAll: 'All profiles exhausted',
+    exhaustedReason: (reason) => `Reason: ${reason}`,
+    exhaustedAffected: (profiles) => `Profiles affected: ${profiles}`,
+    rotationStopped: 'Rotation stopped',
+    alertBody: (date, reason, profiles) =>
+      `Last event: ${date}. Reason: ${reason}. Profiles affected: ${profiles}. Switching stays unavailable until at least one profile recovers.`,
+    pageCaption: (page, total) => `Page ${page} of ${total}`,
+    pageAria: (page, total) => `Page ${page} of ${total}`,
+    pageLabel: 'Page',
+    pageOf: (total) => `of ${total}`,
+    logPagerLabel: 'Journal pages',
+    footerDisclaimer: 'Estimated from OpenCode events, not billing data.',
+    footerNote:
+      'This page is local: no JavaScript and no external resources. It refreshes every 10 seconds and dates use local time.',
+    footerLive: ' The link above opens the control panel on this computer.',
+    switch: {
+      manual: 'Manual',
+      auto: 'Automatic — failure',
+      unknown: 'Source not identified',
+    },
+    cause: {
+      quota: 'ChatGPT limit',
+      'workspace-quota': 'Workspace limit',
+      'account-needs-auth': 'Account sign-in required',
+      'account-invalid-user': 'Invalid user',
+      'account-invalid-context': 'Invalid sign-in context',
+      'region-restricted': 'Country or region restriction',
+      forbidden: 'Access denied (403)',
+      transport: 'Network failure',
+      timeout: 'Timeout',
+      'rate-limit': 'Generic rate limit (429)',
+      'provider-error': 'Provider error',
+      'auth-unconfirmed': 'Unconfirmed sign-in',
+      'invalid-error': 'Malformed error in response',
+      unknown: 'Unknown cause',
+    },
+    source: {
+      step: 'step',
+      execution: 'execution',
+      tool: 'tool',
+      compaction: 'compaction',
+      retry: 'retry',
+    },
+    outcome: {
+      observed: 'Observed',
+      stopped: 'Rotation stopped',
+      suppressed: 'Suppressed',
+      switched: 'Switched',
+      'activation-failed': 'Activation failed',
+    },
+    exhaustion: {
+      quota: 'profile limits',
+      account: 'account unavailability',
+      mixed: 'limits and accounts',
+    },
+    token: {
+      input: 'Input',
+      output: 'Output',
+      reasoning: 'Reasoning',
+      cacheRead: 'Cache read',
+      cacheWrite: 'Cache write',
+    },
+  },
+  ru: {
+    htmlLang: 'ru',
+    dateStyle: 'dotted',
+    title: 'opencode-gpt-rotation — расход и переключения',
+    eyebrow: 'Ротация профилей',
+    heading: 'Расход и переключения',
+    lede: 'Компактная сводка по профилям: запросы, ошибки, токены и история смены активного профиля.',
+    live: 'Автообновление каждые 10 с',
+    navLabel: 'Разделы панели',
+    navSummary: 'Статистика',
+    navProfiles: 'Профили',
+    navLog: 'Журнал',
+    launch: 'Открыть панель управления',
+    languageLabel: 'Язык',
+    languageReportOnly:
+      'Ссылки языка переключают только этот статический отчёт. Общий язык задаётся в панели управления и действует во всех представлениях.',
+    languageReportOnlyUnavailable:
+      'Ссылки языка переключают только этот статический отчёт. Общий язык задаётся в панели управления, которая сейчас недоступна.',
+    summaryLabel: 'Ключевые показатели',
+    statActive: 'Активный профиль',
+    statProfiles: 'Профилей',
+    statSwitches: 'Переключений',
+    statUnattributed: 'Вне профилей',
+    hintNoActive: 'Нет данных об активном профиле',
+    hintCurrent: 'Текущий профиль',
+    hintMissing: 'В списке профилей не найден',
+    hintSnapshot: 'В текущей сводке',
+    hintHistory: 'В истории',
+    hintUnattributed: 'Не отнесено к профилю',
+    activeUnknown: 'Не определён',
+    timelineSince: 'Учёт с',
+    timelineUpdated: 'Обновлено',
+    noData: 'Нет данных',
+    profilesTitle: 'Профили',
+    profilesNote: 'Запросы, ошибки и покрытие токенов',
+    logTitle: 'Журнал событий',
+    logNote: 'Переключения, ошибки и оповещения — сначала новые',
+    emptyProfilesTitle: 'Профилей пока нет',
+    emptyProfilesText:
+      'Сводка появится, когда события OpenCode будут привязаны к профилям OpenAI OAuth.',
+    emptyLogTitle: 'Событий пока нет',
+    emptyLogText:
+      'Здесь появятся переключения, ошибки и оповещения об исчерпании профилей.',
+    coverageLabel: 'Покрытие токенов',
+    coverageUnavailable: 'Недостаточно данных для оценки покрытия.',
+    coverageZero: '0 из 0',
+    coverageZeroNote: 'Запросов пока нет — покрытие токенов не определено.',
+    coverageComplete: 'Данные о токенах есть для всех запросов.',
+    coverageOf: (covered, total) => `${covered} из ${total}`,
+    coverageMissing: (missing) => `Без данных о токенах: ${missing}.`,
+    coverageAria: (covered, total) =>
+      `Токены учтены по ${covered} из ${total} запросов`,
+    tokensTitle: 'Токены',
+    tokensNone:
+      'Данных о токенах пока нет: ни один запрос не содержит оценок.',
+    tokensAbsent: 'Данных о токенах нет.',
+    tokensPartial: 'Часть данных о токенах недоступна.',
+    profileHeading: (number) => `Профиль #${number}`,
+    profileActive: 'Активный',
+    profileLastUsed: 'Последнее использование:',
+    profileNever: 'Ещё не использовался',
+    profileRequests: 'Запросы',
+    profileErrors: 'Ошибки',
+    profileAriaUnknown: 'профиль не определён',
+    profileAria: (number) => `профиль #${number}`,
+    sources: (sources) => `Источники: ${sources}`,
+    outcomeLabel: 'Исход: ',
+    exhaustedAll: 'Все профили исчерпаны',
+    exhaustedReason: (reason) => `Причина: ${reason}`,
+    exhaustedAffected: (profiles) => `Затронуто профилей: ${profiles}`,
+    rotationStopped: 'Ротация остановлена',
+    alertBody: (date, reason, profiles) =>
+      `Последнее событие: ${date}. Причина: ${reason}. Затронуто профилей: ${profiles}. Пока хотя бы один профиль не восстановится, переключение невозможно.`,
+    pageCaption: (page, total) => `Страница ${page} из ${total}`,
+    pageAria: (page, total) => `Страница ${page} из ${total}`,
+    pageLabel: 'Страница',
+    pageOf: (total) => `из ${total}`,
+    logPagerLabel: 'Страницы журнала',
+    footerDisclaimer: 'Оценка по событиям OpenCode, не данные биллинга.',
+    footerNote:
+      'Страница локальная: без JavaScript и внешних ресурсов. Обновляется каждые 10 секунд, даты — по местному времени.',
+    footerLive: ' Ссылка выше открывает панель управления на этом компьютере.',
+    switch: {
+      manual: 'Вручную',
+      auto: 'Автоматически — сбой',
+      unknown: 'Источник не определён',
+    },
+    cause: {
+      quota: 'Лимит ChatGPT',
+      'workspace-quota': 'Лимит рабочего пространства',
+      'account-needs-auth': 'Требуется вход в аккаунт',
+      'account-invalid-user': 'Недопустимый пользователь',
+      'account-invalid-context': 'Недопустимый контекст входа',
+      'region-restricted': 'Ограничение по стране или региону',
+      forbidden: 'Доступ запрещён (403)',
+      transport: 'Сетевой сбой',
+      timeout: 'Тайм-аут',
+      'rate-limit': 'Общий лимит запросов (429)',
+      'provider-error': 'Ошибка провайдера',
+      'auth-unconfirmed': 'Вход без подтверждения',
+      'invalid-error': 'Некорректная ошибка в ответе',
+      unknown: 'Неизвестная причина',
+    },
+    source: {
+      step: 'шаг',
+      execution: 'выполнение',
+      tool: 'инструмент',
+      compaction: 'уплотнение',
+      retry: 'повтор',
+    },
+    outcome: {
+      observed: 'Наблюдение',
+      stopped: 'Ротация остановлена',
+      suppressed: 'Подавлено',
+      switched: 'Переключено',
+      'activation-failed': 'Активация не удалась',
+    },
+    exhaustion: {
+      quota: 'лимиты профилей',
+      account: 'недоступность аккаунтов',
+      mixed: 'лимиты и аккаунты',
+    },
+    token: {
+      input: 'Вход',
+      output: 'Выход',
+      reasoning: 'Рассуждения',
+      cacheRead: 'Кэш: чтение',
+      cacheWrite: 'Кэш: запись',
+    },
+  },
+}
+
+/** Unknown or absent input falls back to English, the canonical document. */
+function resolveLanguage(value: unknown): Language {
+  return value === 'ru' ? 'ru' : 'en'
+}
 
 const STYLES = `
 :root {
@@ -356,6 +711,44 @@ ol { padding: 0; list-style: none; }
 .dashboard-nav__link:focus-visible {
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
+}
+/*
+ * The language switch is a segmented control inside the same navigation block.
+ * The current document is marked by an aria-current attribute, which is also the
+ * visual state, so the control needs no extra class or script.
+ */
+.dashboard-nav__lang {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.dashboard-nav__lang-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 2px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1.3;
+  text-decoration: none;
+}
+.dashboard-nav__lang-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.dashboard-nav__lang-link:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 1px;
+}
+.dashboard-nav__lang-link[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 .dashboard-nav .launch { margin-left: auto; }
 h1 {
@@ -946,6 +1339,8 @@ a:focus-visible {
   .hero { margin-bottom: 16px; }
   .dashboard-nav { gap: 6px; padding: 7px 8px; }
   .dashboard-nav__link { flex: 1 1 auto; justify-content: center; }
+  .dashboard-nav__lang { flex: 1 1 auto; justify-content: center; }
+  .dashboard-nav__lang-link { flex: 1 1 auto; justify-content: center; }
   .dashboard-nav .launch { flex-basis: 100%; justify-content: center; margin-left: 0; }
   .section { margin-top: 22px; }
   .stat { padding: 13px 13px 12px; }
@@ -1002,22 +1397,35 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-function formatDate(at: number): string {
+/**
+ * Dates are built explicitly instead of through `toLocaleString`, so a render
+ * is identical on every machine: `dd.mm.yyyy` in Russian, ISO `yyyy-mm-dd` in
+ * English, both followed by a 24-hour clock in local time.
+ */
+function formatDate(at: number, style: DateStyle): string {
   const date = new Date(at)
-  return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${String(
-    date.getFullYear(),
-  ).padStart(4, '0')}, ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(
+  const clock = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(
     date.getSeconds(),
   )}`
+  const year = String(date.getFullYear()).padStart(4, '0')
+  if (style === 'iso') {
+    return `${year}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}, ${clock}`
+  }
+  return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${year}, ${clock}`
 }
 
-function timeMarkup(time: TimeValue, emptyLabel: string): string {
+function timeMarkup(
+  time: TimeValue,
+  emptyLabel: string,
+  copy: LanguageStrings,
+): string {
   if (time.state === 'valid') {
     return `<time datetime="${new Date(time.at).toISOString()}">${formatDate(
       time.at,
+      copy.dateStyle,
     )}</time>`
   }
-  return time.state === 'empty' ? emptyLabel : 'Нет данных'
+  return time.state === 'empty' ? emptyLabel : copy.noData
 }
 
 function formatCount(value: number | null): string {
@@ -1065,16 +1473,16 @@ function normalizeSwitch(raw: unknown, order: number): SwitchView | null {
   }
 }
 
-function renderCoverage(profile: ProfileView): string {
+function renderCoverage(profile: ProfileView, copy: LanguageStrings): string {
   const { requests, withTokens } = profile
 
   if (requests === null || withTokens === null) {
     return `<div class="coverage">
       <div class="coverage__row">
-        <span class="coverage__label">Покрытие токенов</span>
+        <span class="coverage__label">${copy.coverageLabel}</span>
         <span class="coverage__value">—</span>
       </div>
-      <p class="coverage__note">Недостаточно данных для оценки покрытия.</p>
+      <p class="coverage__note">${copy.coverageUnavailable}</p>
     </div>`
   }
 
@@ -1083,57 +1491,60 @@ function renderCoverage(profile: ProfileView): string {
   if (requests === 0) {
     return `<div class="coverage">
       <div class="coverage__row">
-        <span class="coverage__label">Покрытие токенов</span>
-        <span class="coverage__value">0 из 0</span>
+        <span class="coverage__label">${copy.coverageLabel}</span>
+        <span class="coverage__value">${copy.coverageZero}</span>
       </div>
-      <p class="coverage__note">Запросов пока нет — покрытие токенов не определено.</p>
+      <p class="coverage__note">${copy.coverageZeroNote}</p>
     </div>`
   }
 
   const missing = requests - covered
   const percent = Math.round((covered / requests) * 100)
   const noteClass = missing > 0 ? 'coverage__note--warn' : 'coverage__note--ok'
-  const note =
-    missing > 0
-      ? `Без данных о токенах: ${missing}.`
-      : 'Данные о токенах есть для всех запросов.'
+  const note = missing > 0 ? copy.coverageMissing(missing) : copy.coverageComplete
 
   return `<div class="coverage">
     <div class="coverage__row">
-      <span class="coverage__label">Покрытие токенов</span>
-      <span class="coverage__value">${covered} из ${requests} · ${percent}%</span>
+      <span class="coverage__label">${copy.coverageLabel}</span>
+      <span class="coverage__value">${copy.coverageOf(
+        covered,
+        requests,
+      )} · ${percent}%</span>
     </div>
-    <progress value="${covered}" max="${requests}" aria-label="Токены учтены по ${covered} из ${requests} запросов">${percent}%</progress>
+    <progress value="${covered}" max="${requests}" aria-label="${copy.coverageAria(
+      covered,
+      requests,
+    )}">${percent}%</progress>
     <p class="coverage__note ${noteClass}">${note}</p>
   </div>`
 }
 
-function tokenNote(profile: ProfileView): string {
-  const values = TOKEN_FIELDS.map((field) => profile.tokens[field.key])
+function tokenNote(profile: ProfileView, copy: LanguageStrings): string {
+  const values = TOKEN_KEYS.map((key) => profile.tokens[key])
   const nullCount = values.filter((value) => value === null).length
 
   if (profile.requests !== null && profile.withTokens !== null) {
     const covered = Math.min(profile.withTokens, profile.requests)
     if (profile.requests > 0 && covered === 0) {
-      return 'Данных о токенах пока нет: ни один запрос не содержит оценок.'
+      return copy.tokensNone
     }
   }
-  if (nullCount === values.length) return 'Данных о токенах нет.'
-  if (nullCount > 0) return 'Часть данных о токенах недоступна.'
+  if (nullCount === values.length) return copy.tokensAbsent
+  if (nullCount > 0) return copy.tokensPartial
   return ''
 }
 
-function renderTokens(profile: ProfileView): string {
-  const items = TOKEN_FIELDS.map(
-    (field) =>
-      `<div class="token"><dt>${field.label}</dt><dd>${formatCount(
-        profile.tokens[field.key],
+function renderTokens(profile: ProfileView, copy: LanguageStrings): string {
+  const items = TOKEN_KEYS.map(
+    (key) =>
+      `<div class="token"><dt>${copy.token[key]}</dt><dd>${formatCount(
+        profile.tokens[key],
       )}</dd></div>`,
   ).join('\n        ')
-  const note = tokenNote(profile)
+  const note = tokenNote(profile, copy)
 
   return `<div class="tokens">
-    <h4 class="tokens__title">Токены</h4>
+    <h4 class="tokens__title">${copy.tokensTitle}</h4>
     <dl class="tokens__grid">
       ${items}
     </dl>${
@@ -1146,48 +1557,51 @@ function renderProfileCard(
   profile: ProfileView,
   index: number,
   active: number | null,
+  copy: LanguageStrings,
 ): string {
   const isActive = active !== null && profile.number === active
   const cardClass = isActive ? 'profile profile--active' : 'profile'
   const current = isActive ? ' aria-current="true"' : ''
   const activeBadge = isActive
-    ? '\n        <span class="badge badge--active">Активный</span>'
+    ? `\n        <span class="badge badge--active">${copy.profileActive}</span>`
     : ''
   const errorsClass =
     profile.errors !== null && profile.errors > 0 ? ' count--danger' : ''
   const headingId = `profile-${index + 1}`
-  const lastUsed = timeMarkup(profile.lastUsed, 'Ещё не использовался')
+  const lastUsed = timeMarkup(profile.lastUsed, copy.profileNever, copy)
 
   return `<article class="${cardClass}" aria-labelledby="${headingId}"${current}>
   <header class="profile__head">
     <div class="profile__title">
-      <h3 id="${headingId}">Профиль #${profile.number}</h3>${activeBadge}
+      <h3 id="${headingId}">${copy.profileHeading(profile.number)}</h3>${activeBadge}
     </div>
     <p class="profile__last">
-      <span class="profile__last-label">Последнее использование:</span>
+      <span class="profile__last-label">${copy.profileLastUsed}</span>
       <span class="profile__last-value">${lastUsed}</span>
     </p>
   </header>
   <dl class="counts">
     <div class="count">
-      <dt>Запросы</dt>
+      <dt>${copy.profileRequests}</dt>
       <dd>${formatCount(profile.requests)}</dd>
     </div>
     <div class="count${errorsClass}">
-      <dt>Ошибки</dt>
+      <dt>${copy.profileErrors}</dt>
       <dd>${formatCount(profile.errors)}</dd>
     </div>
   </dl>
-  ${renderCoverage(profile)}
-  ${renderTokens(profile)}
+  ${renderCoverage(profile, copy)}
+  ${renderTokens(profile, copy)}
 </article>`
 }
 
-function profileAria(number: number | null): string {
-  return number === null ? 'профиль не определён' : `профиль #${number}`
+function profileAria(number: number | null, copy: LanguageStrings): string {
+  return number === null
+    ? copy.profileAriaUnknown
+    : copy.profileAria(number)
 }
 
-function renderSwitch(item: SwitchView): string {
+function renderSwitch(item: SwitchView, copy: LanguageStrings): string {
   const fromVisual = item.from === null ? '—' : `#${item.from}`
   const toVisual = item.to === null ? '—' : `#${item.to}`
   const fromClass = item.from === null ? 'pill pill--empty' : 'pill'
@@ -1196,12 +1610,15 @@ function renderSwitch(item: SwitchView): string {
   return `<li class="switch">
     <time class="switch__time" datetime="${new Date(
       item.at,
-    ).toISOString()}">${formatDate(item.at)}</time>
+    ).toISOString()}">${formatDate(item.at, copy.dateStyle)}</time>
     <span class="switch__kind"><span class="badge badge--${
       item.kind
-    }">${SWITCH_LABELS[item.kind]}</span></span>
+    }">${copy.switch[item.kind]}</span></span>
     <span class="switch__route">
-      <span class="sr-only">${profileAria(item.from)} → ${profileAria(item.to)}</span>
+      <span class="sr-only">${profileAria(item.from, copy)} → ${profileAria(
+        item.to,
+        copy,
+      )}</span>
       <span class="${fromClass}" aria-hidden="true">${fromVisual}</span>
       <span class="switch__arrow" aria-hidden="true">→</span>
       <span class="${toClass}" aria-hidden="true">${toVisual}</span>
@@ -1209,13 +1626,19 @@ function renderSwitch(item: SwitchView): string {
   </li>`
 }
 
-function lookupLabel<T extends string>(
+/**
+ * Membership test against a closed label map. The map keys are the canonical
+ * union members, so an unknown string from `error-history.json` is rejected
+ * before any label lookup, in either language.
+ */
+function isKnownKey<T extends string>(
   labels: Readonly<Record<T, string>>,
-  value: string,
-): string | null {
-  return Object.prototype.hasOwnProperty.call(labels, value)
-    ? labels[value as T]
-    : null
+  value: unknown,
+): value is T {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(labels, value)
+  )
 }
 
 function normalizeHistoryEntry(raw: unknown): LogEntry | null {
@@ -1225,27 +1648,27 @@ function normalizeHistoryEntry(raw: unknown): LogEntry | null {
 
   if (raw.kind === 'exhausted') {
     const profiles = asPositiveInteger(raw.profiles)
-    const reason =
-      typeof raw.reason === 'string'
-        ? lookupLabel(EXHAUSTION_LABELS, raw.reason)
-        : null
-    if (profiles === null || reason === null) return null
+    const reason = raw.reason
+    if (profiles === null || !isKnownKey(STRINGS.en.exhaustion, reason)) {
+      return null
+    }
     return {
       entry: 'exhausted',
       at,
       profiles,
-      reason: raw.reason as ExhaustionReason,
+      reason,
     }
   }
 
   if (raw.kind !== 'error') return null
-  const cause =
-    typeof raw.cause === 'string' ? lookupLabel(CAUSE_LABELS, raw.cause) : null
-  const outcome =
-    typeof raw.disposition === 'string'
-      ? lookupLabel(OUTCOME_LABELS, raw.disposition)
-      : null
-  if (cause === null || outcome === null) return null
+  const cause = raw.cause
+  const outcome = raw.disposition
+  if (
+    !isKnownKey(STRINGS.en.cause, cause) ||
+    !isKnownKey(STRINGS.en.outcome, outcome)
+  ) {
+    return null
+  }
 
   const rawSources: readonly unknown[] = Array.isArray(raw.sources)
     ? raw.sources
@@ -1253,11 +1676,9 @@ function normalizeHistoryEntry(raw: unknown): LogEntry | null {
   const sources: ErrorSource[] = []
   for (const candidate of rawSources) {
     if (sources.length >= MAX_SOURCES_PER_ENTRY) break
-    if (typeof candidate !== 'string') continue
-    if (lookupLabel(SOURCE_LABELS, candidate) === null) continue
-    const source = candidate as ErrorSource
-    if (sources.includes(source)) continue
-    sources.push(source)
+    if (!isKnownKey(STRINGS.en.source, candidate)) continue
+    if (sources.includes(candidate)) continue
+    sources.push(candidate)
   }
   if (sources.length === 0) return null
 
@@ -1268,9 +1689,9 @@ function normalizeHistoryEntry(raw: unknown): LogEntry | null {
     entry: 'error',
     at,
     profile,
-    cause: raw.cause as ErrorCause,
+    cause,
     sources,
-    outcome: raw.disposition as ErrorOutcome,
+    outcome,
   }
 }
 
@@ -1294,6 +1715,7 @@ function renderPaged(
   idPrefix: string,
   navLabel: string,
   pages: readonly string[],
+  copy: LanguageStrings,
 ): string {
   const total = pages.length
   if (total === 0) return ''
@@ -1303,7 +1725,10 @@ function renderPaged(
       const isDefault = index === 0
       const caption =
         total > 1
-          ? `\n        <p class="frag__caption">Страница ${index + 1} из ${total}</p>`
+          ? `\n        <p class="frag__caption">${copy.pageCaption(
+              index + 1,
+              total,
+            )}</p>`
           : ''
       return `<div class="frag${isDefault ? ' frag--default' : ''}" id="${idPrefix}-page-${index + 1}">${caption}
 ${inner}
@@ -1320,7 +1745,10 @@ ${fragments}
   const links = pages
     .map(
       (_, index) =>
-        `        <a class="pager__link" href="#${idPrefix}-page-${index + 1}" aria-label="Страница ${index + 1} из ${total}">${index + 1}</a>`,
+        `        <a class="pager__link" href="#${idPrefix}-page-${index + 1}" aria-label="${copy.pageAria(
+          index + 1,
+          total,
+        )}">${index + 1}</a>`,
     )
     .join('\n')
 
@@ -1328,88 +1756,134 @@ ${fragments}
 ${fragments}
       </div>
       <nav class="pager" aria-label="${navLabel}">
-        <span class="pager__label">Страница</span>
+        <span class="pager__label">${copy.pageLabel}</span>
 ${links}
-        <span class="pager__count">из ${total}</span>
+        <span class="pager__count">${copy.pageOf(total)}</span>
       </nav>`
 }
 
-function renderErrorRow(item: ErrorLogEntry): string {
+function renderErrorRow(item: ErrorLogEntry, copy: LanguageStrings): string {
   const profilePill =
     item.profile === null
-      ? '<span class="sr-only">профиль не определён</span><span class="pill pill--empty" aria-hidden="true">—</span>'
+      ? `<span class="sr-only">${copy.profileAriaUnknown}</span><span class="pill pill--empty" aria-hidden="true">—</span>`
       : `<span class="pill" aria-hidden="true">#${item.profile}</span>`
-  const sources = item.sources.map((source) => SOURCE_LABELS[source]).join(', ')
+  const sources = item.sources.map((source) => copy.source[source]).join(', ')
 
   return `<li class="switch switch--log">
     <time class="switch__time" datetime="${new Date(
       item.at,
-    ).toISOString()}">${formatDate(item.at)}</time>
+    ).toISOString()}">${formatDate(item.at, copy.dateStyle)}</time>
     <span class="switch__kind"><span class="badge badge--${
       CAUSE_TONES[item.cause]
-    }">${CAUSE_LABELS[item.cause]}</span></span>
-    <span class="switch__detail">${profilePill}<span class="switch__sources">Источники: ${sources}</span></span>
-    <span class="switch__outcome"><span class="sr-only">Исход: </span><span class="badge badge--${
+    }">${copy.cause[item.cause]}</span></span>
+    <span class="switch__detail">${profilePill}<span class="switch__sources">${copy.sources(
+      sources,
+    )}</span></span>
+    <span class="switch__outcome"><span class="sr-only">${
+      copy.outcomeLabel
+    }</span><span class="badge badge--${
       OUTCOME_TONES[item.outcome]
-    }">${OUTCOME_LABELS[item.outcome]}</span></span>
+    }">${copy.outcome[item.outcome]}</span></span>
   </li>`
 }
 
-function renderExhaustedRow(item: ExhaustionLogEntry): string {
+function renderExhaustedRow(
+  item: ExhaustionLogEntry,
+  copy: LanguageStrings,
+): string {
   return `<li class="switch switch--log switch--alert">
     <time class="switch__time" datetime="${new Date(
       item.at,
-    ).toISOString()}">${formatDate(item.at)}</time>
-    <span class="switch__kind"><span class="badge badge--danger">Все профили исчерпаны</span></span>
+    ).toISOString()}">${formatDate(item.at, copy.dateStyle)}</time>
+    <span class="switch__kind"><span class="badge badge--danger">${
+      copy.exhaustedAll
+    }</span></span>
     <span class="switch__detail">
-      <span class="switch__sources">Причина: ${EXHAUSTION_LABELS[
-        item.reason
-      ].toLowerCase()}</span>
-      <span class="switch__sources">Затронуто профилей: ${item.profiles}</span>
+      <span class="switch__sources">${copy.exhaustedReason(
+        copy.exhaustion[item.reason],
+      )}</span>
+      <span class="switch__sources">${copy.exhaustedAffected(
+        item.profiles,
+      )}</span>
     </span>
-    <span class="switch__outcome"><span class="badge badge--danger">Ротация остановлена</span></span>
+    <span class="switch__outcome"><span class="badge badge--danger">${
+      copy.rotationStopped
+    }</span></span>
   </li>`
 }
 
-function renderLogRow(item: LogEntry): string {
+function renderLogRow(item: LogEntry, copy: LanguageStrings): string {
   if (item.entry === 'switch') {
-    return renderSwitch({
-      at: item.at,
-      from: item.from,
-      to: item.to,
-      kind: item.change,
-      order: 0,
-    })
+    return renderSwitch(
+      {
+        at: item.at,
+        from: item.from,
+        to: item.to,
+        kind: item.change,
+        order: 0,
+      },
+      copy,
+    )
   }
-  if (item.entry === 'exhausted') return renderExhaustedRow(item)
-  return renderErrorRow(item)
+  if (item.entry === 'exhausted') return renderExhaustedRow(item, copy)
+  return renderErrorRow(item, copy)
 }
 
-function renderExhaustionAlert(item: ExhaustionLogEntry): string {
+function renderExhaustionAlert(
+  item: ExhaustionLogEntry,
+  copy: LanguageStrings,
+): string {
   return `<div class="alert" role="note">
-        <p class="alert__title">Все профили исчерпаны</p>
-        <p class="alert__text">Последнее событие: ${formatDate(
-          item.at,
-        )}. Причина: ${EXHAUSTION_LABELS[
-    item.reason
-  ].toLowerCase()}. Затронуто профилей: ${
-    item.profiles
-  }. Пока хотя бы один профиль не восстановится, переключение невозможно.</p>
+        <p class="alert__title">${copy.exhaustedAll}</p>
+        <p class="alert__text">${copy.alertBody(
+          formatDate(item.at, copy.dateStyle),
+          copy.exhaustion[item.reason],
+          item.profiles,
+        )}</p>
       </div>`
 }
 
 /**
- * In-page section links for the static page. The launch link lives here, so the
- * hero meta never repeats the anchor and each fragment id appears once.
+ * One language entry for the static pair. The current document is marked with
+ * `aria-current="page"`, so the control state is exposed to assistive tech and
+ * styled without a script or an extra class.
  */
-function renderDashboardNavigation(liveAvailable: boolean): string {
+function renderLanguageLink(target: Language, current: Language): string {
+  const isCurrent = target === current
+  const currentAttr = isCurrent ? ' aria-current="page"' : ''
+  return `<a class="dashboard-nav__lang-link" href="${LANGUAGE_FILES[target]}" lang="${target}" hreflang="${target}"${currentAttr}>${LANGUAGE_LABELS[target]}</a>`
+}
+
+/**
+ * In-page section links, the report-only language switch and the launch link.
+ * The launch link lives here, so the hero meta never repeats the anchor and each
+ * fragment id appears once. English always resolves to `usage.html`; Russian
+ * resolves to `usage.ru.html` and is offered only when that sibling exists — or
+ * when this document is the Russian copy itself.
+ */
+export function renderDashboardNavigation(
+  liveAvailable: boolean,
+  language: Language,
+  alternateAvailable: boolean,
+): string {
+  const copy = STRINGS[language]
   const launch = liveAvailable
-    ? `\n        <a class="launch" href="dashboard-launch.html">Открыть панель управления</a>`
+    ? `\n        <a class="launch" href="dashboard-launch.html">${copy.launch}</a>`
     : ''
-  return `<div class="dashboard-nav" role="navigation" aria-label="Разделы панели">
-        <a class="dashboard-nav__link" href="#summary">Статистика</a>
-        <a class="dashboard-nav__link" href="#profiles-section">Профили</a>
-        <a class="dashboard-nav__link" href="#log-section">Журнал</a>${launch}
+  const languageLinks = [
+    renderLanguageLink('en', language),
+    ...(alternateAvailable || language === 'ru'
+      ? [renderLanguageLink('ru', language)]
+      : []),
+  ].join('\n          ')
+
+  return `<div class="dashboard-nav" role="navigation" aria-label="${copy.navLabel}">
+        <a class="dashboard-nav__link" href="#summary">${copy.navSummary}</a>
+        <a class="dashboard-nav__link" href="#profiles-section">${copy.navProfiles}</a>
+        <a class="dashboard-nav__link" href="#log-section">${copy.navLog}</a>
+        <span class="dashboard-nav__lang" role="group" aria-label="${copy.languageLabel}">
+          ${languageLinks}
+        </span>${launch}
       </div>`
 }
 
@@ -1417,6 +1891,13 @@ export function renderDashboard(
   data: DashboardData,
   options?: DashboardOptions,
 ): string {
+  const language = resolveLanguage(options?.language)
+  const copy = STRINGS[language]
+  // The English document is always written; the Russian sibling is optional, so
+  // it is linked only when the caller confirms it was published. Absent input
+  // keeps the historic single-file behaviour: no Russian link is offered.
+  const alternateAvailable = options?.alternateAvailable !== false
+
   const raw: unknown = data
   const source: Record<string, unknown> = isRecord(raw) ? raw : {}
   const rawProfiles: readonly unknown[] = Array.isArray(source.profiles)
@@ -1462,7 +1943,7 @@ export function renderDashboard(
   const newest = logEntries[0]
   const alertMarkup =
     newest !== undefined && newest.entry === 'exhausted'
-      ? renderExhaustionAlert(newest)
+      ? renderExhaustionAlert(newest, copy)
       : ''
 
   const startedAt = readTime(source.startedAt)
@@ -1471,11 +1952,11 @@ export function renderDashboard(
   const unattributed = asNonNegativeInteger(source.unattributed)
   const hasActive = active !== null
 
-  let activeHint = 'Нет данных об активном профиле'
+  let activeHint = copy.hintNoActive
   if (active !== null) {
     activeHint = profiles.some((profile) => profile.number === active)
-      ? 'Текущий профиль'
-      : 'В списке профилей не найден'
+      ? copy.hintCurrent
+      : copy.hintMissing
   }
 
   // Profiles render as one grid: the whole inventory is visible at once, so
@@ -1483,41 +1964,44 @@ export function renderDashboard(
   const profilesMarkup =
     profiles.length === 0
       ? `<div class="empty">
-        <p class="empty__title">Профилей пока нет</p>
-        <p class="empty__text">Сводка появится, когда события OpenCode будут привязаны к профилям OpenAI OAuth.</p>
+        <p class="empty__title">${copy.emptyProfilesTitle}</p>
+        <p class="empty__text">${copy.emptyProfilesText}</p>
       </div>`
       : `<div class="profiles">
-${profiles.map((profile, index) => renderProfileCard(profile, index, active)).join('\n')}
+${profiles
+  .map((profile, index) => renderProfileCard(profile, index, active, copy))
+  .join('\n')}
       </div>`
 
   const logPages = paginate(logEntries, LOG_PAGE_SIZE)
   const logMarkup =
     logPages.length === 0
       ? `<div class="empty">
-        <p class="empty__title">Событий пока нет</p>
-        <p class="empty__text">Здесь появятся переключения, ошибки и оповещения об исчерпании профилей.</p>
+        <p class="empty__title">${copy.emptyLogTitle}</p>
+        <p class="empty__text">${copy.emptyLogText}</p>
       </div>`
       : renderPaged(
           'log',
-          'Страницы журнала',
+          copy.logPagerLabel,
           logPages.map(
             (page) => `<div class="switch-panel">
         <ol class="switch-list">
-${page.map((item) => renderLogRow(item)).join('\n')}
+${page.map((item) => renderLogRow(item, copy)).join('\n')}
         </ol>
       </div>`,
           ),
+          copy,
         )
 
   return `<!doctype html>
-<html lang="ru">
+<html lang="${copy.htmlLang}">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="refresh" content="10">
-  <title>opencode-gpt-rotation — расход и переключения</title>
+  <title>${copy.title}</title>
   <style>${STYLES}</style>
 </head>
 <body>
@@ -1525,71 +2009,82 @@ ${page.map((item) => renderLogRow(item)).join('\n')}
     <header class="hero">
       <div class="hero__copy">
         <p class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-mark__step"></span></span><span class="brand__wordmark">opencode-gpt-rotation</span></p>
-        <p class="eyebrow">Ротация профилей</p>
-        <h1>Расход и переключения</h1>
-        <p class="lede">Компактная сводка по профилям: запросы, ошибки, токены и история смены активного профиля.</p>
+        <p class="eyebrow">${copy.eyebrow}</p>
+        <h1>${copy.heading}</h1>
+        <p class="lede">${copy.lede}</p>
       </div>
       <div class="hero__meta">
-        <span class="live"><span class="live__dot" aria-hidden="true"></span>Автообновление каждые 10 с</span>
+        <span class="live"><span class="live__dot" aria-hidden="true"></span>${copy.live}</span>
       </div>
-      ${renderDashboardNavigation(liveAvailable)}
+      ${renderDashboardNavigation(liveAvailable, language, alternateAvailable)}
     </header>
     <main>
-      <section class="summary" id="summary" aria-label="Ключевые показатели">
+      <section class="summary" id="summary" aria-label="${copy.summaryLabel}">
         <div class="stat${hasActive ? ' stat--active' : ''}">
-          <span class="stat__label">Активный профиль</span>
+          <span class="stat__label">${copy.statActive}</span>
           <span class="stat__value${hasActive ? '' : ' stat__value--text'}">${
-            hasActive ? `#${active}` : 'Не определён'
+            hasActive ? `#${active}` : copy.activeUnknown
           }</span>
           <span class="stat__hint">${activeHint}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Профилей</span>
+          <span class="stat__label">${copy.statProfiles}</span>
           <span class="stat__value">${profiles.length}</span>
-          <span class="stat__hint">В текущей сводке</span>
+          <span class="stat__hint">${copy.hintSnapshot}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Переключений</span>
+          <span class="stat__label">${copy.statSwitches}</span>
           <span class="stat__value">${switches.length}</span>
-          <span class="stat__hint">В истории</span>
+          <span class="stat__hint">${copy.hintHistory}</span>
         </div>
         <div class="stat">
-          <span class="stat__label">Вне профилей</span>
+          <span class="stat__label">${copy.statUnattributed}</span>
           <span class="stat__value">${formatCount(unattributed)}</span>
-          <span class="stat__hint">Не отнесено к профилю</span>
+          <span class="stat__hint">${copy.hintUnattributed}</span>
         </div>
       </section>
       <dl class="timeline">
         <div class="timeline__item">
-          <dt class="timeline__label">Учёт с</dt>
-          <dd class="timeline__value">${timeMarkup(startedAt, 'Нет данных')}</dd>
+          <dt class="timeline__label">${copy.timelineSince}</dt>
+          <dd class="timeline__value">${timeMarkup(
+            startedAt,
+            copy.noData,
+            copy,
+          )}</dd>
         </div>
         <div class="timeline__item">
-          <dt class="timeline__label">Обновлено</dt>
-          <dd class="timeline__value">${timeMarkup(updatedAt, 'Нет данных')}</dd>
+          <dt class="timeline__label">${copy.timelineUpdated}</dt>
+          <dd class="timeline__value">${timeMarkup(
+            updatedAt,
+            copy.noData,
+            copy,
+          )}</dd>
         </div>
       </dl>${alertMarkup === '' ? '' : `\n      ${alertMarkup}`}
       <section class="section" id="profiles-section" aria-labelledby="profiles-title">
         <div class="section__head">
-          <h2 class="section__title" id="profiles-title">Профили</h2>
-          <p class="section__note">Запросы, ошибки и покрытие токенов</p>
+          <h2 class="section__title" id="profiles-title">${copy.profilesTitle}</h2>
+          <p class="section__note">${copy.profilesNote}</p>
         </div>
         ${profilesMarkup}
       </section>
       <section class="section" id="log-section" aria-labelledby="switches-title">
         <div class="section__head">
-          <h2 class="section__title" id="switches-title">Журнал событий</h2>
-          <p class="section__note">Переключения, ошибки и оповещения — сначала новые</p>
+          <h2 class="section__title" id="switches-title">${copy.logTitle}</h2>
+          <p class="section__note">${copy.logNote}</p>
         </div>
         ${logMarkup}
       </section>
     </main>
     <footer class="footer">
-      <p class="disclaimer">Оценка по событиям OpenCode, не данные биллинга.</p>
-      <p class="footer__note">Страница локальная: без JavaScript и внешних ресурсов. Обновляется каждые 10 секунд, даты — по местному времени.${
+      <p class="disclaimer">${copy.footerDisclaimer}</p>
+      <p class="footer__note">${copy.footerNote}${
+        liveAvailable ? copy.footerLive : ''
+      }</p>
+      <p class="footer__note">${
         liveAvailable
-          ? ' Ссылка выше открывает панель управления на этом компьютере.'
-          : ''
+          ? copy.languageReportOnly
+          : copy.languageReportOnlyUnavailable
       }</p>
     </footer>
   </div>

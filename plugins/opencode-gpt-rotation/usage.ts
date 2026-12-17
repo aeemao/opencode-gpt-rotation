@@ -26,6 +26,14 @@ import {
   type HistoryEntry,
 } from './dashboard-history.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
+import {
+  applyPreferencePatch,
+  DEFAULT_PREFERENCES,
+  parsePreferencePatch,
+  parsePreferences,
+  type PreferencePatch,
+  type Preferences,
+} from './preferences.ts'
 
 export type UsageTokens = {
   input: number
@@ -82,6 +90,8 @@ export type UsageObserver = {
   exhausted?(entry: ExhaustionEntry): void
   history?(): readonly HistoryEntry[]
   setLiveAvailable?(available: boolean): void
+  getPreferences?(): Promise<Preferences | undefined>
+  updatePreferences?(patch: PreferencePatch): Promise<Preferences | undefined>
 }
 
 type State = DashboardData & {
@@ -118,6 +128,9 @@ const PERMISSION_MASK = 0o7777
 const JSON_FILE = 'usage.json'
 const HTML_FILE = 'usage.html'
 const HISTORY_FILE = 'error-history.json'
+const PREFERENCES_FILE = 'preferences.json'
+const RU_HTML_FILE = 'usage.ru.html'
+const MAX_PREFERENCES_BYTES = 128
 const LOCAL_KEY = 'openai-oauth-rotation.usage.v1'
 const SWITCH_KINDS: ReadonlySet<string> = new Set([
   'manual',
@@ -755,6 +768,77 @@ async function writeAtomic(
   }
 }
 
+async function loadPreferencesFile(
+  file: string,
+): Promise<Preferences | undefined> {
+  let handle: FileHandle | undefined
+  try {
+    try {
+      handle = await open(file, READ_FLAGS)
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) {
+        return DEFAULT_PREFERENCES
+      }
+      throw new UnsafeStateError('Unsafe preferences file')
+    }
+    const stats = await handle.stat()
+    assertSafeFile(stats)
+    if (stats.size > MAX_PREFERENCES_BYTES) {
+      throw new UnsafeStateError('Preferences state too large')
+    }
+    const data = await handle.readFile()
+    if (data.length > MAX_PREFERENCES_BYTES) {
+      throw new UnsafeStateError('Preferences state too large')
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(data.toString('utf8'))
+    } catch {
+      throw new UnsafeStateError('Invalid preferences state')
+    }
+    const preferences = parsePreferences(parsed)
+    if (preferences === undefined) {
+      throw new UnsafeStateError('Invalid preferences state')
+    }
+    return preferences
+  } catch {
+    return undefined
+  } finally {
+    await closeQuietly(handle)
+  }
+}
+
+const preferenceQueues = new Map<string, Promise<void>>()
+
+async function serializePreferences<T>(
+  directory: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  let key: string
+  try {
+    key = resolve(directory)
+  } catch {
+    key = directory
+  }
+  const previous = preferenceQueues.get(key) ?? Promise.resolve()
+  let release: () => void = () => {}
+  const gate = new Promise<void>((settle) => {
+    release = settle
+  })
+  const tail = previous.then(
+    () => gate,
+    () => gate,
+  )
+  preferenceQueues.set(key, tail)
+  try {
+    await previous.catch(() => undefined)
+    return await operation()
+  } finally {
+    release()
+    if (preferenceQueues.get(key) === tail) preferenceQueues.delete(key)
+  }
+}
+
 function disabledObserver(): UsageObserver {
   return {
     inventory: () => {},
@@ -770,6 +854,8 @@ function disabledObserver(): UsageObserver {
     exhausted: () => {},
     history: () => [],
     setLiveAvailable: () => {},
+    getPreferences: () => Promise.resolve(undefined),
+    updatePreferences: () => Promise.resolve(undefined),
   }
 }
 
@@ -924,9 +1010,31 @@ export function createUsage(
         historyDirty = false
       }
       const dashboard = project(state)
+      const historySnapshot = historyEntries.slice()
+      const liveSnapshot = liveAvailable
+      let ruPublished = false
+      try {
+        const ruHtml = await renderDashboard(dashboard, {
+          history: historySnapshot,
+          liveAvailable: liveSnapshot,
+          language: 'ru',
+          alternateAvailable: true,
+        })
+        if (typeof ruHtml !== 'string') {
+          throw new TypeError('Dashboard renderer returned invalid output')
+        }
+        await writeAtomic(dir, RU_HTML_FILE, Buffer.from(ruHtml, 'utf8'))
+        ruPublished = true
+      } catch {
+        // The Russian copy is optional; its failure never blocks the English
+        // page or accounting.
+        ruPublished = false
+      }
       const html = await renderDashboard(dashboard, {
-        history: historyEntries,
-        liveAvailable,
+        history: historySnapshot,
+        liveAvailable: liveSnapshot,
+        language: 'en',
+        alternateAvailable: ruPublished,
       })
       if (typeof html !== 'string') {
         throw new TypeError('Dashboard renderer returned invalid output')
@@ -1562,6 +1670,64 @@ export function createUsage(
         return historyEntries.slice()
       } catch {
         return []
+      }
+    },
+
+    getPreferences(): Promise<Preferences | undefined> {
+      try {
+        if (disabled) return Promise.resolve(undefined)
+        return serializePreferences(dir, async () => {
+          try {
+            if (disabled) return undefined
+            await ensureDirectory(dir)
+            return await loadPreferencesFile(join(dir, PREFERENCES_FILE))
+          } catch {
+            return undefined
+          }
+        })
+      } catch {
+        return Promise.resolve(undefined)
+      }
+    },
+
+    updatePreferences(
+      patch: PreferencePatch,
+    ): Promise<Preferences | undefined> {
+      try {
+        if (disabled) return Promise.resolve(undefined)
+        let validated: PreferencePatch | undefined
+        try {
+          validated = parsePreferencePatch(patch)
+        } catch {
+          validated = undefined
+        }
+        if (validated === undefined) return Promise.resolve(undefined)
+        return serializePreferences(dir, async () => {
+          try {
+            if (disabled) return undefined
+            await ensureDirectory(dir)
+            const file = join(dir, PREFERENCES_FILE)
+            const current = await loadPreferencesFile(file)
+            if (current === undefined) return undefined
+            const next = applyPreferencePatch(current, validated)
+            const payload = Buffer.from(
+              `${JSON.stringify(next)}\n`,
+              'utf8',
+            )
+            if (payload.length > MAX_PREFERENCES_BYTES) return undefined
+            await writeAtomic(
+              dir,
+              PREFERENCES_FILE,
+              payload,
+              MAX_PREFERENCES_BYTES,
+            )
+            return next
+          } catch {
+            return undefined
+          }
+        })
+      } catch {
+        return Promise.resolve(undefined)
       }
     },
 
