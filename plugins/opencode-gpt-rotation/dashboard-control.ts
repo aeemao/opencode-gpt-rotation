@@ -20,7 +20,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { constants as fsConstants, type Stats } from 'node:fs'
-import { mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
+import { lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
 import {
   createServer,
   type IncomingMessage,
@@ -127,6 +127,12 @@ type ControlState = {
 
 const LOOPBACK = '127.0.0.1'
 const LAUNCHER_FILE = 'dashboard-launch.html'
+const LAUNCHER_LOCK_FILE = `.${LAUNCHER_FILE}.lock`
+const LAUNCHER_LOCK_RECLAIM_FILE = `${LAUNCHER_LOCK_FILE}.reclaim`
+const LAUNCHER_LOCK_TIMEOUT_MS = 2000
+const LAUNCHER_LOCK_RETRY_MS = 25
+const LAUNCHER_LOCK_STALE_MS = 10_000
+const LAUNCHER_LOCK_TOKEN_BYTES = 16
 const DIRECTORY_MODE = 0o700
 const FILE_MODE = 0o600
 const PERMISSION_MASK = 0o7777
@@ -189,6 +195,7 @@ const NEXT_NO_CANDIDATE_OUTCOMES: ReadonlySet<string> = new Set([
 ])
 
 class UnsafeDashboardError extends Error {}
+class LauncherLockUnavailableError extends UnsafeDashboardError {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -265,6 +272,19 @@ function assertSafeFile(stats: Stats): void {
     (stats.mode & PERMISSION_MASK) !== FILE_MODE
   ) {
     throw new UnsafeDashboardError('Unsafe dashboard file')
+  }
+}
+
+function assertSafeLockFile(stats: Stats): void {
+  const uid = expectedUid()
+  if (
+    !stats.isFile() ||
+    stats.nlink !== 1 ||
+    uid === undefined ||
+    stats.uid !== uid ||
+    ((stats.mode & PERMISSION_MASK) & ~FILE_MODE) !== 0
+  ) {
+    throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
   }
 }
 
@@ -393,98 +413,295 @@ async function readLauncherContent(file: string): Promise<Buffer | undefined> {
   }
 }
 
+type LauncherLockInspection = 'missing' | 'fresh' | 'stale'
+
+function waitForLauncherLock(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+async function inspectLauncherLock(
+  path: string,
+): Promise<LauncherLockInspection> {
+  let stats: Stats
+  try {
+    stats = await lstat(path)
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return 'missing'
+    throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+  }
+  assertSafeLockFile(stats)
+  return Date.now() - stats.mtimeMs > LAUNCHER_LOCK_STALE_MS
+    ? 'stale'
+    : 'fresh'
+}
+
+async function releaseLauncherLockFile(
+  path: string,
+  handle: FileHandle,
+): Promise<void> {
+  try {
+    const own = await handle.stat()
+    let current: Stats | undefined
+    try {
+      current = await lstat(path)
+    } catch (error) {
+      if (!isErrno(error, 'ENOENT')) throw error
+    }
+    if (
+      current !== undefined &&
+      current.dev === own.dev &&
+      current.ino === own.ino
+    ) {
+      try {
+        await unlink(path)
+      } catch (error) {
+        if (!isErrno(error, 'ENOENT')) throw error
+      }
+    }
+  } finally {
+    await closeQuietly(handle)
+  }
+}
+
+async function clearStaleLauncherLock(
+  directory: string,
+  lockPath: string,
+  reclaimPath: string,
+): Promise<boolean> {
+  await assertDirectorySafe(directory)
+  let reclaim: FileHandle | undefined
+  try {
+    try {
+      reclaim = await open(reclaimPath, TEMP_FLAGS, FILE_MODE)
+    } catch (error) {
+      if (!isErrno(error, 'EEXIST')) {
+        throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+      }
+      const state = await inspectLauncherLock(reclaimPath)
+      if (state === 'stale') {
+        try {
+          await unlink(reclaimPath)
+        } catch (unlinkError) {
+          if (!isErrno(unlinkError, 'ENOENT')) {
+            throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+          }
+        }
+      }
+      return false
+    }
+    try {
+      await reclaim.chmod(FILE_MODE)
+      assertSafeLockFile(await reclaim.stat())
+      const state = await inspectLauncherLock(lockPath)
+      if (state === 'stale') {
+        try {
+          await unlink(lockPath)
+        } catch (error) {
+          if (!isErrno(error, 'ENOENT')) {
+            throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+          }
+        }
+      }
+      return true
+    } catch (error) {
+      if (error instanceof UnsafeDashboardError) throw error
+      throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+    }
+  } finally {
+    if (reclaim !== undefined) {
+      try {
+        await releaseLauncherLockFile(reclaimPath, reclaim)
+      } catch {
+        // Best-effort cleanup of our exclusive reclaim marker.
+      }
+    }
+  }
+}
+
+async function acquireLauncherLock(
+  directory: string,
+): Promise<{ release(): Promise<void> }> {
+  const lockPath = join(directory, LAUNCHER_LOCK_FILE)
+  const reclaimPath = join(directory, LAUNCHER_LOCK_RECLAIM_FILE)
+  const token = randomBytes(LAUNCHER_LOCK_TOKEN_BYTES).toString('hex')
+  const deadline = Date.now() + LAUNCHER_LOCK_TIMEOUT_MS
+  await assertDirectorySafe(directory)
+  for (;;) {
+    let handle: FileHandle | undefined
+    try {
+      handle = await open(lockPath, TEMP_FLAGS, FILE_MODE)
+    } catch (error) {
+      if (!isErrno(error, 'EEXIST')) {
+        throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+      }
+    }
+    if (handle !== undefined) {
+      const lockHandle = handle
+      try {
+        await lockHandle.chmod(FILE_MODE)
+        assertSafeLockFile(await lockHandle.stat())
+        await lockHandle.writeFile(Buffer.from(token, 'utf8'))
+      } catch (error) {
+        try {
+          await releaseLauncherLockFile(lockPath, lockHandle)
+        } catch {
+          // Best-effort cleanup of our exclusive lock file.
+        }
+        if (error instanceof UnsafeDashboardError) throw error
+        throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+      }
+      let released = false
+      return {
+        release: async () => {
+          if (released) return
+          released = true
+          await releaseLauncherLockFile(lockPath, lockHandle)
+        },
+      }
+    }
+    const state = await inspectLauncherLock(lockPath)
+    if (state === 'missing') continue
+    if (state === 'stale') {
+      if (await clearStaleLauncherLock(directory, lockPath, reclaimPath)) {
+        continue
+      }
+    }
+    const now = Date.now()
+    if (now >= deadline) {
+      throw new LauncherLockUnavailableError(
+        'Dashboard launcher lock unavailable',
+      )
+    }
+    await waitForLauncherLock(
+      Math.min(LAUNCHER_LOCK_RETRY_MS, Math.max(1, deadline - now)),
+    )
+  }
+}
+
+async function withLauncherLock<T>(
+  directory: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const lock = await acquireLauncherLock(directory)
+  try {
+    return await action()
+  } finally {
+    await lock.release()
+  }
+}
+
 async function neutralizeLauncher(
   directory: string,
   owned: Buffer,
 ): Promise<void> {
-  const target = join(directory, LAUNCHER_FILE)
-  await assertDirectorySafe(directory)
-  const exists = await validateExistingLauncher(target)
-  if (!exists) return
-
-  const temp = join(
-    directory,
-    `.${LAUNCHER_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
-  )
-  let handle: FileHandle | undefined
-  let tempExists = false
-  try {
-    handle = await open(temp, TEMP_FLAGS, FILE_MODE)
-    tempExists = true
-    await handle.chmod(FILE_MODE)
-    assertSafeFile(await handle.stat())
-    await handle.writeFile(Buffer.from(stoppedHtml(), 'utf8'))
-    await handle.sync()
-    await handle.close()
-    handle = undefined
-
+  await withLauncherLock(directory, async () => {
+    const target = join(directory, LAUNCHER_FILE)
     await assertDirectorySafe(directory)
-    const current = await readLauncherContent(target)
-    if (current === undefined || !sameBytes(current, owned)) return
-    await rename(temp, target)
-    tempExists = false
-  } finally {
-    await closeQuietly(handle)
-    if (tempExists) {
-      try {
-        await unlink(temp)
-      } catch {
-        // Best-effort cleanup of our exclusive temporary file.
+    const exists = await validateExistingLauncher(target)
+    if (!exists) return
+
+    const temp = join(
+      directory,
+      `.${LAUNCHER_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
+    )
+    let handle: FileHandle | undefined
+    let tempExists = false
+    try {
+      handle = await open(temp, TEMP_FLAGS, FILE_MODE)
+      tempExists = true
+      await handle.chmod(FILE_MODE)
+      assertSafeFile(await handle.stat())
+      await handle.writeFile(Buffer.from(stoppedHtml(), 'utf8'))
+      await handle.sync()
+      await handle.close()
+      handle = undefined
+
+      await assertDirectorySafe(directory)
+      const current = await readLauncherContent(target)
+      if (current === undefined || !sameBytes(current, owned)) return
+      await rename(temp, target)
+      tempExists = false
+    } finally {
+      await closeQuietly(handle)
+      if (tempExists) {
+        try {
+          await unlink(temp)
+        } catch {
+          // Best-effort cleanup of our exclusive temporary file.
+        }
       }
     }
-  }
+  })
 }
 
 async function writeLauncherAtomic(
   directory: string,
   payload: Buffer,
 ): Promise<void> {
-  const target = join(directory, LAUNCHER_FILE)
-  await assertDirectorySafe(directory)
-  await validateExistingLauncher(target)
-
-  const temp = join(
-    directory,
-    `.${LAUNCHER_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
-  )
-  let handle: FileHandle | undefined
-  let tempExists = false
-  try {
-    handle = await open(temp, TEMP_FLAGS, FILE_MODE)
-    tempExists = true
-    await handle.chmod(FILE_MODE)
-    assertSafeFile(await handle.stat())
-    await handle.writeFile(payload)
-    await handle.sync()
-    await handle.close()
-    handle = undefined
-
+  await withLauncherLock(directory, async () => {
+    const target = join(directory, LAUNCHER_FILE)
     await assertDirectorySafe(directory)
     await validateExistingLauncher(target)
-    await rename(temp, target)
-    tempExists = false
-  } finally {
-    await closeQuietly(handle)
-    if (tempExists) {
-      try {
-        await unlink(temp)
-      } catch {
-        // Best-effort cleanup of our exclusive temporary file.
+
+    const temp = join(
+      directory,
+      `.${LAUNCHER_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
+    )
+    let handle: FileHandle | undefined
+    let tempExists = false
+    try {
+      handle = await open(temp, TEMP_FLAGS, FILE_MODE)
+      tempExists = true
+      await handle.chmod(FILE_MODE)
+      assertSafeFile(await handle.stat())
+      await handle.writeFile(payload)
+      await handle.sync()
+      await handle.close()
+      handle = undefined
+
+      await assertDirectorySafe(directory)
+      await validateExistingLauncher(target)
+      await rename(temp, target)
+      tempExists = false
+    } finally {
+      await closeQuietly(handle)
+      if (tempExists) {
+        try {
+          await unlink(temp)
+        } catch {
+          // Best-effort cleanup of our exclusive temporary file.
+        }
       }
     }
-  }
+  })
 }
 
-async function removeLauncher(directory: string): Promise<void> {
-  await assertDirectorySafe(directory)
-  const target = join(directory, LAUNCHER_FILE)
-  const exists = await validateExistingLauncher(target)
-  if (!exists) return
-  try {
-    await unlink(target)
-  } catch (error) {
-    if (!isErrno(error, 'ENOENT')) throw error
-  }
+async function removeLauncherIfOwned(
+  directory: string,
+  owned: readonly (Buffer | undefined)[],
+): Promise<void> {
+  await withLauncherLock(directory, async () => {
+    await assertDirectorySafe(directory)
+    const target = join(directory, LAUNCHER_FILE)
+    const exists = await validateExistingLauncher(target)
+    if (!exists) return
+    const current = await readLauncherContent(target)
+    if (current === undefined) return
+    if (
+      !owned.some(
+        (candidate) => candidate !== undefined && sameBytes(current, candidate),
+      )
+    ) {
+      return
+    }
+    try {
+      await unlink(target)
+    } catch (error) {
+      if (!isErrno(error, 'ENOENT')) throw error
+    }
+  })
 }
 
 function launchHtml(port: number, token: string): string {
@@ -533,16 +750,22 @@ function publishLauncher(state: ControlState): Promise<void> {
         digest: digest(token),
       }
       state.launch = next
+      const previousLauncher = state.launcher
       const payload = Buffer.from(launchHtml(state.port, token), 'utf8')
       try {
         await writeLauncherAtomic(state.directory, payload)
         state.launcher = payload
-      } catch {
+      } catch (error) {
         if (state.launch === next) state.launch = undefined
-        try {
-          await removeLauncher(state.directory)
-        } catch {
-          // Best-effort revocation of a stale launcher file.
+        if (!(error instanceof LauncherLockUnavailableError)) {
+          const owned = [previousLauncher, payload].filter(
+            (candidate): candidate is Buffer => candidate !== undefined,
+          )
+          try {
+            await removeLauncherIfOwned(state.directory, owned)
+          } catch {
+            // Best-effort revocation of only our own launcher bytes.
+          }
         }
       }
     })

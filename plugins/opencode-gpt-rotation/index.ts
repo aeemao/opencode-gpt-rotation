@@ -223,6 +223,7 @@ function sharedGate(): Gate {
 type RotationControl = {
   generation: number
   preferences?: Preferences
+  preferencesStatus: 'valid' | 'invalid' | 'legacy'
   changing: boolean
   writes: Promise<void>
   traversal?: TraversalState
@@ -331,26 +332,51 @@ function sharedRotationControl(): RotationControl {
       parsePreferences(existing.preferences) !== undefined)
   ) {
     const control = existing as unknown as RotationControl
-    if (control.preferences !== undefined) {
-      const canonical = parsePreferences(control.preferences)
-      if (canonical !== undefined) control.preferences = canonical
+    if (
+      control.preferencesStatus !== 'valid' &&
+      control.preferencesStatus !== 'invalid' &&
+      control.preferencesStatus !== 'legacy'
+    ) {
+      control.preferencesStatus =
+        control.preferences !== undefined ? 'valid' : 'legacy'
+    }
+    if (control.preferencesStatus === 'valid') {
+      const canonical =
+        control.preferences === undefined
+          ? undefined
+          : parsePreferences(control.preferences)
+      if (canonical === undefined) {
+        control.preferences = undefined
+        control.preferencesStatus = 'invalid'
+      } else {
+        control.preferences = canonical
+      }
+    } else {
+      control.preferences = undefined
     }
     if (control.traversal !== undefined) {
       const traversal: unknown = control.traversal
       const gate = sharedGate()
-      if (
-        !validTraversalShape(traversal) ||
-        traversal.generation !== control.generation ||
-        traversal.deadline <= Date.now() ||
-        traversal.expectedEpoch !== gate.epoch
-      ) {
+      if (!validTraversalShape(traversal)) {
         delete control.traversal
+      } else {
+        const committedOneStep =
+          traversal.phase === 'dispatching' &&
+          gate.epoch === traversal.expectedEpoch + 1
+        if (
+          traversal.generation !== control.generation ||
+          traversal.deadline <= Date.now() ||
+          (traversal.expectedEpoch !== gate.epoch && !committedOneStep)
+        ) {
+          delete control.traversal
+        }
       }
     }
     return control
   }
   const control: RotationControl = {
     generation: 0,
+    preferencesStatus: 'invalid',
     changing: false,
     writes: Promise.resolve(),
   }
@@ -377,10 +403,13 @@ function invalidateRotationPreferences(control: RotationControl): void {
 }
 
 function automaticTraversalAllowed(control: RotationControl): boolean {
-  if (control.preferences !== undefined) {
-    return control.preferences.automaticTraversal === true
+  if (control.preferencesStatus === 'valid') {
+    return control.preferences?.automaticTraversal === true
   }
-  return !dashboardEnabled()
+  if (control.preferencesStatus === 'legacy') {
+    return !dashboardEnabled()
+  }
+  return false
 }
 
 async function readStoredRotationPreferences(
@@ -400,8 +429,32 @@ async function readStoredRotationPreferences(
 async function readRotationPreferences(
   observer: ReturnType<typeof localUsage> | undefined,
 ): Promise<Preferences | undefined> {
-  const preferences = await readStoredRotationPreferences(observer)
-  sharedRotationControl().preferences = preferences
+  const control = sharedRotationControl()
+  if (observer === undefined) {
+    control.preferences = undefined
+    control.preferencesStatus = 'invalid'
+    return undefined
+  }
+  const read = observer.getPreferences
+  if (typeof read !== 'function') {
+    control.preferences = undefined
+    control.preferencesStatus = 'legacy'
+    return undefined
+  }
+  let preferences: Preferences | undefined
+  try {
+    const value: unknown = await read.call(observer)
+    preferences = parsePreferences(value)
+  } catch {
+    preferences = undefined
+  }
+  if (preferences === undefined) {
+    control.preferences = undefined
+    control.preferencesStatus = 'invalid'
+    return undefined
+  }
+  control.preferences = preferences
+  control.preferencesStatus = 'valid'
   return preferences
 }
 
@@ -448,6 +501,7 @@ async function updateRotationPreferences(
     }
     if (result !== undefined) {
       control.preferences = result
+      control.preferencesStatus = 'valid'
       return result
     }
     await readRotationPreferences(observer)
@@ -1998,6 +2052,10 @@ export default Plugin.define({
           stopRecovery(sessionID, pending, 'goal-ineligible')
           return false
         }
+        if (!pendingTraversalGrantLive(sessionID, pending)) {
+          stopRecovery(sessionID, pending, 'policy-rejected')
+          return false
+        }
         if (Date.now() >= seed.deadline) {
           stopRecovery(sessionID, pending, 'expired')
           return false
@@ -2399,6 +2457,10 @@ export default Plugin.define({
       }
       if (typeof ctx.session.prompt !== 'function') {
         stopRecovery(sessionID, pending, 'api-unavailable')
+        return
+      }
+      if (!pendingTraversalGrantLive(sessionID, pending)) {
+        stopRecovery(sessionID, pending, 'policy-rejected')
         return
       }
       if (!claimRecovery(finalKey)) {
@@ -3416,6 +3478,23 @@ export default Plugin.define({
       delete control.traversal
     }
 
+    const pendingTraversalGrantLive = (
+      sessionID: string,
+      pending: PendingRecovery,
+    ): boolean => {
+      const bound = pending.traversalGrant
+      if (bound === undefined) return true
+      const control = sharedRotationControl()
+      return (
+        control.traversal === bound &&
+        bound.owner === observerToken &&
+        bound.sessionID === sessionID &&
+        bound.expectedRecoveryID !== undefined &&
+        pending.recoveryID === bound.expectedRecoveryID &&
+        traversalGrantLive(bound)
+      )
+    }
+
     const releaseRequestGrant = (request: RequestRecord | undefined): void => {
       if (request === undefined) return
       const grant = request.traversalGrant
@@ -3485,11 +3564,17 @@ export default Plugin.define({
       const pruneDispatchTraversal = (): void => {
         const active: unknown = control.traversal
         if (active === undefined) return
+        if (!validTraversalShape(active)) {
+          delete control.traversal
+          return
+        }
+        const committedOneStep =
+          active.phase === 'dispatching' &&
+          gate.epoch === active.expectedEpoch + 1
         if (
-          !validTraversalShape(active) ||
           active.generation !== control.generation ||
           active.deadline <= Date.now() ||
-          active.expectedEpoch !== gate.epoch
+          (active.expectedEpoch !== gate.epoch && !committedOneStep)
         ) {
           delete control.traversal
         }
