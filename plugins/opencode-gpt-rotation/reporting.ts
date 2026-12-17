@@ -69,6 +69,7 @@ export type Evidence =
         | 'unmatched-mismatch'
         | 'unmatched-epoch'
         | 'unmatched-missing'
+        | 'fallback'
     }
 
 export type Reporter = (event: Evidence) => Promise<void>
@@ -111,6 +112,7 @@ const SUPPRESSED_REASONS: ReadonlySet<string> = new Set([
   'unmatched-mismatch',
   'unmatched-epoch',
   'unmatched-missing',
+  'fallback',
 ])
 
 const RECOVERY_REASONS: ReadonlySet<string> = new Set([

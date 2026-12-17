@@ -59,6 +59,7 @@ import {
   codexPoolMembers,
   dashboardEnabled,
   codexPoolEnabled,
+  fallbackRotationEnabled,
   poolScopeRecoveryEnabled,
   preferTokenSharingEnabled,
   syntheticUserEnabled,
@@ -362,6 +363,7 @@ type Report =
         | 'unmatched-mismatch'
         | 'unmatched-epoch'
         | 'unmatched-missing'
+        | 'fallback'
     }
 
 type GoalRecord = {
@@ -3283,6 +3285,44 @@ export default Plugin.define({
       }
     }
 
+    /**
+     * Fallback rotation: the current account was rejected by the provider and
+     * the failure carries no explicit quota signal, so the same request is
+     * retried on the next profile. Opt-in, master-switch gated, best-effort and
+     * never throws.
+     */
+    const dispatchFallbackRotation = async (
+      errorType: string,
+      seedBase: RecoverySeedBase | undefined,
+      failureAt: number,
+    ): Promise<void> => {
+      if (!fallbackRotationEnabled() || seedBase === undefined) return
+      if (disabled || gate.busy) return
+      // The revoked-auth guard owns `provider.auth`; this path never takes it.
+      if (errorType.length === 0 || errorType === 'provider.auth') return
+      try {
+        const active = await port.active()
+        if (disabled || gate.busy) return
+        const currentID = asProfile(active)?.id
+        if (currentID === undefined || currentID.length === 0) return
+        emit({ reason: 'fallback' })
+        await dispatchQuota(
+          {
+            providerID: OPENAI,
+            type: errorType,
+            observedCredentialID: currentID,
+            observedEpoch: gate.epoch,
+            observedAt: failureAt,
+          },
+          'quota',
+          seedBase,
+          failureAt,
+        )
+      } catch {
+        // Fallback rotation stays contained on the failure path.
+      }
+    }
+
     const rotationOutcomeDisposition = (
       outcome: unknown,
     ): ErrorDisposition => {
@@ -4429,6 +4469,9 @@ export default Plugin.define({
           now,
           observation,
         )
+      }
+      if (fallbackRotationEnabled() && failure !== undefined) {
+        void dispatchFallbackRotation(rawErrorType ?? '', seedBase, now)
       }
     }
 

@@ -40,6 +40,7 @@ import {
   authGuardEnabled,
   backoffEnabled,
   codexPoolEnabled,
+  fallbackRotationEnabled,
   rotationExclusionBaseMS,
 } from './flags.ts'
 
@@ -289,8 +290,25 @@ function causeKind(cause: RotationCause): CauseKind {
     : 'account'
 }
 
+/**
+ * Flag-gated fallback confirmation: the observed credential is known and the
+ * type is not one the account-specific branches own.
+ *
+ * Semantics: the account was rejected; the same request may succeed on another
+ * profile. Off unless `OPENAI_OAUTH_FALLBACK_ROTATION` and the master switch
+ * are set, so the flag-off path is unchanged.
+ */
+function fallbackConfirmable(
+  failureValue: Record<string, unknown>,
+  type: string,
+): boolean {
+  if (!fallbackRotationEnabled()) return false
+  if (type === 'provider.auth') return false
+  return text(failureValue.observedCredentialID).length > 0
+}
+
 /** Exact failure type and provider agreement for a confirmed cause. */
-function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
+export function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
   if (!isRecord(value)) return undefined
   const failureValue = value.failure
   if (!isRecord(failureValue)) return undefined
@@ -306,8 +324,14 @@ function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
       if (type !== 'provider.chatgpt-limit') {
         // A pool-wide `all_accounts_rate_limited` arrives as a plain
         // `provider.rate-limit`, which qualifies only with the pool profile on.
-        if (type !== POOL_RATE_LIMIT_TYPE) return undefined
-        if (!codexPoolEnabled()) return undefined
+        if (type !== POOL_RATE_LIMIT_TYPE) {
+          if (!fallbackConfirmable(failureValue, type)) return undefined
+          break
+        }
+        if (!codexPoolEnabled()) {
+          if (!fallbackConfirmable(failureValue, type)) return undefined
+          break
+        }
       }
       break
     case 'workspace-quota':

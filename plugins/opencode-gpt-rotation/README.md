@@ -51,13 +51,13 @@ The `OpenCodeRotation` data directory is shared by both versions and is not dele
 - **Account corroboration.** `provider.auth` alone never rotates. It qualifies only with the same credential confirmed, by a nested `connection.status.status === 'needs_auth'` read from a fresh inventory, or by a strict JSON code in `response.body` at `code` or `error.code` equal to exactly `subscription_sharing_invalid_user` or `chatpass_v2_invalid_authorization_context`. Near matches — trimmed, cased, prefixed or truncated codes — do not qualify.
 - **Always stop.** HTTP `403`, country/region blocks, network failures, timeouts, generic `429` or rate-limit codes and unknown payload shapes are logged and never rotate, even when another signal on the same failure would qualify.
 - **Attribution required.** The error must belong to a specific tracked request and session. Ambiguous, unmatched, duplicated or unattributed events suppress rotation rather than guess (fail closed).
-- **Fixed exclusion.** A profile that hit quota is excluded for 30 minutes (`1_800_000` ms). The window is not configurable, is not extended by repeated failures inside it (the earliest expiry wins), and is not persisted across restarts.
+- **Fixed exclusion upstream.** A profile that hit quota is excluded for 30 minutes (`1_800_000` ms). The window is not configurable, is not extended by repeated failures inside it (the earliest expiry wins), and is not persisted across restarts. With `OPENAI_OAUTH_PATCHES` on, the base becomes `rotationExclusionBaseMS()` and `OPENAI_OAUTH_BACKOFF` can multiply it — see [Optional local patches](#optional-local-patches-off-by-default); the earliest-expiry rule still holds.
 - **Reset on verified success.** A verified successful activation of a profile clears that profile's exclusion and failure state.
 - **Deterministic order.** Numbered profiles `#N` from `usage.json` (where it is written) are visited first in ascending order, remaining profiles after them ordered by id. Traversal is circular, starts strictly after the current profile and skips excluded profiles.
 - **Continuation.** After a verified switch the interrupted work is resumed in the same session: `/goal resume` when the failure paused a goal, otherwise one recovery message inside the same session, admitted only within the opt-in `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window of the failure. Default `5000` ms; the value is capped at `30000` ms, so a larger setting is clamped.
 - **No unsolicited prompt.** The plugin never prompts, opens a dialog or asks for confirmation. A manual Switch in the dashboard switches profile only; it starts no prompt. Switch and resume continues work in exactly two cases: a unique fresh interruption whose Goal is paused for failure, or a deterministic chat — a root session with no fork at the interrupted assistant message.
 - **Persistence is automatic and separate.** On supported systems `rotation.log`, `error-history.json`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
-- **Deliberately absent:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions and exponential backoff.
+- **Deliberately absent by default:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions and exponential backoff. The opt-in patch layer can enable long exclusions and backoff (see below); with `OPENAI_OAUTH_PATCHES` unset none of them exists.
 
 ## Options
 
@@ -95,7 +95,7 @@ With `OPENAI_OAUTH_PATCHES` unset the plugin behaves exactly like upstream. The 
 | `OPENAI_OAUTH_ANTIABUSE` / `OPENAI_OAUTH_AUTH_GUARD` | off | A credential whose sign-in is revoked is blocked instead of retried. The block is persisted in `guard.json` where private storage is supported and is cleared on `credential.updated`. |
 | `OPENAI_OAUTH_BACKOFF` | off | Exclusion windows grow 1x / 2x / 4x per consecutive failure, capped at 24 h, plus 0-15% deterministic jitter. Counters reset on a successful step. |
 | `OPENAI_OAUTH_WIN32_STORAGE` | off | Opt-in private storage on Windows, where upstream disables it. |
-| `OPENAI_OAUTH_FALLBACK_ROTATION` | **not implemented** | NOT implemented in this build. An unattributable failure keeps the upstream behaviour and rotates nothing. |
+| `OPENAI_OAUTH_FALLBACK_ROTATION` | off | When the current account is rejected by the provider but the failure is not an explicit quota, the plugin rotates to the next profile anyway and retries the interrupted turn there. Off by default and requires the master switch `OPENAI_OAUTH_PATCHES=1`. |
 
 On Windows, `guard.json`, `usage.json`, `error-history.json` and the dashboard need `OPENAI_OAUTH_WIN32_STORAGE=1`. Without it they stay in memory only or stay disabled: the guard blocks for the current process, and the usage counters and error history are not written.
 
@@ -174,7 +174,7 @@ A successful switch looks like:
 
 Common reasons for seeing no switch:
 
-- All remaining profiles are inside their 30-minute exclusion window.
+- All remaining profiles are inside their exclusion window — 30 minutes upstream, longer with `OPENAI_OAUTH_PATCHES` and `OPENAI_OAUTH_BACKOFF`.
 - The error was not attributable to a single tracked request, so rotation was suppressed.
 - The error was not `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit` (for example a plain `429` or a timeout).
 - Another rotation was already in progress; concurrent switches are suppressed.

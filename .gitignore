@@ -1,2 +1,4 @@
 /test-*.log
 /baseline-notok-*.txt
+/baseline-*.txt
+/test-baseline-failures.txt
