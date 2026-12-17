@@ -228,6 +228,96 @@ type RotationControl = {
   traversal?: TraversalState
 }
 
+function validTraversalShape(value: unknown): value is TraversalState {
+  if (!isRecord(value)) return false
+  if (typeof value.owner !== 'object' || value.owner === null) return false
+  if (
+    typeof value.generation !== 'number' ||
+    !Number.isSafeInteger(value.generation) ||
+    value.generation < 0
+  ) {
+    return false
+  }
+  if (!isRecord(value.binding)) return false
+  if (typeof value.sessionID !== 'string' || value.sessionID.length === 0) {
+    return false
+  }
+  if (typeof value.deadline !== 'number' || !Number.isFinite(value.deadline)) {
+    return false
+  }
+  if (
+    typeof value.expectedEpoch !== 'number' ||
+    !Number.isSafeInteger(value.expectedEpoch) ||
+    value.expectedEpoch < 0
+  ) {
+    return false
+  }
+  if (typeof value.currentID !== 'string' || value.currentID.length === 0) {
+    return false
+  }
+  if (!(value.members instanceof Set) || !(value.visited instanceof Set)) {
+    return false
+  }
+  for (const member of value.members) {
+    if (typeof member !== 'string') return false
+  }
+  for (const visited of value.visited) {
+    if (typeof visited !== 'string') return false
+  }
+  if (
+    value.phase !== 'dispatching' &&
+    value.phase !== 'recovering' &&
+    value.phase !== 'awaiting-result'
+  ) {
+    return false
+  }
+  if (
+    value.expectedRecoveryID !== undefined &&
+    typeof value.expectedRecoveryID !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.expectedRecoveryMessageID !== undefined &&
+    typeof value.expectedRecoveryMessageID !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.expectedRecoveryText !== undefined &&
+    typeof value.expectedRecoveryText !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.activeRequestID !== undefined &&
+    (typeof value.activeRequestID !== 'number' ||
+      !Number.isSafeInteger(value.activeRequestID) ||
+      value.activeRequestID <= 0)
+  ) {
+    return false
+  }
+  if (
+    value.expectedStepID !== undefined &&
+    typeof value.expectedStepID !== 'string'
+  ) {
+    return false
+  }
+  if (value.request !== undefined) {
+    if (!isRecord(value.request)) return false
+    if (!isRecord(value.request.failure)) return false
+    if (
+      typeof value.request.cause !== 'string' ||
+      !isRecord(value.request.seedBase) ||
+      typeof value.request.failureAt !== 'number' ||
+      !Number.isFinite(value.request.failureAt)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function sharedRotationControl(): RotationControl {
   const existing = Reflect.get(globalThis, ROTATION_CONTROL_KEY)
   if (
@@ -244,6 +334,18 @@ function sharedRotationControl(): RotationControl {
     if (control.preferences !== undefined) {
       const canonical = parsePreferences(control.preferences)
       if (canonical !== undefined) control.preferences = canonical
+    }
+    if (control.traversal !== undefined) {
+      const traversal: unknown = control.traversal
+      const gate = sharedGate()
+      if (
+        !validTraversalShape(traversal) ||
+        traversal.generation !== control.generation ||
+        traversal.deadline <= Date.now() ||
+        traversal.expectedEpoch !== gate.epoch
+      ) {
+        delete control.traversal
+      }
     }
     return control
   }
@@ -3344,12 +3446,25 @@ export default Plugin.define({
         grant.expectedStepID = seedBase.assistantMessageID
         grant.phase = 'dispatching'
       }
+      const pruneDispatchTraversal = (): void => {
+        const active: unknown = control.traversal
+        if (active === undefined) return
+        if (
+          !validTraversalShape(active) ||
+          active.generation !== control.generation ||
+          active.deadline <= Date.now() ||
+          active.expectedEpoch !== gate.epoch
+        ) {
+          delete control.traversal
+        }
+      }
       const dispatchPort: Port = {
         active: () => port.active(),
         connections: () => port.connections(),
         profileNumbers: (ids) => usage?.profileNumbers?.(ids),
         authorized: () => {
           if (disabled) return false
+          pruneDispatchTraversal()
           const active = control.traversal
           if (active !== undefined) {
             if (grant === undefined || active !== grant) return false
@@ -3362,6 +3477,7 @@ export default Plugin.define({
           )
         },
         selectable: (id) => {
+          pruneDispatchTraversal()
           const active = control.traversal
           if (active !== undefined) {
             if (grant === undefined || active !== grant) return false
@@ -4064,6 +4180,21 @@ export default Plugin.define({
           grant.sessionID === sessionID &&
           traversalGrantLive(grant)
         ) {
+          const stepModel = isRecord(data.model) ? data.model : undefined
+          const stepAgent = text(data.agent)
+          const stepProviderID =
+            stepModel === undefined ? '' : text(stepModel.providerID)
+          const stepModelID = stepModel === undefined ? '' : text(stepModel.id)
+          if (
+            grant.phase === 'awaiting-result' &&
+            grant.activeRequestID === undefined &&
+            stepAgent.length > 0 &&
+            grant.binding.agent === stepAgent &&
+            grant.binding.model.providerID === stepProviderID &&
+            grant.binding.model.id === stepModelID
+          ) {
+            preserveTraversal = true
+          }
           const session = sessions.get(sessionID)
           const existing = session?.steps.get(stepAssistantID)
           if (
@@ -4670,6 +4801,8 @@ export default Plugin.define({
           observation,
           grant,
         )
+      } else if (grant !== undefined) {
+        releaseTraversal(grant)
       }
     }
 
@@ -5827,7 +5960,10 @@ export default Plugin.define({
             }
             if (request.resume === true) {
               const control = sharedRotationControl()
-              if (automaticTraversalAllowed(control)) {
+              if (
+                control.preferences === undefined ||
+                automaticTraversalAllowed(control)
+              ) {
                 return rejected('unavailable')
               }
               const binding = record.interruption
@@ -5998,7 +6134,12 @@ export default Plugin.define({
             return { outcome: 'unavailable', recovery: 'not-requested' }
           }
           const control = sharedRotationControl()
-          if (control.traversal !== undefined) delete control.traversal
+          if (
+            control.traversal !== undefined &&
+            control.traversal.owner === observerToken
+          ) {
+            delete control.traversal
+          }
           return await owner.host.switch(request)
         },
         async getPreferences(): Promise<Preferences | undefined> {
