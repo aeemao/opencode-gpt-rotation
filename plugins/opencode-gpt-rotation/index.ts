@@ -204,9 +204,20 @@ function sharedGate(): Gate {
         Number.isFinite(existing.chainExpiresAt)))
   ) {
     const gate = existing as unknown as Gate
-    // Legacy gates without chain metadata only carry the old global
-    // exclusions; drop them so the first new chain starts with all profiles.
-    if (existing.chainExpiresAt === undefined) gate.excludedUntil.clear()
+    // Legacy gates without chain metadata keep live exclusions; only prune
+    // entries whose expiry is missing, invalid or already past.
+    if (existing.chainExpiresAt === undefined) {
+      const now = Date.now()
+      for (const [id, until] of gate.excludedUntil) {
+        if (
+          typeof until !== 'number' ||
+          !Number.isFinite(until) ||
+          until <= now
+        ) {
+          gate.excludedUntil.delete(id)
+        }
+      }
+    }
     return gate
   }
 
@@ -512,6 +523,11 @@ async function updateRotationPreferences(
   }
 }
 
+type ObservationAuthority = Readonly<{
+  generation: number
+  allowed: boolean
+}>
+
 type RequestRecord = {
   id: number
   sessionID: string
@@ -525,6 +541,7 @@ type RequestRecord = {
   stepID?: string
   terminal: boolean
   traversalGrant?: TraversalState
+  autoAuthority?: ObservationAuthority
 }
 
 type StepRecord = {
@@ -582,6 +599,7 @@ type DeferredQuota = {
   expiresAt: number
   classification: Classification
   observation?: Observation
+  authority?: ObservationAuthority
 }
 
 type UsageCohort = {
@@ -1291,9 +1309,10 @@ export default Plugin.define({
       if (!isRecord(data)) return
       const now = Date.now()
       const classification = classifyFailure(data.error)
+      const sessionID = text(data.sessionID)
+      if (isForeignTraversalSession(sessionID)) return
       const identity = eventIdentity(source, event, data)
       if (identity !== undefined && !claimEventIdentity(identity, now)) return
-      const sessionID = text(data.sessionID)
       const assistantMessageID = text(data.assistantMessageID)
       recordObservation({
         source,
@@ -2625,6 +2644,7 @@ export default Plugin.define({
       failureAt: number,
       deadlineOverride?: number,
       grant?: TraversalState,
+      recoveryID?: string,
     ): boolean => {
       if (disabled) {
         reportRecovery('disabled')
@@ -2672,7 +2692,7 @@ export default Plugin.define({
       }
       const pending: PendingRecovery = {
         seed,
-        recoveryID: randomBytes(16).toString('base64url'),
+        recoveryID: recoveryID ?? randomBytes(16).toString('base64url'),
         ...(grant !== undefined ? { traversalGrant: grant } : {}),
         checking: false,
         recheck: false,
@@ -3273,6 +3293,7 @@ export default Plugin.define({
         const cohort = cohortFor(session)
         retainRequestEvidence(cohort, oldRequest)
       }
+      const authorityControl = sharedRotationControl()
       const request: RequestRecord = {
         id: nextRequestID,
         sessionID,
@@ -3284,6 +3305,10 @@ export default Plugin.define({
         credentialState: 'pending',
         terminal: false,
         stepID: step.assistantMessageID,
+        autoAuthority: {
+          generation: authorityControl.generation,
+          allowed: automaticTraversalAllowed(authorityControl),
+        },
       }
       nextRequestID += 1
       session.requests = [request]
@@ -3321,6 +3346,7 @@ export default Plugin.define({
       if (session.requests.some((request) => !request.terminal)) {
         session.ambiguous = true
       }
+      const authorityControl = sharedRotationControl()
       const request: RequestRecord = {
         id: nextRequestID,
         sessionID,
@@ -3331,6 +3357,10 @@ export default Plugin.define({
         observedAt,
         credentialState: 'pending',
         terminal: false,
+        autoAuthority: {
+          generation: authorityControl.generation,
+          allowed: automaticTraversalAllowed(authorityControl),
+        },
       }
       nextRequestID += 1
       session.requests.push(request)
@@ -3417,6 +3447,7 @@ export default Plugin.define({
             {
               classification: deferred.classification,
               observation: deferred.observation,
+              authority: deferred.authority,
             },
           )
         }
@@ -3495,6 +3526,25 @@ export default Plugin.define({
       )
     }
 
+    const isForeignTraversalSession = (sessionID: string): boolean => {
+      if (sessionID.length === 0) return false
+      const control = sharedRotationControl()
+      const active: unknown = control.traversal
+      if (active === undefined) return false
+      if (!validTraversalShape(active)) return false
+      if (active.owner === observerToken) return false
+      if (active.sessionID !== sessionID) return false
+      if (active.generation !== control.generation) return false
+      if (!(active.deadline > Date.now())) return false
+      if (active.expectedEpoch !== gate.epoch) {
+        const committedOneStep =
+          active.phase === 'dispatching' &&
+          gate.epoch === active.expectedEpoch + 1
+        if (!committedOneStep) return false
+      }
+      return true
+    }
+
     const releaseRequestGrant = (request: RequestRecord | undefined): void => {
       if (request === undefined) return
       const grant = request.traversalGrant
@@ -3505,6 +3555,7 @@ export default Plugin.define({
     const exactRequestGrant = (
       request: RequestRecord | undefined,
       assistantMessageID?: string,
+      variant?: string,
     ): TraversalState | undefined => {
       if (request === undefined) return undefined
       const grant = request.traversalGrant
@@ -3530,6 +3581,13 @@ export default Plugin.define({
       ) {
         return undefined
       }
+      if (
+        grant.binding.model.variant !== undefined &&
+        variant !== undefined &&
+        variant !== grant.binding.model.variant
+      ) {
+        return undefined
+      }
       return grant
     }
 
@@ -3540,6 +3598,7 @@ export default Plugin.define({
       failureAt: number,
       observation?: Observation,
       grant?: TraversalState,
+      authority?: ObservationAuthority,
     ): Promise<RotationResult | undefined> => {
       const auto: {
         attempt: number | undefined
@@ -3554,13 +3613,14 @@ export default Plugin.define({
         attachInterruptionCause(seedBase, failure, cause)
       }
       if (grant !== undefined && seedBase !== undefined) {
+        grant.expectedStepID = seedBase.assistantMessageID
+        grant.phase = 'dispatching'
         if (!traversalGrantLive(grant)) {
           releaseTraversal(grant)
           return { outcome: 'stale' as const }
         }
-        grant.expectedStepID = seedBase.assistantMessageID
-        grant.phase = 'dispatching'
       }
+      const frozenAuthority = authority
       const pruneDispatchTraversal = (): void => {
         const active: unknown = control.traversal
         if (active === undefined) return
@@ -3592,6 +3652,14 @@ export default Plugin.define({
             return traversalGrantLive(grant, 'dispatching')
           }
           if (grant !== undefined) return false
+          if (frozenAuthority !== undefined) {
+            return (
+              frozenAuthority.allowed === true &&
+              control.generation === frozenAuthority.generation &&
+              control.generation === generation &&
+              automaticTraversalAllowed(control)
+            )
+          }
           return (
             control.generation === generation &&
             automaticTraversalAllowed(control)
@@ -3727,22 +3795,32 @@ export default Plugin.define({
           } else {
             try {
               if (grant !== undefined) grant.phase = 'recovering'
+              const nextRecoveryID =
+                grant === undefined
+                  ? undefined
+                  : randomBytes(16).toString('base64url')
+              if (grant !== undefined && nextRecoveryID !== undefined) {
+                grant.expectedRecoveryID = nextRecoveryID
+              }
               scheduledHop = scheduleRecovery(
                 seedBase,
                 auto.target,
                 failureAt,
-                grant === undefined ? undefined : grant.deadline,
+                grant === undefined
+                  ? failureAt + RECOVERY_TIMEOUT_MS
+                  : grant.deadline,
                 grant,
+                nextRecoveryID,
               )
               if (
                 scheduledHop &&
                 grant !== undefined &&
                 pendingRecoveries.get(seedBase.sessionID) !== undefined
               ) {
-                const recoveryID =
+                const createdRecoveryID =
                   pendingRecoveries.get(seedBase.sessionID)?.recoveryID
-                if (recoveryID !== undefined) {
-                  grant.expectedRecoveryID = recoveryID
+                if (createdRecoveryID !== undefined) {
+                  grant.expectedRecoveryID = createdRecoveryID
                 }
               }
             } catch {
@@ -3801,6 +3879,7 @@ export default Plugin.define({
       observation: Observation | undefined,
       claim: TerminalConfirmationClaim | undefined,
       grant?: TraversalState,
+      authority?: ObservationAuthority,
     ): Promise<void> => {
       const claimValid = (at: number): boolean => {
         if (disabled || claim === undefined) return false
@@ -3925,6 +4004,7 @@ export default Plugin.define({
         failureAt,
         observation,
         grant,
+        authority,
       )
     }
 
@@ -4307,13 +4387,25 @@ export default Plugin.define({
           const stepProviderID =
             stepModel === undefined ? '' : text(stepModel.providerID)
           const stepModelID = stepModel === undefined ? '' : text(stepModel.id)
+          const stepVariant =
+            stepModel !== undefined && typeof stepModel.variant === 'string'
+              ? stepModel.variant
+              : undefined
+          const stepMatchesBinding =
+            stepAgent.length > 0 &&
+            stepProviderID === OPENAI &&
+            grant.binding.agent === stepAgent &&
+            grant.binding.model.providerID === stepProviderID &&
+            grant.binding.model.id === stepModelID &&
+            !(
+              grant.binding.model.variant !== undefined &&
+              stepVariant !== undefined &&
+              stepVariant !== grant.binding.model.variant
+            )
           if (
             grant.phase === 'awaiting-result' &&
             grant.activeRequestID === undefined &&
-            stepAgent.length > 0 &&
-            grant.binding.agent === stepAgent &&
-            grant.binding.model.providerID === stepProviderID &&
-            grant.binding.model.id === stepModelID
+            stepMatchesBinding
           ) {
             preserveTraversal = true
           }
@@ -4326,7 +4418,9 @@ export default Plugin.define({
             preserveTraversal = true
           } else if (
             grant.activeRequestID !== undefined &&
-            grant.expectedStepID === stepAssistantID &&
+            (grant.expectedStepID === undefined ||
+              grant.expectedStepID === stepAssistantID) &&
+            stepMatchesBinding &&
             session?.requests.some(
               (item) =>
                 item.id === grant.activeRequestID &&
@@ -4556,7 +4650,11 @@ export default Plugin.define({
     const handleStepFailed = (
       data: unknown,
       failureAtOverride?: number,
-      replay?: { classification: Classification; observation?: Observation },
+      replay?: {
+        classification: Classification
+        observation?: Observation
+        authority?: ObservationAuthority
+      },
       event?: unknown,
     ): void => {
       if (!isRecord(data)) return
@@ -4571,6 +4669,7 @@ export default Plugin.define({
       const reportReasons = oldQuota || (historySupported() && reportable)
       const sessionID = text(data.sessionID)
       const assistantMessageID = text(data.assistantMessageID)
+      if (isForeignTraversalSession(sessionID)) return
       const preSession =
         sessionID.length > 0 ? sessions.get(sessionID) : undefined
       const preStep =
@@ -4618,6 +4717,8 @@ export default Plugin.define({
             if (!claimEventIdentity(identity, now)) duplicateEvent = true
           } else if (seenEventIdentity(identity, now)) {
             duplicateEvent = true
+          } else {
+            claimEventIdentity(identity, now)
           }
         }
       }
@@ -4699,6 +4800,13 @@ export default Plugin.define({
       }
 
       const request = step.request
+      const authorityControl = sharedRotationControl()
+      const observationAuthority: ObservationAuthority =
+        replay?.authority ?? {
+          generation: authorityControl.generation,
+          allowed: automaticTraversalAllowed(authorityControl),
+        }
+      if (request !== undefined) request.autoAuthority = observationAuthority
       let suppression:
         | 'unmatched-no-request'
         | 'unmatched-mismatch'
@@ -4749,6 +4857,7 @@ export default Plugin.define({
               expiresAt: now + SNAPSHOT_TTL_MS,
               classification,
               observation,
+              authority: observationAuthority,
             },
             now,
           )
@@ -4789,13 +4898,27 @@ export default Plugin.define({
         }
       }
       const requestGrant = request?.traversalGrant
-      const grant = exactRequestGrant(request, assistantMessageID)
+      const failureVariant =
+        step.variant ??
+        (isRecord(data.model) && typeof data.model.variant === 'string'
+          ? data.model.variant
+          : undefined)
+      const grant = exactRequestGrant(
+        request,
+        assistantMessageID,
+        failureVariant,
+      )
+      const authority = observationAuthority
+      if (request !== undefined) request.autoAuthority = authority
       if (
         requestGrant !== undefined &&
         grant === undefined &&
         suppression === undefined
       ) {
         releaseTraversal(requestGrant)
+        detachStep(sessionID, session, assistantMessageID, now)
+        const remaining = sessions.get(sessionID)
+        if (remaining !== undefined) remaining.updatedAt = now
         updateObservation(observation, 'suppressed')
         emit({ reason: 'quota', result: { outcome: 'stale' } })
         return
@@ -4911,6 +5034,7 @@ export default Plugin.define({
           observation,
           confirmationClaim,
           grant,
+          authority,
         )
         return
       }
@@ -4922,6 +5046,7 @@ export default Plugin.define({
           now,
           observation,
           grant,
+          authority,
         )
       } else if (grant !== undefined) {
         releaseTraversal(grant)
@@ -5130,7 +5255,13 @@ export default Plugin.define({
         traversalGrantLive(candidateGrant, 'awaiting-result') &&
         candidateGrant.binding.agent === agent &&
         candidateGrant.binding.model.providerID === OPENAI &&
-        candidateGrant.binding.model.id === modelID
+        candidateGrant.binding.model.id === modelID &&
+        !(
+          candidateGrant.binding.model.variant !== undefined &&
+          modelValue !== undefined &&
+          typeof modelValue.variant === 'string' &&
+          modelValue.variant !== candidateGrant.binding.model.variant
+        )
       ) {
         admittedGrant = candidateGrant
       } else if (
@@ -5971,18 +6102,34 @@ export default Plugin.define({
               if (!validDashboardInterruptionBinding(record.interruption)) {
                 return rejected('stale')
               }
-              if (
-                boundInterruption(record.interruption, Date.now()) ===
-                undefined
-              ) {
-                return rejected('stale')
+              const entry = boundInterruption(
+                record.interruption,
+                Date.now(),
+              )
+              if (entry === undefined) return rejected('stale')
+              const evidence = entry.evidence
+              if (evidence === undefined || evidence.cause === undefined) {
+                return rejected('unavailable')
               }
               resumeBinding = record.interruption
             }
+            let manualMarker:
+              | { id: string; expiresAt: number }
+              | undefined
             const manualPort: ManualPort = {
               active: () => port.active(),
               connections: () => port.connections(),
-              activate: (id) => port.activate(id),
+              activate: (id) => {
+                if (typeof id === 'string' && id.length > 0) {
+                  const marker = {
+                    id,
+                    expiresAt: Date.now() + AUTO_SWITCH_TTL_MS,
+                  }
+                  gate.pendingAutoSwitch = marker
+                  manualMarker = marker
+                }
+                return port.activate(id)
+              },
               profileNumbers: (ids) => profileNumbersFor(ids),
               current: () =>
                 !disabled &&
@@ -5998,7 +6145,14 @@ export default Plugin.define({
               },
               manualPort,
               gate,
-            )
+            ).finally(() => {
+              if (
+                manualMarker !== undefined &&
+                gate.pendingAutoSwitch === manualMarker
+              ) {
+                delete gate.pendingAutoSwitch
+              }
+            })
             if (result.outcome === 'activated' && request.resume === true) {
               if (resumeBinding === undefined) {
                 return {
@@ -6225,10 +6379,23 @@ export default Plugin.define({
               }
               return rejected('stale')
             }
+            let manualMarker:
+              | { id: string; expiresAt: number }
+              | undefined
             const manualPort: ManualPort = {
               active: () => port.active(),
               connections: () => port.connections(),
-              activate: (id) => port.activate(id),
+              activate: (id) => {
+                if (typeof id === 'string' && id.length > 0) {
+                  const marker = {
+                    id,
+                    expiresAt: Date.now() + AUTO_SWITCH_TTL_MS,
+                  }
+                  gate.pendingAutoSwitch = marker
+                  manualMarker = marker
+                }
+                return port.activate(id)
+              },
               profileNumbers: (ids) => profileNumbersFor(ids),
               current: () =>
                 !disabled &&
@@ -6243,7 +6410,14 @@ export default Plugin.define({
               },
               manualPort,
               gate,
-            )
+            ).finally(() => {
+              if (
+                manualMarker !== undefined &&
+                gate.pendingAutoSwitch === manualMarker
+              ) {
+                delete gate.pendingAutoSwitch
+              }
+            })
             if (result.outcome === 'activated') {
               return { outcome: 'activated', recovery: 'not-requested' }
             }

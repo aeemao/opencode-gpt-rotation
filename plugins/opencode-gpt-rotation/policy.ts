@@ -619,12 +619,15 @@ function chainHistoryLive(
 }
 
 /**
- * Forget the current consecutive chain's failed credentials so the next quota
- * failure starts again from every eligible profile. Cooldown, epoch and the
- * last activated id stay intact.
+ * Forget the current consecutive chain's traversal so the next quota failure
+ * starts a fresh round. Only the successfully verified profile's own fixed
+ * exclusion is cleared; every other unexpired exclusion stays in force.
+ * Cooldown, epoch and the last activated id stay intact.
  */
 export function resetChain(gate: Gate): void {
-  gate.excludedUntil.clear()
+  if (gate.lastActivatedID !== undefined) {
+    gate.excludedUntil.delete(gate.lastActivatedID)
+  }
   delete gate.chainExpiresAt
   delete gate.pendingAutoSwitch
   delete gate.verifiedTraversal
@@ -773,6 +776,7 @@ function memberIDs(entries: readonly InventoryEntry[]): string[] {
   const members: string[] = []
   const seen = new Set<string>()
   for (const entry of entries) {
+    if (!entry.activatable) continue
     const id = entry.profile.id
     if (seen.has(id)) continue
     seen.add(id)
@@ -850,8 +854,18 @@ function provenExhaustion(
   const covered = new Set(trail.departed.map((departure) => departure.id))
   covered.add(observedID)
 
-  const universe =
-    trail.members ?? entries.map((entry) => entry.profile.id)
+  // Non-participating entries that are present in the inventory but not
+  // activatable (for example needs_auth) are not candidates and never block a
+  // proven round. A member that disappeared entirely from the inventory stays
+  // in the universe so a shrunken round cannot close a full circle.
+  const unavailable = new Set(
+    entries
+      .filter((entry) => !entry.activatable)
+      .map((entry) => entry.profile.id),
+  )
+  const universe = (trail.members ?? memberIDs(entries)).filter(
+    (id) => !unavailable.has(id),
+  )
   if (universe.length === 0) return undefined
   if (!universe.every((id) => covered.has(id))) {
     return expanded ? { trail } : undefined
@@ -1031,22 +1045,18 @@ async function rotateCore(
       at: number,
     ): {
       chained: boolean
-      continuing: boolean
       nextAt: number | undefined
       trail: TrailState | undefined
     } => {
       // Candidate selection uses a temporary exclusion snapshot; the gate is
-      // not mutated until every confirmable check has passed. Only the current
-      // consecutive chain's live failures are excluded; an expired or
-      // unrelated chain starts again from the full eligible inventory in
-      // circular order. Each exclusion keeps its own earliest expiry, so a
-      // repeat failure cannot postpone a profile's return.
+      // not mutated until every confirmable check has passed. Every live
+      // fixed-window exclusion applies regardless of chain state: an expired
+      // or unrelated chain does not shorten a profile's thirty-minute window.
+      // Each exclusion keeps its own earliest expiry, so a repeat failure
+      // cannot postpone a profile's return.
       const chained = isFiniteNumber(gate.chainExpiresAt)
-      const continuing = chainHistoryLive(gate, observedID, at)
       const excluded = new Set<string>()
-      if (continuing) {
-        for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
-      }
+      for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
       excluded.add(observedID)
       const trail = stable
         ? readObservedTrail(gate, observedID, at)
@@ -1060,7 +1070,6 @@ async function rotateCore(
       }
       return {
         chained,
-        continuing,
         nextAt: nextIndex(profiles, currentIndex, excluded, order, (profile) =>
           portSelectable(port, profile.id),
         ),
@@ -1173,7 +1182,8 @@ async function rotateCore(
     // Single commit on the final clock instant, immediately before activation:
     // no earlier return can have left a stale exclusion or reserved cooldown.
     const chainUntil = activationAt + CHAIN_TTL_MS
-    if (!final.continuing) gate.excludedUntil.clear()
+    // Never clear unexpired exclusions when a new chain or traversal starts;
+    // only windows that already closed are pruned.
     pruneExclusions(gate, activationAt)
     const existing = gate.excludedUntil.get(observedID)
     gate.excludedUntil.set(

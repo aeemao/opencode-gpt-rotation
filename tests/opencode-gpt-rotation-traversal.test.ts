@@ -171,7 +171,7 @@ describe("activateNext circular traversal", () => {
     assert.deepEqual(activated, ["b", "c"]);
   });
 
-  test("skips a live exclusion and clears it only after the verified manual reset", async () => {
+  test("skips a live exclusion and keeps it after a verified manual reset", async () => {
     const gate = makeGate();
     gate.excludedUntil.set("b", AT + 1);
     const { port, activated } = makePort({ ids: ["a", "b", "c"], active: "a" });
@@ -188,9 +188,12 @@ describe("activateNext circular traversal", () => {
     );
     assert.deepEqual(activated, ["c"]);
 
-    // A verified manual activation resets the failover chain, so the window
-    // is gone afterwards; no-candidate keeps it (asserted separately).
-    assert.equal(gate.excludedUntil.size, 0);
+    // A verified manual activation resets the failover chain, but only the
+    // activated profile's own fixed exclusion is cleared: b's live window is
+    // still in force, and c never had one.
+    assert.equal(gate.excludedUntil.size, 1);
+    assert.equal(gate.excludedUntil.get("b"), AT + 1);
+    assert.equal(gate.excludedUntil.has("c"), false);
   });
 
   test("considers an expired exclusion again", async () => {

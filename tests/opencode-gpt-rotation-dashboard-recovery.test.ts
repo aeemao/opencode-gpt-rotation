@@ -720,13 +720,18 @@ function createAdapterEnv(options: AdapterEnvOptions) {
   const modelRequest = async (
     sessionID: string,
     assistantMessageID = "",
+    variant?: string,
   ) => {
     const hook = hooks.find((entry) => entry.name === "model.request");
     assert.ok(hook, "expected a model.request hook");
     await hook.cb({
       sessionID,
       agent: "build",
-      model: { providerID: "openai", id: "gpt-5" },
+      model: {
+        providerID: "openai",
+        id: "gpt-5",
+        ...(variant !== undefined ? { variant } : {}),
+      },
       kind: "primary",
       headers: {},
       ...(assistantMessageID.length > 0 ? { assistantMessageID } : {}),
@@ -843,7 +848,11 @@ function requireHost(
   return captured;
 }
 
-function adapterStepStarted(sessionID: string, assistantMessageID: string) {
+function adapterStepStarted(
+  sessionID: string,
+  assistantMessageID: string,
+  variant?: string,
+) {
   return {
     id: `evt-${sessionID}-${assistantMessageID}-started`,
     created: Date.now(),
@@ -852,7 +861,11 @@ function adapterStepStarted(sessionID: string, assistantMessageID: string) {
       sessionID,
       assistantMessageID,
       agent: "build",
-      model: { providerID: "openai", id: "gpt-5" },
+      model: {
+        providerID: "openai",
+        id: "gpt-5",
+        ...(variant !== undefined ? { variant } : {}),
+      },
       started: Date.now(),
     },
   };
@@ -937,6 +950,14 @@ async function waitForObserved(
 // rotate is the fresh nested `connection.status.status === 'needs_auth'` read.
 const AUTH_ERROR = { type: "provider.auth", message: "authentication failed" };
 
+// A quota failure is an already-confirmed rotation cause, so it is the only
+// failure the switch-and-resume surface may resume without a second
+// confirmation step (audit fix1: resume requires `evidence.cause`).
+const QUOTA_ERROR = {
+  type: "provider.chatgpt-limit",
+  message: "quota exhausted",
+};
+
 const assistantID = (sessionID: string) => `m-${sessionID}`;
 
 /**
@@ -978,8 +999,13 @@ async function waitForPrompts(
 function recoverySessionMockFor(
   sessionID: string,
   failedAssistantMessageID: string,
+  variant?: string,
 ) {
-  const model = { providerID: "openai", id: "gpt-5" };
+  const model = {
+    providerID: "openai",
+    id: "gpt-5",
+    ...(variant !== undefined ? { variant } : {}),
+  };
   return {
     get: {
       id: sessionID,
@@ -1579,10 +1605,18 @@ describe("adapter switch-and-resume binding", () => {
     async () => {
       const sessionID = "s-resume-ok";
       await withAdapter(
-        { sessionMock: (id) => (id === sessionID ? recoverySessionMock(id) : undefined) },
+        {
+          // A confirmed quota cause is required: resume is offered only for a
+          // captured interruption whose evidence carries a rotation cause
+          // (audit fix1). Automatic traversal stays off so the switch is the
+          // only activation this test observes.
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID ? recoverySessionMock(id) : undefined,
+        },
         async (adapter) => {
           const captured = requireHost(adapter.captured);
-          await failBoundStep(adapter, sessionID, AUTH_ERROR);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
           const view = await captured.host.view();
           assert.equal(
             view.recoverable,
@@ -1618,6 +1652,55 @@ describe("adapter switch-and-resume binding", () => {
       );
     },
   );
+
+  test(
+    "resume:true is refused for a captured interruption without a confirmed rotation cause",
+    { timeout: 8000 },
+    async () => {
+      // `provider.auth` with no corroboration stays `confirm-account`: the
+      // interruption is captured (and displayed) but its evidence carries no
+      // rotation cause, so it may never be resumed (audit fix1).
+      const sessionID = "s-resume-unconfirmed";
+      await withAdapter({}, async (adapter) => {
+        const captured = requireHost(adapter.captured);
+        await failBoundStep(adapter, sessionID, AUTH_ERROR);
+        const view = await captured.host.view();
+        assert.equal(
+          view.recoverable,
+          true,
+          "the unconfirmed interruption is still displayed",
+        );
+
+        const reply = await captured.host.switch({
+          target: 2,
+          revision: view.revision,
+          resume: true,
+        });
+        await adapter.settle(800);
+
+        assert.equal(
+          reply.outcome,
+          "unavailable",
+          "an unconfirmed cause is not a resumable interruption",
+        );
+        assert.equal(
+          reply.recovery,
+          "ineligible",
+          "the refusal must not claim a scheduled recovery",
+        );
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "an unconfirmed cause must activate no profile",
+        );
+        assert.equal(
+          adapter.prompts.length,
+          0,
+          "an unconfirmed cause must send no recovery message",
+        );
+      });
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1629,10 +1712,6 @@ describe("adapter switch-and-resume binding", () => {
 // ---------------------------------------------------------------------------
 
 describe("adapter manual traversal with preferences off", () => {
-  const QUOTA_ERROR = {
-    type: "provider.chatgpt-limit",
-    message: "quota exhausted",
-  };
 
   test(
     "keeps one recoverable interruption and activates no profile automatically",
@@ -2091,6 +2170,353 @@ describe("adapter manual traversal with preferences off", () => {
             adapter.prompts.length,
             2,
             "the exhausted membership prompts nothing further",
+          );
+        },
+      );
+    },
+  );
+
+  // Audit fix5: an already-paused failure-related Goal must be resumed by
+  // `next` resume:true instead of being rejected before the goal command runs.
+  test(
+    "host.next resume:true resumes an already-paused failure-related Goal",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-next-goal-paused";
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID ? recoverySessionMock(id) : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          // The Goal is paused because of this failure, so it is a legitimate
+          // continuation target rather than an unrelated Goal change.
+          adapter.stream.push({
+            id: `evt-goal-${sessionID}`,
+            created: Date.now(),
+            type: "rpc.opencode.goal.changed",
+            data: {
+              sessionID,
+              goal: {
+                id: "g-paused",
+                status: "paused",
+                updatedAt: Date.now(),
+                reason: "The session failed: quota exhausted",
+              },
+            },
+          });
+          await adapter.settle(20);
+
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "the paused Goal must not erase the captured interruption",
+          );
+          const next = captured.host.next;
+          assert.ok(
+            typeof next === "function",
+            "index.ts must wire the optional host.next(request) action",
+          );
+
+          const reply = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          for (
+            let attempt = 0;
+            attempt < 300 && adapter.commands.length === 0;
+            attempt += 1
+          ) {
+            await adapter.settle(10);
+          }
+
+          assert.equal(reply.outcome, "activated");
+          assert.equal(
+            reply.recovery,
+            "scheduled",
+            "a paused failure-related Goal must be resumed, not rejected",
+          );
+          assert.equal(
+            adapter.commands.length,
+            1,
+            "the paused Goal must receive exactly one resume command",
+          );
+          assert.deepEqual(
+            adapter.commands[0],
+            { sessionID, name: "goal", text: "resume" },
+            "the continuation is the Goal resume command",
+          );
+          assert.equal(
+            adapter.prompts.length,
+            0,
+            "a Goal resume must not fall back to a chat prompt",
+          );
+        },
+      );
+    },
+  );
+
+  // Audit fix7: `model.request` may arrive before its step and without an
+  // assistant message id; the matching `step.started` must preserve the grant.
+  test(
+    "a request-first model.request without a message id preserves the grant for the matching step",
+    { timeout: 10000 },
+    async () => {
+      const sessionID = "s-next-request-first";
+      let lastAssistantID = assistantID(sessionID);
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID
+              ? recoverySessionMockFor(id, lastAssistantID)
+              : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(view.recoverable, true);
+          const next = captured.host.next;
+          assert.ok(typeof next === "function", "host.next must be wired");
+          const first = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(first.outcome, "activated");
+          assert.equal(first.recovery, "scheduled");
+          await waitForPrompts(adapter, 1);
+          await adapter.settle(300);
+
+          // Request first, step second, and the request carries no
+          // assistantMessageID: the step must still be admitted to the grant.
+          lastAssistantID = `m2-${sessionID}`;
+          await adapter.modelRequest(sessionID);
+          adapter.stream.push(
+            adapterStepStarted(sessionID, lastAssistantID),
+          );
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, lastAssistantID, QUOTA_ERROR),
+          );
+          for (
+            let attempt = 0;
+            attempt < 500 && adapter.activated.length < 2;
+            attempt += 1
+          ) {
+            await adapter.settle(10);
+          }
+
+          assert.deepEqual(
+            adapter.activated,
+            ["b", "c"],
+            "the matching step must keep the grant and perform the further hop",
+          );
+          const prompts = await waitForPrompts(adapter, 2);
+          await adapter.settle(300);
+          assert.equal(
+            adapter.prompts.length,
+            2,
+            "each hop delivers exactly one continuation prompt",
+          );
+          const second = prompts[1] as Record<string, unknown>;
+          assert.equal(second.sessionID, sessionID);
+          assert.equal(second.text, RECOVERY_TEXT);
+        },
+      );
+    },
+  );
+
+  // Audit fix11: a model variant change is a different request identity and
+  // must revoke the traversal grant instead of hopping on it.
+  test(
+    "a model variant change revokes the recovery grant",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-next-variant";
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID
+              ? recoverySessionMockFor(id, assistantID(id), "low")
+              : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          // The interrupted step ran the `low` variant, so the captured
+          // binding carries it.
+          await adapter.modelRequest(sessionID, assistantID(sessionID));
+          adapter.stream.push(
+            adapterStepStarted(sessionID, assistantID(sessionID), "low"),
+          );
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, assistantID(sessionID), QUOTA_ERROR),
+          );
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(view.recoverable, true);
+          const next = captured.host.next;
+          assert.ok(typeof next === "function", "host.next must be wired");
+          const first = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(first.outcome, "activated");
+          assert.equal(first.recovery, "scheduled");
+          await waitForPrompts(adapter, 1);
+          await adapter.settle(300);
+
+          // The recovered request comes back on another variant: the grant
+          // must be revoked, so the failure performs no second hop.
+          const switchedID = `m2-${sessionID}`;
+          await adapter.modelRequest(sessionID, switchedID, "high");
+          adapter.stream.push(
+            adapterStepStarted(sessionID, switchedID, "high"),
+          );
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, switchedID, QUOTA_ERROR),
+          );
+          await adapter.settle(250);
+
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "a variant change must not activate a second profile",
+          );
+          assert.equal(
+            adapter.prompts.length,
+            1,
+            "a variant change must not schedule another continuation",
+          );
+        },
+      );
+    },
+  );
+
+  // Audit fix6: a step whose grant is stale is detached, so the next valid
+  // failure in that session is attributed instead of being called ambiguous.
+  test(
+    "a stale grant detaches its step so a later valid failure is not ambiguous",
+    { timeout: 10000 },
+    async () => {
+      const sessionID = "s-next-stale-grant";
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID ? recoverySessionMock(id) : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(view.recoverable, true);
+          const next = captured.host.next;
+          assert.ok(typeof next === "function", "host.next must be wired");
+          const first = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(first.outcome, "activated");
+          assert.equal(first.recovery, "scheduled");
+          await waitForPrompts(adapter, 1);
+          await adapter.settle(300);
+
+          // Bind the grant to a step, then make the grant stale by advancing the
+          // shared epoch with a bare switch (a new request would leave a second
+          // unbound request behind, which is genuinely ambiguous).
+          const grantedID = `m2-${sessionID}`;
+          await adapter.modelRequest(sessionID, grantedID);
+          adapter.stream.push(adapterStepStarted(sessionID, grantedID));
+          await adapter.settle(10);
+          const resumedView = await captured.host.view();
+          const staleResult = await captured.host.switch({
+            target: 3,
+            revision: resumedView.revision,
+            resume: false,
+          });
+          assert.equal(staleResult.outcome, "activated");
+          const activatedAfterSwitch = [...adapter.activated];
+          assert.deepEqual(
+            activatedAfterSwitch,
+            ["b", "c"],
+            "the bare switch activates the third profile once",
+          );
+
+          adapter.stream.push(
+            adapterStepFailed(sessionID, grantedID, QUOTA_ERROR),
+          );
+          await adapter.settle(120);
+          assert.deepEqual(
+            adapter.activated,
+            activatedAfterSwitch,
+            "the stale grant must not activate a further profile",
+          );
+          assert.equal(
+            adapter.prompts.length,
+            1,
+            "the stale grant must not schedule another continuation",
+          );
+          const staleEvents = adapter
+            .events()
+            .filter(
+              (event): event is Record<string, unknown> =>
+                typeof event === "object" &&
+                event !== null &&
+                (event as { reason?: unknown }).reason === "quota" &&
+                typeof (event as { result?: unknown }).result === "object",
+            )
+            .filter(
+              (event) =>
+                (event.result as { outcome?: unknown }).outcome === "stale",
+            );
+          assert.ok(
+            staleEvents.length >= 1,
+            "the stale grant must be reported as a stale quota observation",
+          );
+
+          // A later, ordinary failure in the same session must still be
+          // captured: if the stale step had ambiguous the session, the
+          // interruption could not be offered.
+          const laterID = `m3-${sessionID}`;
+          await adapter.modelRequest(sessionID, laterID);
+          adapter.stream.push(adapterStepStarted(sessionID, laterID));
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, laterID, QUOTA_ERROR),
+          );
+          await adapter.settle(120);
+
+          const after = await captured.host.view();
+          assert.equal(
+            after.recoverable,
+            true,
+            "a later valid failure must be captured, not suppressed as ambiguous",
+          );
+          assert.ok(
+            !adapter
+              .events()
+              .some(
+                (event) =>
+                  typeof event === "object" &&
+                  event !== null &&
+                  (event as { reason?: unknown }).reason === "ambiguous",
+              ),
+            "the stale step must not leave the session ambiguous",
           );
         },
       );

@@ -460,10 +460,12 @@ function isClassification(value: unknown): value is Classification {
  *
  * Precedence: strict shape and size caps; malformed/conflicting code arrays;
  * 403 denial; geo/country; transport/timeout; generic 5xx (always stopping,
- * even for explicit quota); exact quota types (overriding only generic 429);
- * generic 429; provider.auth exact codes or unresolved confirmation; provider
- * errors; unknown. Conflicting codes and non-account denials stop before auth
- * confirmation, so `needs-auth` can never promote them.
+ * even for explicit quota); quota code contradiction; rate-limit types, body
+ * rate-limit codes and 429 denial (except exact quota types on 429, which the
+ * contract keeps eligible); exact quota types; provider.auth exact codes or
+ * unresolved confirmation; provider errors; unknown. Conflicting codes and
+ * non-account denials stop before auth confirmation, so `needs-auth` can never
+ * promote them.
  */
 export function classifyFailure(error: unknown): Classification {
   try {
@@ -511,17 +513,25 @@ export function classifyFailure(error: unknown): Classification {
       return stop('invalid-error')
     }
 
-    // Only a generic 429 is overridden by the two exact quota types.
+    // Rate-limit markers in the outer type or parsed body code deny before
+    // auth confirmation, so `needs-auth` can never promote them.
+    const isRateLimit =
+      normalized.status === 429 ||
+      RATE_LIMIT_TYPES.has(normalized.type) ||
+      (body.code !== undefined && RATE_LIMIT_TYPES.has(body.code))
+
+    // The contract keeps exact quota types eligible on a 429; every other
+    // rate-limit marker stops before exact quota qualification.
+    if (isQuotaType && normalized.status === 429) {
+      return normalized.type === 'provider.chatgpt-limit'
+        ? eligible('quota')
+        : eligible('workspace-quota')
+    }
+    if (isRateLimit) return stop('rate-limit')
+
     if (normalized.type === 'provider.chatgpt-limit') return eligible('quota')
     if (normalized.type === 'provider.chatgpt-workspace-limit') {
       return eligible('workspace-quota')
-    }
-
-    if (
-      normalized.status === 429 ||
-      RATE_LIMIT_TYPES.has(normalized.type)
-    ) {
-      return stop('rate-limit')
     }
 
     if (normalized.type === 'provider.auth') {

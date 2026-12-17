@@ -1020,7 +1020,7 @@ describe("policy", () => {
       assert.deepEqual(activated, ["c"]);
     });
 
-    test("returns stale when the chain is explicitly reset during the final active read", async () => {
+    test("keeps other live exclusions when the chain is explicitly reset during the final active read", async () => {
       const t = 10_000;
       const gate = makeGate();
       const { port, activated } = makePort(
@@ -1055,7 +1055,9 @@ describe("policy", () => {
       );
       assert.equal(outcome, "stale");
       assert.deepEqual(activated, ["b"]);
-      assert.equal(gate.excludedUntil.size, 0);
+      assert.equal(gate.excludedUntil.size, 1);
+      assert.equal(gate.excludedUntil.has("a"), true);
+      assert.equal(gate.excludedUntil.has("b"), false);
       assert.equal(gate.chainExpiresAt, undefined);
     });
 
@@ -1107,7 +1109,7 @@ describe("policy", () => {
       assert.equal(gate.busy, false);
     });
 
-    test("skips a credential until its exclusion expires, then allows it again", async () => {
+    test("skips a credential until its fixed exclusion expires, even after the chain TTL", async () => {
       const t0 = 100_000;
       const gate = makeGate();
       const { port, activated } = makePort(connectionsFor(["a", "b"]), "a");
@@ -1140,6 +1142,21 @@ describe("policy", () => {
           port,
           gate,
           () => t2,
+        ),
+        "unavailable",
+      );
+      assert.deepEqual(activated, ["b"]);
+
+      const t3 = t0 + EXCLUSION_MS;
+      assert.equal(
+        await rotate(
+          failureAt(t3, {
+            observedCredentialID: "b",
+            observedEpoch: gate.epoch,
+          }),
+          port,
+          gate,
+          () => t3,
         ),
         "activated",
       );
@@ -1276,7 +1293,7 @@ describe("policy", () => {
       assert.equal(gate.lastActivatedID, "j");
     });
 
-    test("starts a fresh traversal only once the 120s chain TTL expires", async () => {
+    test("keeps fixed exclusions across the 120s chain TTL and resumes only when the 30-minute window closes", async () => {
       const t = 10_000;
       const gate = makeGate();
       const { port, activated } = makePort(connectionsFor(["a", "b", "c"]), "a");
@@ -1319,6 +1336,18 @@ describe("policy", () => {
           port,
           gate,
           () => expiry,
+        ),
+        "unavailable",
+      );
+      assert.deepEqual(activated, ["b", "c"]);
+
+      const fixedExpiry = t + EXCLUSION_MS;
+      assert.equal(
+        await rotate(
+          failureAt(fixedExpiry, { observedCredentialID: "c", observedEpoch: gate.epoch }),
+          port,
+          gate,
+          () => fixedExpiry,
         ),
         "activated",
       );
@@ -1587,7 +1616,7 @@ describe("policy", () => {
   });
 
   describe("stable profile numbers", () => {
-    test("walks the stable number order instead of the API listing order and continues after resetChain", async () => {
+    test("walks the stable number order instead of the API listing order and continues after resetChain once fixed exclusions expire", async () => {
       const t = 10_000;
       const gate = makeGate();
       const { port, activated } = makePort(apiOrderConnections(), idForNumber(7), {
@@ -1625,7 +1654,7 @@ describe("policy", () => {
       assert.equal(exhausted.outcome, "unavailable");
 
       resetChain(gate);
-      const resumedAt = exhaustedAt + 1;
+      const resumedAt = exhaustedAt + EXCLUSION_MS + 1;
       const resumed = await rotateDetailed(
         failureAt(resumedAt, {
           observedCredentialID: idForNumber(6),
@@ -5219,12 +5248,13 @@ describe("chained failover adapter", () => {
   );
 
   test(
-    "resets chain history after a manual switch away and back",
+    "keeps the older fixed exclusion after a manual switch away and back",
     { timeout: 3000 },
     async () => {
       const host = await setupAdapter(connectionsFor(["a", "b"]), "a", {
         fakeClock: true,
       });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
       try {
         await triggerQuotaFailure(host);
         assert.deepEqual(host.activated, ["b"]);
@@ -5236,12 +5266,13 @@ describe("chained failover adapter", () => {
         host.stream.push(switchedTo("b"));
         await settle(10);
 
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
+        assert.equal(gate.chainExpiresAt, undefined);
+
         await failQuotaStep(host, "s2", "m2");
-        await waitFor(
-          () => host.activated.length === 2,
-          "fresh traversal after manual switch",
-        );
-        assert.deepEqual(host.activated, ["b", "a"]);
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
       } finally {
         await teardown(host);
       }
@@ -5296,12 +5327,13 @@ describe("chained failover adapter", () => {
   );
 
   test(
-    "resets chain history for the current bound successful step",
+    "keeps the older fixed exclusion after the current bound successful step",
     { timeout: 3000 },
     async () => {
       const host = await setupAdapter(connectionsFor(["a", "b"]), "a", {
         fakeClock: true,
       });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
       try {
         await triggerQuotaFailure(host);
         assert.deepEqual(host.activated, ["b"]);
@@ -5312,12 +5344,13 @@ describe("chained failover adapter", () => {
         host.stream.push(stepEnded("s2", "m2"));
         await settle(10);
 
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
+        assert.equal(gate.chainExpiresAt, undefined);
+
         await failQuotaStep(host, "s3", "m3");
-        await waitFor(
-          () => host.activated.length === 2,
-          "fresh traversal after successful step",
-        );
-        assert.deepEqual(host.activated, ["b", "a"]);
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
       } finally {
         await teardown(host);
       }
@@ -5325,7 +5358,7 @@ describe("chained failover adapter", () => {
   );
 
   test(
-    "clears exclusions when a verified stop proves the switched-to profile works",
+    "clears only the verified switched-to profile own exclusion when a verified stop proves it works",
     { timeout: 3000 },
     async () => {
       const host = await setupAdapter(connectionsFor(["a", "b"]), "a", {
@@ -5345,15 +5378,15 @@ describe("chained failover adapter", () => {
 
         assert.equal(
           gate.excludedUntil.size,
-          0,
-          "a verified stop must clear the predecessor's exclusion",
+          1,
+          "a verified stop must keep the predecessor's live exclusion",
         );
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
+        assert.equal(gate.chainExpiresAt, undefined);
         await failQuotaStep(host, "s3", "m3");
-        await waitFor(
-          () => host.activated.length === 2,
-          "fresh traversal after verified stop",
-        );
-        assert.deepEqual(host.activated, ["b", "a"]);
+        await settle(30);
+        assert.deepEqual(host.activated, ["b"]);
       } finally {
         await teardown(host);
       }
@@ -5542,12 +5575,13 @@ describe("chained failover adapter", () => {
   );
 
   test(
-    "resets chain history when a manual return is confirmed by the active credential",
+    "keeps older fixed exclusions when a manual return is confirmed by the active credential",
     { timeout: 5000 },
     async () => {
       const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
         fakeClock: true,
       });
+      const gate = Reflect.get(globalThis, GATE_KEY) as Gate;
       try {
         await buildExhaustedChain(host);
 
@@ -5558,12 +5592,14 @@ describe("chained failover adapter", () => {
         host.stream.push(switchedTo("c"));
         await settle(20);
 
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), true);
+        assert.equal(gate.excludedUntil.has("c"), false);
+        assert.equal(gate.chainExpiresAt, undefined);
+
         await failQuotaStep(host, "s3", "m3");
-        await waitFor(
-          () => host.activated.length === 3,
-          "fresh traversal after confirmed manual switches",
-        );
-        assert.deepEqual(host.activated, ["b", "c", "a"]);
+        await settle(30);
+        assert.deepEqual(host.activated, ["b", "c"]);
       } finally {
         await teardown(host);
       }
@@ -6336,11 +6372,13 @@ describe("chained failover adapter", () => {
           "confirmed historical A check",
           3000,
         );
-        assert.equal(gate.excludedUntil.size, 0);
+        assert.equal(gate.excludedUntil.size, 1);
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
         assert.equal(gate.chainExpiresAt, undefined);
 
         // Without the reset the chain would be exhausted after C; with the
-        // reset it starts again from A.
+        // reset it starts again from A once A's fixed window closes.
         await failQuotaStep(host, "s3", "m3");
         await waitFor(
           () => host.activated.length === 2,
@@ -6348,11 +6386,8 @@ describe("chained failover adapter", () => {
         );
         assert.deepEqual(host.activated, ["b", "c"]);
         await failQuotaStep(host, "s4", "m4");
-        await waitFor(
-          () => host.activated.length === 3,
-          "fresh traversal back to a",
-        );
-        assert.deepEqual(host.activated, ["b", "c", "a"]);
+        await settle(30);
+        assert.deepEqual(host.activated, ["b", "c"]);
       } finally {
         for (const activeHold of holds) activeHold.restore();
         await teardown(host);
@@ -6587,9 +6622,11 @@ describe("chained failover adapter", () => {
         assert.equal(gate.historicalCheck, undefined);
         assert.equal(
           gate.excludedUntil.size,
-          0,
-          "the stale confirmation must not re-add exclusions",
+          1,
+          "the stale confirmation must not alter live exclusions",
         );
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
         assert.equal(gate.chainExpiresAt, undefined);
         assert.equal(gate.lastActivatedID, "b");
         assert.deepEqual(observerA.activated, ["b"]);
@@ -6734,7 +6771,9 @@ describe("chained failover adapter", () => {
           "confirmed safe historical A check",
           3000,
         );
-        assert.equal(gate.excludedUntil.size, 0);
+        assert.equal(gate.excludedUntil.size, 1);
+        assert.equal(gate.excludedUntil.has("a"), true);
+        assert.equal(gate.excludedUntil.has("b"), false);
         assert.equal(gate.chainExpiresAt, undefined);
         assert.equal(gate.pendingAutoSwitch, undefined);
 
@@ -9697,7 +9736,7 @@ describe("rename contract", () => {
   );
 
   test(
-    "adopts a legacy shared gate in place, clears its stale exclusions and rotates through it",
+    "adopts a legacy shared gate in place, preserves its live 30m exclusions and rotates through it",
     { timeout: 3000 },
     async () => {
       const t = Date.now();
@@ -9718,9 +9757,10 @@ describe("rename contract", () => {
         );
         assert.equal(
           legacy.excludedUntil.size,
-          0,
-          "legacy global exclusions must be cleared on adoption",
+          1,
+          "legacy live exclusions must be preserved on adoption",
         );
+        assert.equal(legacy.excludedUntil.has("a"), true);
         assert.equal(legacy.epoch, 4, "adoption must not bump the epoch");
 
         await host.modelRequest("s1", "primary");

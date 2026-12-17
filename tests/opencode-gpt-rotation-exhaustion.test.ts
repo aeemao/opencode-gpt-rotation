@@ -51,6 +51,7 @@ import assert from "node:assert/strict";
 
 import {
   CHAIN_TTL_MS,
+  EXCLUSION_MS,
   SWITCH_COOLDOWN_MS,
   resetChain,
   rotateConfirmed,
@@ -658,7 +659,7 @@ describe("rotateConfirmed exhaustion", () => {
     assert.deepEqual(exhaustion, [], "a resolved lap is not an exhaustion");
   });
 
-  test("never activates a needs_auth member and raises no alert for unproven ones", async () => {
+  test("never activates a needs_auth member and reports only the eligible profile", async () => {
     const gate = makeGate();
     const entries = [
       connectionFor("a"),
@@ -679,8 +680,8 @@ describe("rotateConfirmed exhaustion", () => {
     assert.deepEqual(activated, [], "a needs_auth entry is never a candidate");
     assert.deepEqual(
       exhaustion,
-      [],
-      "members that only look unavailable are not a full-cycle alert",
+      [{ profiles: 1, reason: "quota" }],
+      "only the participating eligible profile is counted; unavailable needs_auth members are excluded",
     );
   });
 
@@ -745,7 +746,7 @@ describe("rotateConfirmed exhaustion", () => {
     assertSanitized(report, ["a", "b", "c"]);
   });
 
-  test("raises no full-cycle alert for an unrelated unavailable member that never failed", async () => {
+  test("reports the eligible full cycle without including an unrelated unavailable member", async () => {
     const gate = makeGate();
     const { port, activated, exhaustion } = makePort(
       [connectionFor("a"), connectionFor("b"), needsAuthFor("d", true)],
@@ -761,7 +762,7 @@ describe("rotateConfirmed exhaustion", () => {
     );
     assert.equal(first.outcome, "activated");
     assert.deepEqual(activated, ["b"]);
-    assert.deepEqual(exhaustion, [], "an unproven member is not an alert");
+    assert.deepEqual(exhaustion, [], "an incomplete eligible cycle is not an alert");
 
     const secondAt = START + 1;
     const second = await lap(
@@ -774,8 +775,8 @@ describe("rotateConfirmed exhaustion", () => {
     assert.equal(second.outcome, "unavailable");
     assert.deepEqual(
       exhaustion,
-      [],
-      "an unproven unavailable member suppresses the full-cycle alert",
+      [{ profiles: 2, reason: "quota" }],
+      "the full cycle counts both proven eligible members and excludes the unrelated unavailable member",
     );
     assert.deepEqual(activated, ["b"]);
   });
@@ -883,14 +884,17 @@ describe("rotateConfirmed manual reset", () => {
     const ids = ["a", "b", "c"];
     const { port, activated, exhaustion } = makePort(connectionsFor(ids), "a");
 
+    let clockNow = START;
+    const clock = () => clockNow;
+
     for (const id of ids) {
-      const at = START + ids.indexOf(id);
+      clockNow = START + ids.indexOf(id);
       await lap(
-        failureFor(id, at, gate, { type: QUOTA_TYPE }),
+        failureFor(id, clockNow, gate, { type: QUOTA_TYPE }),
         "quota",
         port,
         gate,
-        () => at,
+        clock,
       );
     }
     assert.equal(exhaustion.length, 1, "first cycle exhausts");
@@ -899,32 +903,55 @@ describe("rotateConfirmed manual reset", () => {
     resetChain(gate);
     assert.equal(exhaustion.length, 1, "a manual reset reports nothing itself");
 
-    const fresh = START + 10;
+    // A manual reset forgets the round, not the profiles' own thirty-minute
+    // exclusions: before they expire no successor is selectable.
+    clockNow = START + EXCLUSION_MS - 1;
+    const stillExcluded = await lap(
+      failureFor("c", clockNow, gate, { type: QUOTA_TYPE }),
+      "quota",
+      port,
+      gate,
+      clock,
+    );
+    assert.equal(
+      stillExcluded.outcome,
+      "unavailable",
+      "surviving exclusions keep the reset cycle from activating early",
+    );
+    assert.equal(exhaustion.length, 1, "the premature lap reports no new cycle");
+    assert.deepEqual(activated, ["b", "c"]);
+
+    // Once every surviving exclusion has closed, the same fresh-cycle
+    // semantics resume.
+    const fresh = START + EXCLUSION_MS + 2;
+    clockNow = fresh;
     const restarted = await lap(
       failureFor("c", fresh, gate, { type: QUOTA_TYPE }),
       "quota",
       port,
       gate,
-      () => fresh,
+      clock,
     );
     assert.equal(restarted.outcome, "activated");
     assert.deepEqual(activated, ["b", "c", "a"], "the reset profile is eligible");
 
     const secondAt = fresh + 1;
+    clockNow = secondAt;
     await lap(
       failureFor("a", secondAt, gate, { type: QUOTA_TYPE }),
       "quota",
       port,
       gate,
-      () => secondAt,
+      clock,
     );
     const thirdAt = fresh + 2;
+    clockNow = thirdAt;
     await lap(
       failureFor("b", thirdAt, gate, { type: QUOTA_TYPE }),
       "quota",
       port,
       gate,
-      () => thirdAt,
+      clock,
     );
 
     assert.equal(exhaustion.length, 2, "the second cycle reports its own exhaustion");

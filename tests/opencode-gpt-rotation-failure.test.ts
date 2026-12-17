@@ -19,6 +19,9 @@
  *   structured type stops.
  * - `provider.auth` on its own is never eligible: it is `confirm-account` and
  *   only an explicit `needs-auth` confirmation promotes it to `eligible`.
+ * - A parsed body rate-limit `code` (e.g. `rate_limit_exceeded`) stops as
+ *   `rate-limit` even behind `provider.auth`, before confirmation, so a
+ *   `needs-auth` result can never promote it.
  * - Everything else stops: generic statuses, rate-limit types, server and
  *   transport/timeout errors, geo/country text, bare 403, malformed or
  *   oversized (16 KiB) bodies, conflicting codes, unknown shapes.
@@ -256,6 +259,76 @@ describe("classifyFailure: provider.auth needs an account confirmation", () => {
   test("provider.auth stays confirm-account whatever the message claims", () => {
     classifyChecked(
       authFailure({ message: `authentication expired ${RAW}` }),
+      "confirm-account",
+    );
+  });
+});
+
+describe("classifyFailure: rate-limit body codes deny before auth confirmation", () => {
+  /** Every parsed body code the classifier treats as a rate-limit marker. */
+  const RATE_LIMIT_CODES = [
+    "rate_limit_exceeded",
+    "rate-limit-exceeded",
+    "rate_limit",
+    "rate-limit",
+    "provider.rate-limit",
+  ] as const;
+
+  function authBodyFailure(body: unknown): unknown {
+    return {
+      providerID: "openai",
+      type: "provider.auth",
+      response: { body: jsonBody(body) },
+    };
+  }
+
+  test("provider.auth with error.code rate_limit_exceeded stops as rate-limit", () => {
+    const result = classifyChecked(
+      authBodyFailure({ error: { code: "rate_limit_exceeded" } }),
+      "stop",
+    );
+    assert.equal(result.cause, "rate-limit");
+  });
+
+  test("provider.auth with a top-level code rate_limit_exceeded stops as rate-limit", () => {
+    const result = classifyChecked(
+      authBodyFailure({ code: "rate_limit_exceeded" }),
+      "stop",
+    );
+    assert.equal(result.cause, "rate-limit");
+  });
+
+  test("every rate-limit body code stops provider.auth as rate-limit", () => {
+    for (const code of RATE_LIMIT_CODES) {
+      const atTop = classifyChecked(authBodyFailure({ code }), "stop");
+      assert.equal(atTop.cause, "rate-limit", `top-level code ${code}`);
+      const nested = classifyChecked(
+        authBodyFailure({ error: { code } }),
+        "stop",
+      );
+      assert.equal(nested.cause, "rate-limit", `error.code ${code}`);
+    }
+  });
+
+  test("needs-auth cannot promote a rate-limit provider.auth failure", () => {
+    const classification = classifyFailure(
+      authBodyFailure({ error: { code: "rate_limit_exceeded" } }),
+    ) as Classification;
+    assert.equal(classification.decision, "stop");
+    assert.equal(classification.cause, "rate-limit");
+
+    const promoted = confirmAccountFailure(
+      classification,
+      "needs-auth",
+    ) as Classification;
+    assert.equal(promoted.decision, "stop");
+    assert.equal(promoted.cause, "rate-limit");
+    assert.equal(isRotationCause(promoted.cause), false);
+  });
+
+  test("a non-rate-limit body code leaves provider.auth unconfirmed", () => {
+    classifyChecked(
+      authBodyFailure({ code: "insufficient_quota" }),
       "confirm-account",
     );
   });
