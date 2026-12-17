@@ -131,7 +131,8 @@ const LAUNCHER_LOCK_FILE = `.${LAUNCHER_FILE}.lock`
 const LAUNCHER_LOCK_RECLAIM_FILE = `${LAUNCHER_LOCK_FILE}.reclaim`
 const LAUNCHER_LOCK_TIMEOUT_MS = 2000
 const LAUNCHER_LOCK_RETRY_MS = 25
-const LAUNCHER_LOCK_STALE_MS = 10_000
+const LAUNCHER_LOCK_INVALID_GRACE_MS = 250
+const LAUNCHER_LOCK_MAX_BYTES = 128
 const LAUNCHER_LOCK_TOKEN_BYTES = 16
 const DIRECTORY_MODE = 0o700
 const FILE_MODE = 0o600
@@ -413,7 +414,68 @@ async function readLauncherContent(file: string): Promise<Buffer | undefined> {
   }
 }
 
-type LauncherLockInspection = 'missing' | 'fresh' | 'stale'
+type LauncherLockOwner = {
+  pid: number
+  token: string
+}
+
+type LauncherLockSnapshot = {
+  dev: number
+  ino: number
+  mtimeMs: number
+  pid: number | undefined
+  token: string | undefined
+}
+
+type LauncherLockInspection =
+  | { state: 'missing' }
+  | { state: 'wait' }
+  | { state: 'reclaim'; snapshot: LauncherLockSnapshot }
+
+function launcherLockContent(token: string): Buffer {
+  return Buffer.from(`${process.pid}\n${token}\n`, 'utf8')
+}
+
+function parseLauncherLockOwner(content: string): LauncherLockOwner | undefined {
+  const trimmed = content.endsWith('\n') ? content.slice(0, -1) : content
+  const parts = trimmed.split('\n')
+  if (parts.length !== 2) return undefined
+  if (!/^[1-9][0-9]*$/.test(parts[0])) return undefined
+  const pid = Number(parts[0])
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2_147_483_647) {
+    return undefined
+  }
+  const token = parts[1]
+  if (
+    token.length !== LAUNCHER_LOCK_TOKEN_BYTES * 2 ||
+    !/^[0-9a-f]+$/.test(token)
+  ) {
+    return undefined
+  }
+  return { pid, token }
+}
+
+function isLauncherLockOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return !isErrno(error, 'ESRCH')
+  }
+}
+
+function sameLauncherLockSnapshot(
+  left: LauncherLockSnapshot,
+  right: LauncherLockSnapshot,
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mtimeMs === right.mtimeMs &&
+    left.pid === right.pid &&
+    left.token === right.token
+  )
+}
 
 function waitForLauncherLock(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -421,20 +483,64 @@ function waitForLauncherLock(ms: number): Promise<void> {
   })
 }
 
-async function inspectLauncherLock(
+async function readLauncherLock(
   path: string,
 ): Promise<LauncherLockInspection> {
-  let stats: Stats
+  let handle: FileHandle | undefined
   try {
-    stats = await lstat(path)
+    try {
+      handle = await open(path, READ_FLAGS)
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) return { state: 'missing' }
+      throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+    }
+    const stats = await handle.stat()
+    assertSafeLockFile(stats)
+    const snapshot: LauncherLockSnapshot = {
+      dev: stats.dev,
+      ino: stats.ino,
+      mtimeMs: stats.mtimeMs,
+      pid: undefined,
+      token: undefined,
+    }
+    if (stats.size <= LAUNCHER_LOCK_MAX_BYTES) {
+      const data = Buffer.alloc(stats.size + 1)
+      let offset = 0
+      while (offset < data.length) {
+        const { bytesRead } = await handle.read(
+          data,
+          offset,
+          data.length - offset,
+          offset,
+        )
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      if (offset !== stats.size) {
+        throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+      }
+      const owner = parseLauncherLockOwner(
+        data.subarray(0, stats.size).toString('utf8'),
+      )
+      if (owner !== undefined) {
+        snapshot.pid = owner.pid
+        snapshot.token = owner.token
+      }
+    }
+    if (snapshot.pid !== undefined) {
+      if (isLauncherLockOwnerAlive(snapshot.pid)) return { state: 'wait' }
+      return { state: 'reclaim', snapshot }
+    }
+    if (Date.now() - stats.mtimeMs > LAUNCHER_LOCK_INVALID_GRACE_MS) {
+      return { state: 'reclaim', snapshot }
+    }
+    return { state: 'wait' }
   } catch (error) {
-    if (isErrno(error, 'ENOENT')) return 'missing'
+    if (error instanceof UnsafeDashboardError) throw error
     throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+  } finally {
+    await closeQuietly(handle)
   }
-  assertSafeLockFile(stats)
-  return Date.now() - stats.mtimeMs > LAUNCHER_LOCK_STALE_MS
-    ? 'stale'
-    : 'fresh'
 }
 
 async function releaseLauncherLockFile(
@@ -465,10 +571,11 @@ async function releaseLauncherLockFile(
   }
 }
 
-async function clearStaleLauncherLock(
+async function reclaimLauncherLock(
   directory: string,
   lockPath: string,
   reclaimPath: string,
+  expected: LauncherLockSnapshot,
 ): Promise<boolean> {
   await assertDirectorySafe(directory)
   let reclaim: FileHandle | undefined
@@ -479,8 +586,8 @@ async function clearStaleLauncherLock(
       if (!isErrno(error, 'EEXIST')) {
         throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
       }
-      const state = await inspectLauncherLock(reclaimPath)
-      if (state === 'stale') {
+      const state = await readLauncherLock(reclaimPath)
+      if (state.state === 'reclaim') {
         try {
           await unlink(reclaimPath)
         } catch (unlinkError) {
@@ -491,17 +598,28 @@ async function clearStaleLauncherLock(
       }
       return false
     }
+    const reclaimHandle = reclaim
     try {
-      await reclaim.chmod(FILE_MODE)
-      assertSafeLockFile(await reclaim.stat())
-      const state = await inspectLauncherLock(lockPath)
-      if (state === 'stale') {
-        try {
-          await unlink(lockPath)
-        } catch (error) {
-          if (!isErrno(error, 'ENOENT')) {
-            throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
-          }
+      await reclaimHandle.chmod(FILE_MODE)
+      assertSafeLockFile(await reclaimHandle.stat())
+      await reclaimHandle.writeFile(
+        launcherLockContent(
+          randomBytes(LAUNCHER_LOCK_TOKEN_BYTES).toString('hex'),
+        ),
+      )
+      const current = await readLauncherLock(lockPath)
+      if (current.state === 'missing') return true
+      if (
+        current.state !== 'reclaim' ||
+        !sameLauncherLockSnapshot(current.snapshot, expected)
+      ) {
+        return false
+      }
+      try {
+        await unlink(lockPath)
+      } catch (error) {
+        if (!isErrno(error, 'ENOENT')) {
+          throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
         }
       }
       return true
@@ -542,7 +660,7 @@ async function acquireLauncherLock(
       try {
         await lockHandle.chmod(FILE_MODE)
         assertSafeLockFile(await lockHandle.stat())
-        await lockHandle.writeFile(Buffer.from(token, 'utf8'))
+        await lockHandle.writeFile(launcherLockContent(token))
       } catch (error) {
         try {
           await releaseLauncherLockFile(lockPath, lockHandle)
@@ -561,10 +679,17 @@ async function acquireLauncherLock(
         },
       }
     }
-    const state = await inspectLauncherLock(lockPath)
-    if (state === 'missing') continue
-    if (state === 'stale') {
-      if (await clearStaleLauncherLock(directory, lockPath, reclaimPath)) {
+    const state = await readLauncherLock(lockPath)
+    if (state.state === 'missing') continue
+    if (state.state === 'reclaim') {
+      if (
+        await reclaimLauncherLock(
+          directory,
+          lockPath,
+          reclaimPath,
+          state.snapshot,
+        )
+      ) {
         continue
       }
     }
