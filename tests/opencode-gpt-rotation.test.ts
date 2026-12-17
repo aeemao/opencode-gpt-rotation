@@ -9759,3 +9759,166 @@ describe("rename contract", () => {
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// Narrowed fallback rotation
+//
+// The fallback layer no longer rotates on any non-quota type: it needs an
+// explicit account-rejection marker in the failure text. These tests pin both
+// halves — the marker rotates, its absence and the master switch off do not.
+// Every case sets its flags through `withEnv`, because a present environment
+// variable beats the machine's `rotation-flags.json`.
+// ---------------------------------------------------------------------------
+
+describe("narrowed fallback rotation", () => {
+  const SHARING_MESSAGE =
+    "AI.Error: subscription_sharing_usage_limit_exceeded: The ChatGPT user has reached their Subscription Sharing usage limit.";
+
+  const PATCHED_ENV = {
+    OPENAI_OAUTH_PATCHES: "1",
+    OPENAI_OAUTH_FALLBACK_ROTATION: "1",
+    OPENAI_OAUTH_WIN32_STORAGE: "1",
+    OPENAI_OAUTH_CODEX_POOL: "0",
+    OPENAI_OAUTH_EXCLUDE_IDS: "",
+  };
+
+  // `stepFailed` fixes a quota message, so the rejection text is written over
+  // the event it returns instead of duplicating the event shape here.
+  const failStepWith = (
+    host: Awaited<ReturnType<typeof setupAdapter>>,
+    sessionID: string,
+    assistantMessageID: string,
+    type: string,
+    message: string,
+  ) => {
+    const event = stepFailed(sessionID, assistantMessageID, type);
+    event.data.error.message = message;
+    host.stream.push(event);
+  };
+
+  const fallbackReports = (reports: unknown[]) =>
+    reports.filter(
+      (event) => (event as { reason?: string }).reason === "fallback",
+    );
+
+  test(
+    "rotates a sharing-limit rejection when the fallback layer is enabled",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          failStepWith(host, "s1", "m1", "provider.error", SHARING_MESSAGE);
+          await waitFor(() => host.activated.length > 0, "activation");
+          assert.deepEqual(host.activated, ["b"]);
+          await settle(15);
+          assert.equal(
+            fallbackReports(reports).length >= 1,
+            true,
+            `expected a fallback report, got ${JSON.stringify(reports)}`,
+          );
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "does not rotate an unrelated provider.error with the fallback layer enabled",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          failStepWith(host, "s1", "m1", "provider.error", "some random server error");
+          await settle(80);
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "does not rotate a provider.rate-limit failure without the sharing marker",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          failStepWith(
+            host,
+            "s1",
+            "m1",
+            "provider.rate-limit",
+            "AI.Error: rate limit reached for this workspace",
+          );
+          await settle(80);
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps upstream parity for a sharing-limit rejection while the patches are off",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: undefined,
+          OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+          // The variable really has to be absent here, and an absent variable
+          // would be filled from this machine's `rotation-flags.json` (which
+          // enables the patches). Point the data directory at an absent path
+          // so the unset case stays the documented upstream one.
+          LOCALAPPDATA: join(
+            dataDirectory(),
+            "test-absent-rotation-flags",
+            String(Math.random()),
+          ),
+        },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          try {
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            failStepWith(host, "s1", "m1", "provider.error", SHARING_MESSAGE);
+            await settle(80);
+            assert.deepEqual(host.activated, []);
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+});

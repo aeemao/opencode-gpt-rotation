@@ -208,6 +208,26 @@ function errorText(error: unknown): string {
     .join(' ')
 }
 
+/**
+ * Account-rejection markers that may unlock the opt-in fallback. The list
+ * stays short and exact: a plain `stop` classification, or any other provider
+ * error shape, never qualifies on its own.
+ */
+const FALLBACK_REJECTION_MARKERS = [
+  'subscription_sharing_usage_limit_exceeded',
+] as const
+
+/**
+ * True only when the failure text carries an explicit account-quota
+ * rejection. `errorText` already folds `message`, `detail` and `code`, so a
+ * record `code` field is covered as well.
+ */
+function fallbackRejectionSignal(error: unknown): boolean {
+  const haystack = errorText(error).toLowerCase()
+  if (haystack.length === 0) return false
+  return FALLBACK_REJECTION_MARKERS.some((marker) => haystack.includes(marker))
+}
+
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     value !== null &&
@@ -3307,6 +3327,23 @@ export default Plugin.define({
     }
 
     /**
+     * Rejected-account failures can reach the host without a string
+     * `error.type`. Only the opt-in fallback layer needs a type there: a
+     * provider-style code is used as-is, any other record collapses into one
+     * generic type so the fallback stays type-driven and nothing else changes.
+     */
+    const PROVIDER_CODE_SHAPE = /^[a-z][a-z0-9]{0,63}(?:[._-][a-z0-9]+)*$/
+    const syntheticProviderErrorType = (
+      error: Record<string, unknown>,
+    ): string | undefined => {
+      const code = text(error.code)
+      const message = text(error.message)
+      if (code.length === 0 && message.length === 0) return undefined
+      if (code.length > 0 && PROVIDER_CODE_SHAPE.test(code)) return code
+      return 'provider.error'
+    }
+
+    /**
      * Fallback rotation: the current account was rejected by the provider and
      * the failure carries no explicit quota signal, so the same request is
      * retried on the next profile. Opt-in, master-switch gated, best-effort and
@@ -4172,6 +4209,9 @@ export default Plugin.define({
         isRecord(data.error) && typeof data.error.type === 'string'
           ? data.error.type
           : undefined
+      // The fallback layer may synthesise a type for a rejected account that
+      // arrived without one; every other consumer keeps using `rawErrorType`.
+      let fallbackErrorType = rawErrorType ?? ''
       const oldQuota = isQuotaClassification(classification)
       const reportable = classification.decision !== 'stop'
       const reportReasons = oldQuota || (historySupported() && reportable)
@@ -4239,7 +4279,13 @@ export default Plugin.define({
             classification.decision === 'stop' ? 'stopped' : 'observed',
         })
       }
-      if (!isRecord(data.error) || typeof data.error.type !== 'string') return
+      if (!isRecord(data.error)) return
+      if (typeof data.error.type !== 'string') {
+        if (!fallbackRotationEnabled()) return
+        const syntheticType = syntheticProviderErrorType(data.error)
+        if (syntheticType === undefined) return
+        fallbackErrorType = syntheticType
+      }
       if (sessionID.length === 0 || assistantMessageID.length === 0) return
       if (!duplicateEvent) {
         clearRetryMarker(sessionID, assistantMessageID)
@@ -4439,6 +4485,11 @@ export default Plugin.define({
         }
         confirmationClaim = Object.freeze(claim)
       }
+      // `detachStep` retires the request below, so the stop-path fallback gate
+      // can no longer read `request.terminal`: the live state, sampled here
+      // while the failure is still attached to the step, is what proves the
+      // failure belongs to the currently active request.
+      const requestWasTerminal = request?.terminal === true
       detachStep(sessionID, session, assistantMessageID, now)
       const remaining = sessions.get(sessionID)
       if (remaining !== undefined) {
@@ -4450,7 +4501,33 @@ export default Plugin.define({
         if (reportFailure) emit({ reason: 'quarantine' })
         return
       }
-      if (!reportable) return
+      if (!reportable) {
+        // A `stop` classification alone never rotates: only an explicit
+        // account-rejection signal unlocks the opt-in fallback, and only on a
+        // read-only, uniquely attributed request for this step. The request is
+        // already retired by `detachStep` above, so its live terminal state is
+        // the `requestWasTerminal` sample, not the stale record.
+        if (
+          fallbackRotationEnabled() &&
+          fallbackRejectionSignal(data.error) &&
+          !duplicateEvent &&
+          request !== undefined &&
+          !requestWasTerminal &&
+          request.credentialState === 'ready' &&
+          typeof request.observedCredentialID === 'string' &&
+          request.observedCredentialID.length > 0 &&
+          step.providerID === OPENAI &&
+          request.sessionID === sessionID &&
+          request.agent === step.agent &&
+          request.providerID === step.providerID &&
+          request.modelID === step.modelID &&
+          request.stepID === assistantMessageID &&
+          sameCurrentEpoch(step, request)
+        ) {
+          void dispatchFallbackRotation(fallbackErrorType, seedBase, now)
+        }
+        return
+      }
       if (recoverPoolScopeFailure(rawErrorType ?? '', data.error, seedBase, now))
         return
       if (suppression !== undefined) {
@@ -4491,8 +4568,12 @@ export default Plugin.define({
           observation,
         )
       }
-      if (fallbackRotationEnabled() && failure !== undefined) {
-        void dispatchFallbackRotation(rawErrorType ?? '', seedBase, now)
+      if (
+        fallbackRotationEnabled() &&
+        failure !== undefined &&
+        fallbackRejectionSignal(data.error)
+      ) {
+        void dispatchFallbackRotation(fallbackErrorType, seedBase, now)
       }
     }
 
