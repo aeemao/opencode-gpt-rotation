@@ -115,7 +115,15 @@ export OPENAI_OAUTH_BACKOFF=1
 export OPENAI_OAUTH_ROTATION_EXCLUSION_MS=18000000
 ```
 
-Leave any line out to keep that patch inert. Every value is re-read from the environment, so a plugin reload applies a change; `OPENAI_OAUTH_DASHBOARD` still needs its raw `1` and `OPENAI_OAUTH_PATCHES` at exactly `1` before the listener starts.
+Leave any line out to keep that patch inert. All values are read from the process environment when the process starts, so a plugin reload alone does not pick up a changed variable; the `rotation-flags.json` file described below is re-read on every plugin reload, and a present variable still wins over it. `OPENAI_OAUTH_DASHBOARD` still needs its raw `1` and `OPENAI_OAUTH_PATCHES` at exactly `1` before the listener starts.
+
+- **Environment is read at process start.** The `OPENAI_OAUTH_*` variables are read from the process environment when the server starts, so changing one needs a restart of the OpenCode app; a plugin reload alone does not pick it up.
+- **JSON config is re-read on every reload.** `rotation-flags.json` is re-read on each plugin reload, so prefer the file for live tuning: edit it, run `/reload`, done. An absent, unreadable or malformed file behaves exactly as if it were absent.
+- **Environment wins over the file.** A value present in the environment takes precedence over the same key in the file, which in turn overrides the built-in default. Boolean keys accept `true` / `false` or the strings `"1"`, `"0"`, `"true"`, `"false"`; a key of the wrong type or an unknown key is ignored silently.
+- **File location and keys.** `%LOCALAPPDATA%\OpenCodeRotation\rotation-flags.json` on Windows, `~/Library/Logs/OpenCodeRotation/rotation-flags.json` on macOS, `$XDG_STATE_HOME/OpenCodeRotation/rotation-flags.json` (default `~/.local/state`) elsewhere. Keys: `patches`, `codexPool`, `codexPoolIds`, `excludeIds`, `fallbackRotation`, `poolScopeRecovery`, `preferTokenSharing`, `syntheticUser`, `antiAbuse`, `authGuard`, `backoff`, `win32Storage`, `dashboard` (boolean or string), `rotationExclusionMS`, `recoveryTimeoutMS` (number).
+- **Pool ids or labels.** `OPENAI_OAUTH_CODEX_POOL_IDS` accepts credential ids or labels. Ids are regenerated when a credential is re-created by a fresh sign-in, so labels are the more stable choice for a long-lived pool; both are matched case-insensitively, and an entry that matches nothing is simply ignored.
+- **An empty pool list is not an error.** With `OPENAI_OAUTH_CODEX_POOL=1` but a list that is empty or matches no credential, the plugin behaves as if the pool were disabled and treats every credential individually — only the grouping is lost, not rotation.
+- **Excluded credentials.** `OPENAI_OAUTH_EXCLUDE_IDS` lists credential ids or labels, comma- or space-separated and matched case-insensitively: an excluded credential is never chosen by rotation and is left out of the rotation inventory, but it can still be activated manually. The usual case is keeping a whole pool unused until its quota resets.
 
 ## Dashboard
 

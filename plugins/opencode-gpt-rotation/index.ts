@@ -43,7 +43,6 @@ import { localUsage } from './usage.ts'
 import {
   GOAL_SETTLE_MS,
   RECOVERY_TEXT,
-  RECOVERY_TIMEOUT_MS,
   buildRecoveryAdmission,
   decideRecovery,
   goalRecoveryKey,
@@ -62,6 +61,8 @@ import {
   fallbackRotationEnabled,
   poolScopeRecoveryEnabled,
   preferTokenSharingEnabled,
+  recoveryTimeoutMS,
+  rotationExcludeMembers,
   syntheticUserEnabled,
 } from './flags.ts'
 import { dataDirectory } from './paths.ts'
@@ -570,6 +571,24 @@ export default Plugin.define({
       return label.length > 0 && members.has(label)
     }
 
+    /**
+     * Excluded credentials are never rotation targets; they stay activatable
+     * manually. An empty exclude set returns the host array unchanged.
+     */
+    const withoutExcluded = (
+      connections: readonly unknown[],
+    ): readonly unknown[] => {
+      const excluded = rotationExcludeMembers()
+      if (excluded.size === 0) return connections
+      return connections.filter((connection) => {
+        if (!isRecord(connection)) return true
+        const id = text(connection.id).trim().toLowerCase()
+        if (id.length > 0 && excluded.has(id)) return false
+        const label = text(connection.label).trim().toLowerCase()
+        return !(label.length > 0 && excluded.has(label))
+      })
+    }
+
     /** The real credential id behind a pool member row. */
     const memberCredentialID = (connection: unknown): string | undefined => {
       const oauthID = oauthCredentialID(connection)
@@ -611,7 +630,7 @@ export default Plugin.define({
      * host returned it, in the host's order. The host array is never mutated.
      */
     const buildPoolInventory = async (): Promise<readonly unknown[]> => {
-      const connections = await readIntegrationConnections()
+      const connections = withoutExcluded(await readIntegrationConnections())
       if (codexPoolMembers().size === 0) return connections
       const logical: unknown[] = []
       const found = new Set<string>()
@@ -681,10 +700,12 @@ export default Plugin.define({
         rememberPoolCredential(id)
         return syntheticPoolProfile()
       },
-      connections: () =>
-        codexPoolMembers().size === 0
-          ? readIntegrationConnections()
-          : buildPoolInventory(),
+      connections: async () => {
+        if (codexPoolMembers().size === 0) {
+          return withoutExcluded(await readIntegrationConnections())
+        }
+        return buildPoolInventory()
+      },
       activate: async (credentialID) => {
         if (codexPoolMembers().size === 0 || credentialID !== CODEX_POOL_ID) {
           await ctx.credential.activate({ credentialID })
@@ -1292,7 +1313,7 @@ export default Plugin.define({
       if (disabled || !dashboardEnabled()) return
       if (typeof failureAt !== 'number' || !Number.isFinite(failureAt)) return
       const now = Date.now()
-      const deadline = failureAt + RECOVERY_TIMEOUT_MS
+      const deadline = failureAt + recoveryTimeoutMS()
       if (!(deadline > now)) return
       const sessionID = seedBase.sessionID
       const assistantMessageID = seedBase.assistantMessageID
@@ -2350,7 +2371,7 @@ export default Plugin.define({
         return false
       }
       const now = Date.now()
-      const deadline = deadlineOverride ?? now + RECOVERY_TIMEOUT_MS
+      const deadline = deadlineOverride ?? now + recoveryTimeoutMS()
       if (!(deadline > now)) {
         reportRecovery('expired')
         return false
