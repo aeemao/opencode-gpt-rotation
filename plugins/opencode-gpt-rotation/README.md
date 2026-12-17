@@ -4,7 +4,7 @@ OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request 
 
 - Plugin id: `opencode-gpt-rotation`.
 - Built against OpenCode V2 internal APIs and events. Other versions are unverified.
-- Local patches are **off by default**: with `OPENAI_OAUTH_PATCHES` unset, behaviour matches the upstream version. See [Options](#options).
+- Local patches are **off by default**: with `OPENAI_OAUTH_PATCHES` unset, behaviour matches the upstream version. See [Options](#options) and [Optional local patches](#optional-local-patches-off-by-default).
 
 ## Requirements
 
@@ -29,6 +29,10 @@ opencode plugin list
 ```
 
 Expect an `opencode-gpt-rotation` entry with status `active`.
+
+### Upgrading in place
+
+Copy the new files over the existing directory and reload. An upgrade is a no-op by default: every patch added in this build is off until `OPENAI_OAUTH_PATCHES` is set, so an existing configuration keeps behaving as before. If you do enable the patches on Windows, add `OPENAI_OAUTH_WIN32_STORAGE=1`, otherwise `guard.json`, `usage.json`, `error-history.json` and the dashboard stay in memory or disabled — see [Optional local patches](#optional-local-patches-off-by-default).
 
 ### Do not run it beside `openai-oauth-rotation`
 
@@ -76,6 +80,42 @@ export OPENAI_OAUTH_SYNTHETIC_USER=1
 ```
 
 `OPENAI_OAUTH_PATCHES` is parsed as a legacy flag (trimmed, lower-cased; off only when unset, empty, `0` or `false`), while `OPENAI_OAUTH_DASHBOARD` is compared raw and untrimmed and additionally requires `OPENAI_OAUTH_PATCHES` to be exactly `1`. Both are read when the plugin starts, so export them **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted dashboard value is treated as off. The continuation and classification options are read per call.
+
+## Optional local patches (off by default)
+
+With `OPENAI_OAUTH_PATCHES` unset the plugin behaves exactly like upstream. The author's documented scope excludes every feature below — pooling, the revocation guard, long exclusions, backoff, Windows private storage — so enabling them is a local experiment, not a supported mode. Each patch is additionally gated by the master switch: a patch variable alone changes nothing.
+
+| Variable | Default when enabled | Effect |
+|---|---|---|
+| `OPENAI_OAUTH_PATCHES` | off | Master switch for everything in this section. Parsed as a legacy flag (trimmed, lower-cased) and off unless unset, empty, `0` or `false`. |
+| `OPENAI_OAUTH_CODEX_POOL` + `OPENAI_OAUTH_CODEX_POOL_IDS` | off, empty membership | Collapses an explicit list of credentials into one logical profile presented to policy as `codex-pool`. The list is comma- or space-separated credential ids **or** labels. Membership is explicit because the host exposes no non-secret method id on a connection and the plugin never calls `connection.resolve`. Policy activates the pool through a representative id with a 60 s cache. |
+| `OPENAI_OAUTH_POOL_SCOPE_RECOVERY` | off | When a pool activation produces `provider.auth` together with an `api.responses.write` scope failure, the interrupted turn is retried once after 2 s instead of being dropped. It never counts as a quota failure. |
+| `OPENAI_OAUTH_PREFER_TOKEN_SHARING` | off | On an idle inventory, moves off the pool back to a token-sharing profile. |
+| `OPENAI_OAUTH_ROTATION_EXCLUSION_MS` | numeric; `1_800_000` upstream, `18_000_000` with patches on | Base exclusion window in milliseconds. `0` disables exclusions; empty, negative or non-numeric keeps the default. |
+| `OPENAI_OAUTH_ANTIABUSE` / `OPENAI_OAUTH_AUTH_GUARD` | off | A credential whose sign-in is revoked is blocked instead of retried. The block is persisted in `guard.json` where private storage is supported and is cleared on `credential.updated`. |
+| `OPENAI_OAUTH_BACKOFF` | off | Exclusion windows grow 1x / 2x / 4x per consecutive failure, capped at 24 h, plus 0-15% deterministic jitter. Counters reset on a successful step. |
+| `OPENAI_OAUTH_WIN32_STORAGE` | off | Opt-in private storage on Windows, where upstream disables it. |
+| `OPENAI_OAUTH_FALLBACK_ROTATION` | **not implemented** | NOT implemented in this build. An unattributable failure keeps the upstream behaviour and rotates nothing. |
+
+On Windows, `guard.json`, `usage.json`, `error-history.json` and the dashboard need `OPENAI_OAUTH_WIN32_STORAGE=1`. Without it they stay in memory only or stay disabled: the guard blocks for the current process, and the usage counters and error history are not written.
+
+Example — a full local setup:
+
+```bash
+export OPENAI_OAUTH_PATCHES=1
+export OPENAI_OAUTH_DASHBOARD=1
+export OPENAI_OAUTH_WIN32_STORAGE=1
+export OPENAI_OAUTH_CODEX_POOL=1
+export OPENAI_OAUTH_CODEX_POOL_IDS='<id-or-label-a>,<id-or-label-b>'
+export OPENAI_OAUTH_POOL_SCOPE_RECOVERY=1
+export OPENAI_OAUTH_PREFER_TOKEN_SHARING=1
+export OPENAI_OAUTH_ANTIABUSE=1
+export OPENAI_OAUTH_AUTH_GUARD=1
+export OPENAI_OAUTH_BACKOFF=1
+export OPENAI_OAUTH_ROTATION_EXCLUSION_MS=18000000
+```
+
+Leave any line out to keep that patch inert. Every value is re-read from the environment, so a plugin reload applies a change; `OPENAI_OAUTH_DASHBOARD` still needs its raw `1` and `OPENAI_OAUTH_PATCHES` at exactly `1` before the listener starts.
 
 ## Dashboard
 

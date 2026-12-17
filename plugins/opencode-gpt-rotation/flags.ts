@@ -69,36 +69,58 @@ export function patchFlag(name: string, defaultOn = true): boolean {
 }
 
 /**
- * Inert in this merge: the logical `codex-pool` profile
- * (`OPENAI_OAUTH_CODEX_POOL`) is not carried over, so the inventory and the
- * active profile stay as upstream returned them.
+ * Opt-in logical `codex-pool` profile (`OPENAI_OAUTH_CODEX_POOL`). Off by
+ * default and gated by the master switch, so an unset master leaves the
+ * inventory and the active profile as upstream returned them.
  */
 export function codexPoolEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_CODEX_POOL')
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_FALLBACK_ROTATION` never rotates away
- * from the active credential when no request matched the failure.
+ * Explicit members of the logical `codex-pool` profile
+ * (`OPENAI_OAUTH_CODEX_POOL_IDS`): comma- or space-separated connection ids or
+ * labels, trimmed and lowercased, empty entries dropped. Membership is
+ * explicit because the host exposes no non-secret method id on a connection.
+ * Empty while the pool profile itself is off.
+ */
+export function codexPoolMembers(): ReadonlySet<string> {
+  if (!codexPoolEnabled()) return new Set<string>()
+  const raw = rawEnvValue('OPENAI_OAUTH_CODEX_POOL_IDS')
+  if (raw === undefined) return new Set<string>()
+  const members = new Set<string>()
+  for (const entry of raw.split(/[\s,]+/)) {
+    const value = entry.trim().toLowerCase()
+    if (value.length > 0) members.add(value)
+  }
+  return members
+}
+
+/**
+ * Opt-in fallback rotation (`OPENAI_OAUTH_FALLBACK_ROTATION`). Off by default
+ * and gated by the master switch, so no credential rotates away from the
+ * active one unless both are set.
  */
 export function fallbackRotationEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_FALLBACK_ROTATION')
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_POOL_SCOPE_RECOVERY` adds neither a
- * longer pool settle nor the `api.responses.write` recovery.
+ * Opt-in pool scope recovery (`OPENAI_OAUTH_POOL_SCOPE_RECOVERY`). Off by
+ * default and gated by the master switch: without it there is neither a longer
+ * pool settle nor an `api.responses.write` recovery.
  */
 export function poolScopeRecoveryEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_POOL_SCOPE_RECOVERY')
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_PREFER_TOKEN_SHARING` never returns from
- * the pool to a token-sharing profile on its own.
+ * Opt-in automatic return to token sharing (`OPENAI_OAUTH_PREFER_TOKEN_SHARING`).
+ * Off by default and gated by the master switch, so the plugin never leaves the
+ * pool for a token-sharing profile on its own.
  */
 export function preferTokenSharingEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_PREFER_TOKEN_SHARING')
 }
 
 /**
@@ -130,25 +152,54 @@ export function dashboardEnabled(value?: string): boolean {
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_ANTIABUSE` is the umbrella for the
- * account-protection patches, none of which is carried over.
+ * Opt-in account-protection umbrella (`OPENAI_OAUTH_ANTIABUSE`). Off by default
+ * and gated by the master switch: none of the bundled patches is active unless
+ * both are set.
  */
 export function antiAbuseEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_ANTIABUSE')
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_AUTH_GUARD` never refuses to forward a
- * request whose credential guard failed.
+ * Opt-in credential guard (`OPENAI_OAUTH_AUTH_GUARD`). Off by default and gated
+ * by the master switch; without it a request whose credential guard failed is
+ * still forwarded.
  */
 export function authGuardEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_AUTH_GUARD')
 }
 
 /**
- * Inert in this merge: `OPENAI_OAUTH_BACKOFF` never delays retries, so the
- * exclusion window stays the plain upstream one.
+ * Opt-in exponential backoff (`OPENAI_OAUTH_BACKOFF`). Off by default and gated
+ * by the master switch, so the exclusion window stays the plain upstream one.
  */
 export function backoffEnabled(): boolean {
-  return false
+  return patchFlag('OPENAI_OAUTH_BACKOFF')
+}
+
+/**
+ * Base exclusion window in milliseconds before any backoff multiplier.
+ * `1_800_000` (30 minutes, upstream) while the master switch is off;
+ * `18_000_000` (5 hours) while the patches are enabled.
+ * `OPENAI_OAUTH_ROTATION_EXCLUSION_MS` overrides the patched value: a finite
+ * non-negative number wins, `0` disables exclusions, and an empty, negative or
+ * non-numeric value keeps the 5-hour default.
+ */
+export function rotationExclusionBaseMS(): number {
+  if (!patchesEnabled()) return 1_800_000
+  const raw = rawEnvValue('OPENAI_OAUTH_ROTATION_EXCLUSION_MS')
+  if (raw === undefined) return 18_000_000
+  const parsed = Number(raw.trim())
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 18_000_000
+}
+
+/**
+ * Strictly opt-in private state directory on Windows
+ * (`OPENAI_OAUTH_WIN32_STORAGE`). Off by default, and gated by the master
+ * switch, because upstream treats win32 as unsafe for persistent private
+ * state: the platform stays on the upstream fallback unless the flag is set to
+ * exactly `1` explicitly.
+ */
+export function win32PrivateStorageEnabled(): boolean {
+  return patchFlag('OPENAI_OAUTH_WIN32_STORAGE', false)
 }

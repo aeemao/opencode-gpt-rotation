@@ -58,6 +58,8 @@ Violating any of these is a critical bug, even with green tests.
 11. **Edit sources only.** Change the files in this directory, not the installed copy under `~/.config/opencode/plugins/opencode-gpt-rotation`.
 12. **Never log request or response bodies**, full provider errors or account ids.
 13. **No unsolicited interaction.** The plugin never prompts, opens a dialog or asks for confirmation. Manual switching is reachable only through the opt-in authenticated loopback control, which does not exist unless both flags are set, and a bare switch sends no message.
+14. **The pool layer stays outside the credential API.** The `codex-pool` layer never calls `connection.resolve` or any `ctx.credential.*` method for its members, and it never derives membership on its own: the members are exactly what `OPENAI_OAUTH_CODEX_POOL_IDS` lists, because the host exposes no non-secret method id on a connection. The layer is fully gated by `OPENAI_OAUTH_PATCHES` and `OPENAI_OAUTH_CODEX_POOL`; with either flag off, inventory, ordering and activation are behaviourally identical to upstream.
+15. **The guard file is optional and id-only.** `guard.json` holds revoked credential ids with a timestamp and the reason `auth-revoked` — never a token, email, label or request body. Persistence is best-effort: where private storage is unavailable (Windows without `OPENAI_OAUTH_WIN32_STORAGE=1`) the same guard lives in memory for the current process only, and an unreadable, corrupt or absent file must never break the plugin or block a rotation by accident.
 
 ## Logs and error history
 

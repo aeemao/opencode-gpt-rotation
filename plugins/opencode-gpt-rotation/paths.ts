@@ -5,11 +5,13 @@
  * The log writer and the usage observer share this directory, so both find
  * their files in one place. Every value is validated as an absolute, NUL-free
  * root; relative values are rejected instead of being resolved against cwd.
- * Windows never persists private state.
+ * Windows never persists private state unless the opt-in
+ * `OPENAI_OAUTH_WIN32_STORAGE` flag is set.
  */
 import { constants as fsConstants } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
+import { win32PrivateStorageEnabled } from './flags.ts'
 
 const DIRECTORY_NAME = 'OpenCodeRotation'
 const DIRECTORY_MODE = 0o700
@@ -73,13 +75,17 @@ function positiveConstant(value: unknown): boolean {
 /**
  * Private persistence needs a POSIX platform, an available uid and the
  * protection primitives used by the descriptor checks (no-follow, non-block,
- * directory descriptor flags and owner-only modes).
+ * directory descriptor flags and owner-only modes). On win32 it is supported
+ * only when the opt-in `OPENAI_OAUTH_WIN32_STORAGE` flag is set, and stays
+ * false for every other non-POSIX platform.
  */
 export function privateStorageSupported(
   platform: string = process.platform,
 ): boolean {
   try {
-    if (typeof platform !== 'string' || !POSIX_PLATFORMS.has(platform)) {
+    if (typeof platform !== 'string') return false
+    if (platform === 'win32') return win32PrivateStorageEnabled()
+    if (!POSIX_PLATFORMS.has(platform)) {
       return false
     }
     if (!availableUid()) return false
