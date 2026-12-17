@@ -119,6 +119,7 @@ type ControlState = {
   closed: boolean
   closing: Promise<void> | undefined
   launch: Launch | undefined
+  launcher: Buffer | undefined
   launchWrite: Promise<void>
   sessions: Session[]
   abortHandler: (() => void) | undefined
@@ -218,6 +219,10 @@ function digest(value: string): Buffer {
 }
 
 function sameDigest(left: Buffer, right: Buffer): boolean {
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function sameBytes(left: Buffer, right: Buffer): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
@@ -350,6 +355,86 @@ async function validateExistingLauncher(file: string): Promise<boolean> {
   }
 }
 
+async function readLauncherContent(file: string): Promise<Buffer | undefined> {
+  let handle: FileHandle | undefined
+  try {
+    try {
+      handle = await open(file, READ_FLAGS)
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) return undefined
+      throw new UnsafeDashboardError('Unsafe dashboard launcher')
+    }
+    const stats = await handle.stat()
+    assertSafeFile(stats)
+    if (stats.size > MAX_LAUNCHER_BYTES) {
+      throw new UnsafeDashboardError('Unsafe dashboard launcher')
+    }
+    const data = Buffer.alloc(stats.size + 1)
+    let offset = 0
+    while (offset < data.length) {
+      const { bytesRead } = await handle.read(
+        data,
+        offset,
+        data.length - offset,
+        offset,
+      )
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset !== stats.size) {
+      throw new UnsafeDashboardError('Unsafe dashboard launcher')
+    }
+    return data.subarray(0, stats.size)
+  } catch (error) {
+    if (error instanceof UnsafeDashboardError) throw error
+    throw new UnsafeDashboardError('Unsafe dashboard launcher')
+  } finally {
+    await closeQuietly(handle)
+  }
+}
+
+async function neutralizeLauncher(
+  directory: string,
+  owned: Buffer,
+): Promise<void> {
+  const target = join(directory, LAUNCHER_FILE)
+  await assertDirectorySafe(directory)
+  const exists = await validateExistingLauncher(target)
+  if (!exists) return
+
+  const temp = join(
+    directory,
+    `.${LAUNCHER_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
+  )
+  let handle: FileHandle | undefined
+  let tempExists = false
+  try {
+    handle = await open(temp, TEMP_FLAGS, FILE_MODE)
+    tempExists = true
+    await handle.chmod(FILE_MODE)
+    assertSafeFile(await handle.stat())
+    await handle.writeFile(Buffer.from(stoppedHtml(), 'utf8'))
+    await handle.sync()
+    await handle.close()
+    handle = undefined
+
+    await assertDirectorySafe(directory)
+    const current = await readLauncherContent(target)
+    if (current === undefined || !sameBytes(current, owned)) return
+    await rename(temp, target)
+    tempExists = false
+  } finally {
+    await closeQuietly(handle)
+    if (tempExists) {
+      try {
+        await unlink(temp)
+      } catch {
+        // Best-effort cleanup of our exclusive temporary file.
+      }
+    }
+  }
+}
+
 async function writeLauncherAtomic(
   directory: string,
   payload: Buffer,
@@ -448,11 +533,10 @@ function publishLauncher(state: ControlState): Promise<void> {
         digest: digest(token),
       }
       state.launch = next
+      const payload = Buffer.from(launchHtml(state.port, token), 'utf8')
       try {
-        await writeLauncherAtomic(
-          state.directory,
-          Buffer.from(launchHtml(state.port, token), 'utf8'),
-        )
+        await writeLauncherAtomic(state.directory, payload)
+        state.launcher = payload
       } catch {
         if (state.launch === next) state.launch = undefined
         try {
@@ -1309,13 +1393,14 @@ function closeControl(
     await state.launchWrite.catch(() => {})
     state.launch = undefined
     state.sessions = []
-    try {
-      await writeLauncherAtomic(
-        state.directory,
-        Buffer.from(stoppedHtml(), 'utf8'),
-      )
-    } catch {
-      // Best-effort neutralization of the owner-only launcher.
+    const owned = state.launcher
+    state.launcher = undefined
+    if (owned !== undefined) {
+      try {
+        await neutralizeLauncher(state.directory, owned)
+      } catch {
+        // Best-effort neutralization of the owner-only launcher.
+      }
     }
     for (const socket of sockets) {
       try {
@@ -1370,6 +1455,7 @@ export async function startDashboard(
     closed: false,
     closing: undefined,
     launch: undefined,
+    launcher: undefined,
     launchWrite: Promise.resolve(),
     sessions: [],
     abortHandler: undefined,

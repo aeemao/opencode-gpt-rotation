@@ -1457,6 +1457,140 @@ describe("dashboard control transport", () => {
     },
   );
 
+  /*
+   * Overlapping starts in one directory are legal, and the newest start owns
+   * the launcher file. Closing the older instance must therefore leave the
+   * newer launcher byte-for-byte untouched: a stale close that neutralized the
+   * file would destroy the bookmark of a server that is still listening. The
+   * owner's own close still neutralizes it.
+   */
+  test(
+    "keeps a newer live launcher when an older dashboard in the same directory closes",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const directory = mkdtempSync(join(tmpdir(), "gpt-rotation-control-"));
+        const controllers = [new AbortController(), new AbortController()];
+        const handles: unknown[] = [];
+        try {
+          handles.push(
+            await startDashboard(
+              fakeHost(newCalls()),
+              directory,
+              controllers[0].signal,
+            ),
+          );
+          const olderLauncher = readLauncher(directory);
+
+          handles.push(
+            await startDashboard(
+              fakeHost(newCalls()),
+              directory,
+              controllers[1].signal,
+            ),
+          );
+          const newerLauncher = readLauncher(directory);
+          assert.notEqual(
+            newerLauncher.launchToken,
+            olderLauncher.launchToken,
+            "the newer start must publish its own launch capability",
+          );
+          assert.notEqual(
+            newerLauncher.origin,
+            olderLauncher.origin,
+            "the newer start must bind its own loopback port",
+          );
+          const liveHtml = readFileSync(join(directory, LAUNCHER), "utf8");
+
+          await (handles[0] as { close: () => Promise<void> }).close();
+
+          assert.equal(
+            readFileSync(join(directory, LAUNCHER), "utf8"),
+            liveHtml,
+            "closing the older dashboard must not rewrite the newer launcher",
+          );
+          const surviving = readLauncher(directory);
+          assert.equal(
+            surviving.launchToken,
+            newerLauncher.launchToken,
+            "the newer capability must survive the older close",
+          );
+          assert.equal(
+            surviving.origin,
+            newerLauncher.origin,
+            "the newer origin must survive the older close",
+          );
+          assert.equal(
+            surviving.mode,
+            0o600,
+            "the surviving launcher must stay owner-only",
+          );
+
+          assert.equal(
+            (await send(surviving.origin, { method: "GET", path: "/" })).status,
+            200,
+            "the surviving launcher must still point at a live listener",
+          );
+          const opened = await attemptBootstrap(
+            surviving.origin,
+            surviving.launchToken,
+          );
+          assert.equal(
+            opened.status,
+            200,
+            "the surviving launcher must still open with its own capability",
+          );
+          await assertSessionStatus(
+            surviving.origin,
+            "the session opened from the surviving launcher",
+            opened.token as string,
+            200,
+          );
+          assert.equal(
+            (await attemptBootstrap(surviving.origin, olderLauncher.launchToken))
+              .status,
+            403,
+            "a closed dashboard capability must not open the live one",
+          );
+
+          await (handles[1] as { close: () => Promise<void> }).close();
+
+          const stopped = readFileSync(join(directory, LAUNCHER), "utf8");
+          assert.equal(
+            LAUNCH_URL.test(stopped),
+            false,
+            "closing the owning dashboard must neutralize the launcher",
+          );
+          assert.equal(
+            stopped.includes('content="0;url='),
+            false,
+            "the neutralized launcher must not redirect anywhere",
+          );
+          assert.match(
+            stopped,
+            /Panel stopped/,
+            "the neutralized launcher must say the panel stopped",
+          );
+          assert.equal(
+            stopped.includes(newerLauncher.launchToken),
+            false,
+            "the stopped launcher must carry no capability",
+          );
+        } finally {
+          for (const handle of handles) {
+            const close = (handle as { close?: unknown }).close;
+            if (typeof close === "function") {
+              await (close as () => Promise<void>).call(handle);
+            }
+          }
+          for (const controller of controllers) controller.abort();
+          rmSync(directory, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
   test(
     "accepts the session token for more than one request",
     { skip: CONTROL_PENDING },
