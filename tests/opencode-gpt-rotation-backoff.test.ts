@@ -41,6 +41,13 @@ function failureAt(t: number): Failure {
   };
 }
 
+function failureOn(credentialID: string, t: number): Failure {
+  return {
+    ...failureAt(t),
+    observedCredentialID: credentialID,
+  };
+}
+
 function connectionFor(id: string): unknown {
   return { type: "credential", id, label: id.toUpperCase(), method: "oauth" };
 }
@@ -254,13 +261,14 @@ describe("exclusion window under the master switch", () => {
     });
   });
 
-  test("keeps a live chain's earlier expiries while the plain path gives only the observed id a fixed window", async () => {
+  test("keeps a live chain's earlier expiries and gives each newly failed profile its own fixed window", async () => {
     await withEnv(MASTER_ONLY, async () => {
       const t = 10_000;
 
       // A live consecutive chain reported from the observed credential: the
-      // walk skips both open windows, and each expiry keeps its own earlier
-      // bound because the committed chain deadline is later than both.
+      // walk skips both open windows. The short chain deadline no longer caps
+      // any expiry, so both earlier windows survive untouched, and the freshly
+      // activated successor is not recorded as failed.
       const chained = makeGate();
       chained.chainExpiresAt = t + CHAIN_TTL_MS;
       chained.lastActivatedID = "a";
@@ -274,13 +282,44 @@ describe("exclusion window under the master switch", () => {
         { outcome: "activated", from: 1, to: 3, verified: 3 },
       );
       assert.deepEqual(chainPort.activated, ["c"]);
+      assert.deepEqual(
+        [...chained.excludedUntil.entries()],
+        [
+          ["a", earlierA],
+          ["b", earlierB],
+        ],
+      );
       assert.equal(chained.excludedUntil.size, 2);
-      assert.equal(chained.excludedUntil.get("a"), earlierA);
-      assert.equal(chained.excludedUntil.get("b"), earlierB);
+      assert.equal(chained.excludedUntil.get("c"), undefined);
       assert.equal(chained.chainExpiresAt, t + CHAIN_TTL_MS);
 
+      // A profile that newly fails inside a live chain gets the whole fixed 30
+      // minute window from its own failure instant, not the short chain
+      // deadline; the earlier windows are still neither extended nor shortened.
+      const fresh = makeGate();
+      fresh.chainExpiresAt = t + CHAIN_TTL_MS;
+      fresh.lastActivatedID = "c";
+      fresh.excludedUntil.set("a", earlierA);
+      fresh.excludedUntil.set("b", earlierB);
+      const freshPort = makePort(["a", "b", "c", "d"], "c");
+      assert.deepEqual(
+        await rotateDetailed(failureOn("c", t), freshPort.port, fresh, () => t),
+        { outcome: "activated", from: 3, to: 4, verified: 4 },
+      );
+      assert.deepEqual(freshPort.activated, ["d"]);
+      assert.deepEqual(
+        [...fresh.excludedUntil.entries()],
+        [
+          ["a", earlierA],
+          ["b", earlierB],
+          ["c", t + EXCLUSION_MS],
+        ],
+      );
+      assert.equal(fresh.excludedUntil.size, 3);
+      assert.equal(fresh.chainExpiresAt, t + CHAIN_TTL_MS);
+
       // Without chain metadata only the observed credential is recorded, with
-      // the fixed 30 minute window.
+      // the same fixed 30 minute window.
       const ordinary = makeGate();
       const ordinaryPort = makePort(["a", "b", "c"], "a");
       assert.deepEqual(

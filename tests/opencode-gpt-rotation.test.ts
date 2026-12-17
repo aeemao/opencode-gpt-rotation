@@ -1325,7 +1325,7 @@ describe("policy", () => {
       assert.deepEqual(activated, ["b", "c", "a"]);
     });
 
-    test("does not extend the earliest exclusion as the chain advances", async () => {
+    test("keeps every exclusion at its fixed thirty-minute bound while the chain advances", async () => {
       const t0 = 10_000;
       const stepMs = 100_000;
       const gate = makeGate();
@@ -1352,9 +1352,14 @@ describe("policy", () => {
           ),
           "activated",
         );
+        // Every newly failing profile records min(existing, failedAt + 1_800_000)
+        // from its own failure instant. The short chain deadline never caps or
+        // refreshes that bound, so each profile that failed once here keeps
+        // exactly its own thirty minutes.
+        assert.equal(gate.excludedUntil.get(ids[index]), at + EXCLUSION_MS);
         if (index === 0) {
-          // The first failure records its own individual window, which is the
-          // latest instant the chain may ever exclude it until.
+          // The first failure's window is its earliest possible bound and is
+          // never extended by any later link of the same chain.
           assert.equal(gate.excludedUntil.get(ids[0]), earliestExpiry);
         }
       }
@@ -1362,30 +1367,26 @@ describe("policy", () => {
       assert.deepEqual(activated, ids.slice(1));
 
       const exhaustedAt = t0 + (ids.length - 1) * stepMs;
-      const lastActivationAt = t0 + (ids.length - 2) * stepMs;
       assert.ok(exhaustedAt > earliestExpiry);
-      // The live chain never revived or postponed the earliest failure: once
-      // its own window has passed the entry is pruned from the exclusion map
-      // even though the chain deadline is still ahead.
       assert.ok(gate.chainExpiresAt !== undefined);
       assert.ok(gate.chainExpiresAt > exhaustedAt);
+
+      // Each recorded window is exactly failedAt + 1_800_000; the profiles
+      // whose bound has already passed were pruned at their own instant and
+      // were never pushed forward by the live chain.
+      assert.deepEqual(
+        [...gate.excludedUntil.entries()],
+        ids
+          .map((id, index) => [id, t0 + index * stepMs + EXCLUSION_MS] as const)
+          .slice(2, ids.length - 1),
+      );
       assert.equal(gate.excludedUntil.get(ids[0]), undefined);
+      assert.equal(gate.excludedUntil.get(ids[1]), undefined);
 
-      // Recent candidates keep their own earliest chain deadline: a repeat
-      // failure caps an entry with min(existing, chainUntil), so a later
-      // activation never refreshes an earlier exclusion.
-      assert.equal(
-        gate.excludedUntil.get(ids[ids.length - 3]),
-        lastActivationAt - stepMs + CHAIN_TTL_MS,
-      );
-      assert.equal(
-        gate.excludedUntil.get(ids[ids.length - 2]),
-        lastActivationAt + CHAIN_TTL_MS,
-      );
-
-      // The newest failure is still excluded through the chain deadline, so the
-      // chain skips it and advances to the oldest candidate whose own earliest
-      // expiry has already passed.
+      // Because the fixed bound is thirty minutes and the chain spans longer
+      // than that, the oldest profiles have already returned when the walk
+      // reaches its last credential: it advances to p01 instead of reporting
+      // the inventory exhausted.
       const advanced = await rotateDetailed(
         failureAt(exhaustedAt, {
           observedCredentialID: ids[ids.length - 1],
@@ -1395,13 +1396,21 @@ describe("policy", () => {
         gate,
         () => exhaustedAt,
       );
-      assert.equal(advanced.outcome, "activated");
+      assert.deepEqual(advanced, {
+        outcome: "activated",
+        from: ids.length,
+        to: 1,
+        verified: 1,
+      });
       assert.deepEqual(activated, [...ids.slice(1), ids[0]]);
-      assert.equal(gate.excludedUntil.get(ids[0]), undefined);
+      // The credential that just failed starts its own fixed window, while the
+      // reactivated p01 carries none.
       assert.equal(
-        gate.excludedUntil.get(ids[ids.length - 2]),
-        lastActivationAt + CHAIN_TTL_MS,
+        gate.excludedUntil.get(ids[ids.length - 1]),
+        exhaustedAt + EXCLUSION_MS,
       );
+      assert.equal(gate.excludedUntil.get(ids[0]), undefined);
+      assert.equal(gate.chainExpiresAt, exhaustedAt + CHAIN_TTL_MS);
     });
   });
 

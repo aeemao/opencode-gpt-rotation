@@ -1175,28 +1175,11 @@ async function rotateCore(
     const chainUntil = activationAt + CHAIN_TTL_MS
     if (!final.continuing) gate.excludedUntil.clear()
     pruneExclusions(gate, activationAt)
-    if (final.chained) {
-      if (final.continuing) {
-        for (const id of gate.excludedUntil.keys()) {
-          const existing = gate.excludedUntil.get(id)
-          gate.excludedUntil.set(
-            id,
-            Math.min(existing ?? Infinity, chainUntil),
-          )
-        }
-      }
-      const existing = gate.excludedUntil.get(observedID)
-      gate.excludedUntil.set(
-        observedID,
-        Math.min(existing ?? Infinity, chainUntil),
-      )
-    } else {
-      const existing = gate.excludedUntil.get(observedID)
-      gate.excludedUntil.set(
-        observedID,
-        Math.min(existing ?? Infinity, activationAt + EXCLUSION_MS),
-      )
-    }
+    const existing = gate.excludedUntil.get(observedID)
+    gate.excludedUntil.set(
+      observedID,
+      Math.min(existing ?? Infinity, activationAt + EXCLUSION_MS),
+    )
     gate.cooldownUntil = activationAt + SWITCH_COOLDOWN_MS
     gate.chainExpiresAt = chainUntil
     gate.lastActivatedID = undefined
