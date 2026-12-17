@@ -6,8 +6,9 @@
  *   `OPENAI_OAUTH_PATCHES` switch plus `OPENAI_OAUTH_DASHBOARD`.
  * - `dashboard-control.ts` `startDashboard(host, directory, signal)`: an
  *   owner-only launcher on a random loopback port, an authenticated JSON
- *   surface (`/bootstrap`, `/view`, `/switch`), a one-use launch capability,
- *   bounded bodies, exact Origin and Host, abort cleanup and no secrets.
+ *   surface (`/bootstrap`, `/view`, `/switch`), one reusable launch capability
+ *   per server start, bounded bodies, exact Origin and Host, abort cleanup and
+ *   no secrets.
  * - `policy.ts` `activateManual({targetNumber, expectedActiveNumber,
  *   expectedEpoch}, port, gate)`: stale, busy, duplicate and needs_auth are
  *   refused without activating or mutating the gate, a verified success
@@ -296,21 +297,6 @@ function readLauncher(directory: string): {
   };
 }
 
-/** Wait for the post-exchange rotation, then read the fresh capability. */
-async function waitForNewLauncher(
-  directory: string,
-  previous: string,
-): Promise<{ origin: string; launchToken: string }> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (existsSync(join(directory, LAUNCHER))) {
-      const current = readLauncher(directory);
-      if (current.launchToken !== previous) return current;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error("the launcher was not refreshed after an exchange");
-}
-
 type RawResponse = Readonly<{
   status: number;
   headers: http.IncomingHttpHeaders;
@@ -383,7 +369,7 @@ function trustedHeaders(origin: string): Record<string, string> {
   return { Origin: origin, Host: new URL(origin).host };
 }
 
-/** Exchange the current one-use launch capability for a session bearer. */
+/** Exchange the reusable launch capability for a session bearer. */
 async function bootstrap(
   directory: string,
 ): Promise<{ origin: string; token: string }> {
@@ -587,7 +573,7 @@ describe("dashboard control lifecycle", () => {
   );
 
   test(
-    "closes the listener and removes the launcher on abort",
+    "closes the listener and neutralizes the launcher on abort",
     { skip: CONTROL_PENDING },
     async () => {
       await withFlags(OPT_IN, async () => {
@@ -600,7 +586,7 @@ describe("dashboard control lifecycle", () => {
             directory,
             controller.signal,
           );
-          const { origin } = readLauncher(directory);
+          const { origin, launchToken } = readLauncher(directory);
           assert.equal(
             (await send(origin, { method: "GET", path: "/" })).status,
             200,
@@ -619,10 +605,48 @@ describe("dashboard control lifecycle", () => {
             if (reachable) await new Promise((resolve) => setTimeout(resolve, 50));
           }
           assert.equal(reachable, false, "the listener must be closed after abort");
+
+          const file = join(directory, LAUNCHER);
           assert.equal(
-            existsSync(join(directory, LAUNCHER)),
+            existsSync(file),
+            true,
+            "the launcher file must stay on disk so the bookmark keeps working",
+          );
+          const stopped = readFileSync(file, "utf8");
+          assert.equal(
+            LAUNCH_URL.test(stopped),
             false,
-            "the launcher must be revoked",
+            "the stopped launcher must carry no capability",
+          );
+          assert.equal(
+            stopped.includes('content="0;url='),
+            false,
+            "the stopped launcher must not redirect anywhere",
+          );
+          assert.match(
+            stopped,
+            /Panel stopped/,
+            "the stopped launcher must say the panel stopped",
+          );
+          assert.match(
+            stopped,
+            /Панель остановлена/,
+            "the stopped launcher must say it in Russian too",
+          );
+          assert.deepEqual(
+            [...new Set(stopped.match(/[A-Za-z0-9_-]{43}/g) ?? [])],
+            [],
+            "the stopped launcher must carry no token of any kind",
+          );
+          assert.equal(
+            stopped.includes(launchToken),
+            false,
+            "the dead process token must not survive on disk",
+          );
+          assert.equal(
+            statSync(file).mode & 0o777,
+            0o600,
+            "the neutralized launcher must stay owner-only",
           );
         } finally {
           rmSync(directory, { recursive: true, force: true });
@@ -699,14 +723,15 @@ describe("dashboard control lifecycle", () => {
 /* ------------------------------------------------------------------ */
 
 /**
- * Idleness ends a session, never the listener: only plugin disposal or
- * server close stops the loopback surface and its rotating launcher, so a
- * launcher reopened after fifteen quiet minutes still yields a session.
- * A visible, successful `/view` is the only read that renews its own
+ * Idleness ends a session, never the listener or the launcher: only plugin
+ * disposal or server close stops the loopback surface, and the private
+ * launcher is written once per server start with one reusable capability. A
+ * launcher reopened after fifteen quiet minutes therefore still yields a
+ * session. A visible, successful `/view` is the only read that renews its own
  * session; a failed view, a view that completes after expiry and a revoked
- * session renew nothing. `Date.now` is frozen per case so the fifteen
- * minute idle window and the sixty second launch TTL advance without
- * sleeps, while real timers keep the loopback round trips working.
+ * session renew nothing. `Date.now` is frozen per case so the fifteen minute
+ * idle window advances without sleeps, while real timers keep the loopback
+ * round trips working.
  */
 const IDLE_WINDOW_MS = 15 * 60_000;
 const RENEWAL_SPAN_MS = 30 * 60_000;
@@ -802,7 +827,7 @@ function openVanishingView(origin: string, token: string): VanishingCall {
 
 describe("dashboard control persistence and renewal", () => {
   test(
-    "keeps listening with a usable rotating launcher after fifteen idle minutes",
+    "keeps one reusable launcher usable after fifteen idle minutes",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
@@ -811,8 +836,8 @@ describe("dashboard control persistence and renewal", () => {
           200,
           "the shell must be served before the idle window",
         );
-        const stale = readLauncher(directory);
-        assert.equal(stale.mode, 0o600, "the launcher must stay owner-only");
+        const first = readLauncher(directory);
+        assert.equal(first.mode, 0o600, "the launcher must stay owner-only");
 
         clock.advance(IDLE_WINDOW_MS + 1);
 
@@ -826,24 +851,31 @@ describe("dashboard control persistence and renewal", () => {
           true,
           "the launcher must survive idleness",
         );
-
-        const refused = await attemptBootstrap(origin, stale.launchToken);
+        const after = readLauncher(directory);
         assert.equal(
-          refused.status,
-          403,
-          "the capability on disk must be stale after fifteen minutes",
+          after.launchToken,
+          first.launchToken,
+          "idleness must not rewrite the reusable capability",
         );
-        const rotated = await waitForNewLauncher(directory, stale.launchToken);
-        assert.notEqual(
-          rotated.launchToken,
-          stale.launchToken,
-          "the stale capability must be replaced",
+        assert.equal(after.html, first.html, "the launcher file must be unchanged");
+        assert.equal(after.mode, 0o600, "the launcher must stay owner-only");
+
+        const reopened = await attemptBootstrap(origin, first.launchToken);
+        assert.equal(
+          reopened.status,
+          200,
+          "the same launcher capability must work after fifteen idle minutes",
+        );
+        assert.equal(
+          typeof reopened.token,
+          "string",
+          "the reopened bookmark must yield a session",
         );
 
         const fresh = await openSession(directory);
         await assertSessionStatus(
           origin,
-          "the session opened from the rotated launcher",
+          "the session opened from the same launcher",
           fresh.token,
           200,
         );
@@ -857,6 +889,7 @@ describe("dashboard control persistence and renewal", () => {
     async () => {
       await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
         const abandoned = await openSession(directory);
+        const launch = readLauncher(directory);
         clock.advance(IDLE_WINDOW_MS + 1);
 
         await assertSessionStatus(
@@ -871,13 +904,16 @@ describe("dashboard control persistence and renewal", () => {
           "an expired session must not take the listener with it",
         );
 
-        const staleLaunch = readLauncher(directory).launchToken;
         assert.equal(
-          (await attemptBootstrap(origin, staleLaunch)).status,
-          403,
-          "the on-disk capability must expire with its session",
+          readLauncher(directory).launchToken,
+          launch.launchToken,
+          "an expired session must not rewrite the launcher",
         );
-        await waitForNewLauncher(directory, staleLaunch);
+        assert.equal(
+          (await attemptBootstrap(origin, launch.launchToken)).status,
+          200,
+          "the same launcher must reopen the dashboard after expiry",
+        );
 
         const fresh = await openSession(directory);
         await assertSessionStatus(origin, "the fresh session", fresh.token, 200);
@@ -1267,49 +1303,156 @@ describe("dashboard control transport", () => {
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboard(async ({ directory }) => {
-        const before = readLauncher(directory).launchToken;
+        const before = readLauncher(directory);
         const { token } = await bootstrap(directory);
-        assert.notEqual(token, before, "the session token must differ from the capability");
-        const rotated = await waitForNewLauncher(directory, before);
-        assert.notEqual(
-          rotated.launchToken,
-          before,
-          "the exchange must rotate the launch capability",
+        assert.notEqual(token, before.launchToken, "the session token must differ from the capability");
+        const after = readLauncher(directory);
+        assert.equal(
+          after.launchToken,
+          before.launchToken,
+          "the exchange must not rewrite the launcher",
+        );
+        assert.equal(
+          after.html,
+          before.html,
+          "the launcher file must stay byte-for-byte unchanged",
         );
       });
     },
   );
 
   test(
-    "treats the launch capability as one-use",
+    "accepts the same launcher capability repeatedly, including after sixty seconds",
     { skip: CONTROL_PENDING },
     async () => {
-      await withDashboard(async ({ directory, origin }) => {
-        const spent = readLauncher(directory).launchToken;
-        await bootstrap(directory);
-        const rotated = await waitForNewLauncher(directory, spent);
+      await withDashboardAt(BASE_TIME, async ({ directory, origin }, clock) => {
+        const { launchToken } = readLauncher(directory);
 
-        const replay = await send(origin, {
-          method: "POST",
-          path: "/bootstrap",
-          headers: {
-            ...trustedHeaders(origin),
-            Authorization: `Bearer ${spent}`,
-          },
-          body: "{}",
-        });
-        assert.equal(replay.status, 403, "a spent capability must not be reused");
+        const first = await attemptBootstrap(origin, launchToken);
+        assert.equal(first.status, 200, "the first open must be served");
+        clock.advance(61_000);
+        const second = await attemptBootstrap(origin, launchToken);
+        assert.equal(
+          second.status,
+          200,
+          "the same launcher capability must still work after sixty seconds",
+        );
+        assert.equal(
+          readLauncher(directory).launchToken,
+          launchToken,
+          "a reuse must not rewrite the capability",
+        );
+        assert.equal(typeof second.token, "string", "a reuse must yield a session");
+        assert.notEqual(
+          second.token,
+          first.token,
+          "each open must yield its own session bearer",
+        );
 
-        const fresh = await send(origin, {
-          method: "POST",
-          path: "/bootstrap",
-          headers: {
-            ...trustedHeaders(rotated.origin),
-            Authorization: `Bearer ${rotated.launchToken}`,
-          },
-          body: "{}",
-        });
-        assert.equal(fresh.status, 200, "the refreshed capability must work");
+        await assertSessionStatus(origin, "the first session", first.token as string, 200);
+        await assertSessionStatus(
+          origin,
+          "the second session",
+          second.token as string,
+          200,
+        );
+      });
+    },
+  );
+
+  test(
+    "regenerates the same launcher path on restart and rejects the old process token",
+    { skip: CONTROL_PENDING },
+    async () => {
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const directory = mkdtempSync(join(tmpdir(), "gpt-rotation-control-"));
+        const controllers = [new AbortController(), new AbortController()];
+        const handles: unknown[] = [];
+        try {
+          handles.push(
+            await startDashboard(
+              fakeHost(newCalls()),
+              directory,
+              controllers[0].signal,
+            ),
+          );
+          const dead = readLauncher(directory);
+          const deadSession = await bootstrap(directory);
+          await assertSessionStatus(dead.origin, "the pre-restart session", deadSession.token, 200);
+
+          const first = handles[0] as { close: () => Promise<void> };
+          await first.close();
+
+          handles.push(
+            await startDashboard(
+              fakeHost(newCalls()),
+              directory,
+              controllers[1].signal,
+            ),
+          );
+          const live = readLauncher(directory);
+          assert.equal(
+            existsSync(join(directory, LAUNCHER)),
+            true,
+            "the launcher must be regenerated at the same fixed path",
+          );
+          assert.deepEqual(
+            readdirSync(directory),
+            [LAUNCHER],
+            "a restart must leave exactly the launcher behind",
+          );
+          assert.notEqual(
+            live.launchToken,
+            dead.launchToken,
+            "startup must regenerate the launch capability",
+          );
+          assert.equal(
+            live.html.includes(dead.launchToken),
+            false,
+            "the old process token must not survive in the regenerated launcher",
+          );
+          assert.equal(
+            (await send(live.origin, { method: "GET", path: "/" })).status,
+            200,
+            "the reopened bookmark must reach the new shell",
+          );
+
+          const oldLaunch = await attemptBootstrap(live.origin, dead.launchToken);
+          assert.equal(
+            oldLaunch.status,
+            403,
+            "the old process launch token must be rejected",
+          );
+          await assertSessionStatus(
+            live.origin,
+            "the session minted before the restart",
+            deadSession.token,
+            403,
+          );
+
+          const reopened = await attemptBootstrap(live.origin, live.launchToken);
+          assert.equal(
+            reopened.status,
+            200,
+            "the regenerated launcher must connect after the restart",
+          );
+          await assertSessionStatus(
+            live.origin,
+            "the session opened after the restart",
+            reopened.token as string,
+            200,
+          );
+        } finally {
+          for (const handle of handles) {
+            const close = (handle as { close?: unknown }).close;
+            if (typeof close === "function") {
+              await (close as () => Promise<void>).call(handle);
+            }
+          }
+          for (const controller of controllers) controller.abort();
+          rmSync(directory, { recursive: true, force: true });
+        }
       });
     },
   );
@@ -1335,7 +1478,7 @@ describe("dashboard control transport", () => {
   );
 
   test(
-    "rejects a bootstrap body that is not exactly {}",
+    "rejects a bootstrap body that is not exactly {} without consuming the launcher",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboard(async ({ directory }) => {
@@ -1352,6 +1495,11 @@ describe("dashboard control transport", () => {
           });
           assert.equal(response.status, 400, `body ${body} must be refused`);
         }
+        assert.equal(
+          (await attemptBootstrap(origin, launchToken)).status,
+          200,
+          "a refused body must leave the reusable launcher usable",
+        );
       });
     },
   );
@@ -1604,9 +1752,9 @@ describe("dashboard control transport", () => {
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboard(async ({ directory, origin, calls }) => {
-        const spent = readLauncher(directory).launchToken;
+        const launchToken = readLauncher(directory).launchToken;
         await bootstrap(directory);
-        for (const token of [spent, "A".repeat(43), ""]) {
+        for (const token of [launchToken, "A".repeat(43), ""]) {
           const response = await send(origin, {
             method: "POST",
             path: "/switch",
@@ -1705,7 +1853,7 @@ describe("launcher navigation", () => {
         assert.equal(
           readLauncher(directory).launchToken,
           launchToken,
-          "a refused navigation must not rotate the launcher",
+          "a refused navigation must not rewrite the launcher",
         );
         assert.equal(calls.view, 0);
         assert.deepEqual(calls.switch, []);
@@ -2109,21 +2257,22 @@ describe("policy.activateManual", () => {
  * The surface keeps at most four sessions. A fifth successful exchange must
  * replace the session with the minimum `lastSeen`, an exact `lastSeen` tie must
  * go to the earliest inserted session, and only a successful exchange may
- * displace a session: an invalid, expired, replayed or malformed launch is
- * refused and leaves every live session intact. A successful `/view` and a
- * successful `/switch` both renew only the session that made the request; a
- * failed view, a refused request or a launch exchange renews nothing. Probes
- * therefore change the replacement order, and each case polls in the order
- * that keeps the intended victim oldest.
+ * displace a session: an invalid or malformed launch is refused and leaves
+ * every live session intact, while the documented reusable capability can be
+ * exchanged again at any time. A successful `/view` and a successful `/switch`
+ * both renew only the session that made the request; a failed view, a refused
+ * request or a launch exchange renews nothing. Probes therefore change the
+ * replacement order, and each case polls in the order that keeps the intended
+ * victim oldest.
  *
- * `Date.now` is replaced for the duration of a case, so the 60 second launch
- * TTL and the 15 minute idle window are exercised with controlled timestamps
- * rather than sleeps; real timers stay intact because the launcher rotation and
- * the request round trips still have to complete.
+ * `Date.now` is replaced for the duration of a case, so the 15 minute idle
+ * window is exercised with controlled timestamps rather than sleeps; real
+ * timers stay intact because the request round trips still have to complete.
  */
-const LAUNCH_TTL_MS = 60_000;
 const BASE_TIME = 1_700_000_000_000;
 const STEP_MS = 10_000;
+/** Former launch TTL, kept as an age the reusable launcher must survive. */
+const LAUNCH_AGE_MS = 60_000;
 
 type FakeClock = Readonly<{ advance: (ms: number) => void }>;
 
@@ -2152,14 +2301,12 @@ async function withDashboardAt(
   }
 }
 
-type ControlSession = Readonly<{ token: string; spentLaunch: string }>;
+type ControlSession = Readonly<{ token: string }>;
 
-/** Exchange the current capability, then wait for the rotated launcher. */
+/** Open one session from the single reusable launcher capability. */
 async function openSession(directory: string): Promise<ControlSession> {
-  const { launchToken } = readLauncher(directory);
   const { token } = await bootstrap(directory);
-  await waitForNewLauncher(directory, launchToken);
-  return { token, spentLaunch: launchToken };
+  return { token };
 }
 
 /** A successful `/view` renews the probed session; a refusal renews nothing. */
@@ -2423,10 +2570,10 @@ describe("dashboard control session capacity", () => {
   );
 
   test(
-    "refuses an invalid, malformed, replayed or expired launch at capacity without displacing a session",
+    "refuses an invalid or malformed launch at capacity without displacing a session",
     { skip: CONTROL_PENDING },
     async () => {
-      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
+      await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }) => {
         const first = await openSession(directory);
         const second = await openSession(directory);
         const third = await openSession(directory);
@@ -2444,17 +2591,6 @@ describe("dashboard control session capacity", () => {
         );
         assert.equal(malformed.status, 400, "a body other than {} must be refused");
         await assertEverySessionServed(origin, live, "a malformed launch body");
-
-        const replayed = await attemptBootstrap(origin, fourth.spentLaunch);
-        assert.equal(replayed.status, 403, "a spent capability must stay spent");
-        await assertEverySessionServed(origin, live, "a replayed capability");
-
-        clock.advance(LAUNCH_TTL_MS + 1);
-        const expiredLaunch = readLauncher(directory).launchToken;
-        const expired = await attemptBootstrap(origin, expiredLaunch);
-        assert.equal(expired.status, 403, "a capability older than sixty seconds must be refused");
-        await waitForNewLauncher(directory, expiredLaunch);
-        await assertEverySessionServed(origin, live, "an expired capability");
         assert.deepEqual(calls.switch, [], "a refused launch must never switch");
 
         const fifth = await openSession(directory);
@@ -2473,14 +2609,12 @@ describe("dashboard control session capacity", () => {
   );
 
   test(
-    "serves exactly one of two concurrent exchanges of the same capability",
+    "serves every concurrent exchange of the same reusable capability",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }) => {
         const first = await openSession(directory);
         const second = await openSession(directory);
-        const third = await openSession(directory);
-        const fourth = await openSession(directory);
 
         const { launchToken } = readLauncher(directory);
         const results = await Promise.all([
@@ -2488,24 +2622,27 @@ describe("dashboard control session capacity", () => {
           attemptBootstrap(origin, launchToken),
         ]);
 
-        const winners = results.filter((result) => result.status === 200);
-        const losers = results.filter((result) => result.status !== 200);
-        assert.equal(winners.length, 1, "a capability must be exchangeable exactly once");
-        assert.equal(losers.length, 1, "the concurrent loser must be refused");
-        assert.equal(losers[0].status, 403, "the concurrent loser must be unauthenticated");
-        const winner = winners[0].token;
-        assert.equal(typeof winner, "string", "the winning exchange must return a session");
+        assert.deepEqual(
+          results.map((result) => result.status),
+          [200, 200],
+          "both concurrent exchanges of one launcher must be served",
+        );
+        const tokens = results.map((result) => result.token as string);
         assert.match(
-          winner as string,
+          tokens[0],
           /^[A-Za-z0-9_-]{43}$/,
-          "the winning session must be 256 bits of base64url",
+          "each concurrent session must be 256 bits of base64url",
+        );
+        assert.notEqual(
+          tokens[0],
+          tokens[1],
+          "concurrent exchanges must not share a session bearer",
         );
 
-        await assertSessionStatus(origin, "the earliest tied session", first.token, 403);
+        await assertSessionStatus(origin, "the first session", first.token, 200);
         await assertSessionStatus(origin, "the second session", second.token, 200);
-        await assertSessionStatus(origin, "the third session", third.token, 200);
-        await assertSessionStatus(origin, "the fourth session", fourth.token, 200);
-        await assertSessionStatus(origin, "the winning session", winner as string, 200);
+        await assertSessionStatus(origin, "the first concurrent session", tokens[0], 200);
+        await assertSessionStatus(origin, "the second concurrent session", tokens[1], 200);
         assert.deepEqual(calls.switch, [], "a concurrent exchange must never switch");
       });
     },
@@ -2565,9 +2702,9 @@ describe("dashboard control session capacity", () => {
       await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
         /*
          * Three sessions just inside the fifteen minute idle window and one
-         * well outside it. Every hop under the launch TTL opens directly; the
-         * single long hop is crossed through the documented expiry path, since
-         * the launch is only valid for sixty seconds.
+         * well outside it. The launcher is one reusable capability, so the
+         * single long hop needs no relaunch: the same token opens the fifth
+         * session, and pruning must drop the idle session instead of a live one.
          */
         const stale = await openSession(directory);
         clock.advance(59_000);
@@ -2578,13 +2715,15 @@ describe("dashboard control session capacity", () => {
         const fourth = await openSession(directory);
 
         clock.advance(750_000);
-        const expiredLaunch = readLauncher(directory).launchToken;
-        const refused = await attemptBootstrap(origin, expiredLaunch);
-        assert.equal(refused.status, 403, "the launch must have expired by now");
-        await waitForNewLauncher(directory, expiredLaunch);
+        const launch = readLauncher(directory).launchToken;
         await assertSessionStatus(origin, "the idle session", stale.token, 403);
 
         const fifth = await openSession(directory);
+        assert.equal(
+          readLauncher(directory).launchToken,
+          launch,
+          "the long idle hop must not rewrite the launcher",
+        );
 
         await assertSessionStatus(origin, "the fifth session", fifth.token, 200);
         await assertSessionStatus(origin, "the second session", second.token, 200);
@@ -2662,29 +2801,33 @@ describe("dashboard control session capacity", () => {
   );
 
   test(
-    "refuses the launch capability at exactly sixty seconds",
+    "keeps the launch capability usable at exactly sixty seconds",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboardAt(BASE_TIME, async ({ directory, origin, calls }, clock) => {
         const first = await openSession(directory);
         const second = await openSession(directory);
-        const third = await openSession(directory);
-        const fourth = await openSession(directory);
-        const live = [first, second, third, fourth];
+        const live = [first, second];
 
-        /* The last rotation happened at the tied instant, so this is exactly TTL. */
-        clock.advance(LAUNCH_TTL_MS);
+        /* No launch TTL exists: one minute of age must not affect the launcher. */
+        clock.advance(LAUNCH_AGE_MS);
         const boundary = await attemptBootstrap(
           origin,
           readLauncher(directory).launchToken,
         );
         assert.equal(
           boundary.status,
-          403,
-          "a capability must be dead at exactly sixty seconds",
+          200,
+          "a capability must still be usable at exactly sixty seconds",
         );
         await assertEverySessionServed(origin, live, "a launch at the sixty second boundary");
-        assert.deepEqual(calls.switch, [], "an expired launch must never switch");
+        await assertSessionStatus(
+          origin,
+          "the session opened at the sixty second boundary",
+          boundary.token as string,
+          200,
+        );
+        assert.deepEqual(calls.switch, [], "a launch must never switch");
       });
     },
   );
@@ -3293,7 +3436,7 @@ describe("preferences route", () => {
   );
 
   test(
-    "does not renew the session or rotate the launcher",
+    "does not renew the session or rewrite the launcher",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboardAt(
@@ -3313,7 +3456,7 @@ describe("preferences route", () => {
           assert.equal(
             readLauncher(directory).launchToken,
             before,
-            "a preference patch must not rotate the launcher",
+            "a preference patch must not rewrite the launcher",
           );
 
           clock.advance(2_000);
@@ -3721,7 +3864,7 @@ describe("next route", () => {
   );
 
   test(
-    "does not renew the session or rotate the launcher",
+    "does not renew the session or rewrite the launcher",
     { skip: CONTROL_PENDING },
     async () => {
       await withDashboardAt(
@@ -3741,7 +3884,7 @@ describe("next route", () => {
           assert.equal(
             readLauncher(directory).launchToken,
             before,
-            "a next dispatch must not rotate the launcher",
+            "a next dispatch must not rewrite the launcher",
           );
 
           clock.advance(2_000);

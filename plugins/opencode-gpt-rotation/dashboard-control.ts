@@ -4,12 +4,14 @@
  * Nothing here exists unless `dashboardEnabled()` is true: no socket, no
  * launcher file, no timer. When enabled, the server binds only
  * `127.0.0.1:0`, requires private owner-only storage, and writes an owner-only
- * atomic `dashboard-launch.html` containing a one-use 256-bit launch capability
- * in the URL fragment. The launch is valid for 60 seconds, is revoked on
- * exchange, and the file is refreshed with a fresh launch on a 60 second timer.
+ * atomic `dashboard-launch.html` containing a fresh reusable 256-bit launch
+ * capability in the URL fragment for that server start. The same bookmark
+ * file can be opened repeatedly until the server stops; on stop it is
+ * overwritten atomically with an inert page carrying no token or redirect.
  *
- * A successful bootstrap exchanges the launch for a 256-bit session bearer
- * (at most four sessions, 15 minutes idle). `POST /view` and `POST /switch`
+ * A successful bootstrap exchanges the capability for a 256-bit session bearer
+ * (at most four sessions, 15 minutes idle) without consuming the capability.
+ * `POST /view` and `POST /switch`
  * require that session. Every request must carry the exact loopback `Host`,
  * every `POST` the exact `Origin`, and foreign fetch metadata is rejected,
  * except cross-site top-level `GET /` navigations to the inert shell. Read
@@ -103,7 +105,6 @@ type InfraError =
 
 type Launch = {
   digest: Buffer
-  expiresAt: number
 }
 
 type Session = {
@@ -120,7 +121,6 @@ type ControlState = {
   launch: Launch | undefined
   launchWrite: Promise<void>
   sessions: Session[]
-  refreshTimer: ReturnType<typeof setInterval> | undefined
   abortHandler: (() => void) | undefined
 }
 
@@ -133,7 +133,6 @@ const MAX_LAUNCHER_BYTES = 32 * 1024
 const TOKEN_BYTES = 32
 const NONCE_BYTES = 16
 const TOKEN_PATTERN = /^Bearer ([A-Za-z0-9_-]{43})$/
-const LAUNCH_TTL_MS = 60_000
 const SESSION_IDLE_MS = 15 * 60_000
 const MAX_SESSIONS = 4
 const MAX_BODY_BYTES = 4096
@@ -422,14 +421,31 @@ function launchHtml(port: number, token: string): string {
   ].join('\n')
 }
 
-function rotateLaunch(state: ControlState): Promise<void> {
+function stoppedHtml(): string {
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="referrer" content="no-referrer">',
+    '<title>OpenCode rotation dashboard</title>',
+    '</head>',
+    '<body>',
+    '<p>Panel stopped. Open dashboard-launch.html again when OpenCode is running.</p>',
+    '<p lang="ru">Панель остановлена. Откройте dashboard-launch.html снова, когда OpenCode запущен.</p>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n')
+}
+
+function publishLauncher(state: ControlState): Promise<void> {
   state.launchWrite = state.launchWrite
     .then(async () => {
       if (state.closed) return
       const token = randomBytes(TOKEN_BYTES).toString('base64url')
       const next: Launch = {
         digest: digest(token),
-        expiresAt: Date.now() + LAUNCH_TTL_MS,
       }
       state.launch = next
       try {
@@ -868,15 +884,8 @@ async function serveBootstrap(
   res: ServerResponse,
 ): Promise<void> {
   const token = bearerToken(req)
-  const now = Date.now()
   const current = state.launch
   if (token === undefined || current === undefined) {
-    sendError(res, 403, 'forbidden')
-    return
-  }
-  if (now >= current.expiresAt) {
-    state.launch = undefined
-    void rotateLaunch(state)
     sendError(res, 403, 'forbidden')
     return
   }
@@ -894,14 +903,13 @@ async function serveBootstrap(
     return
   }
   const committedAt = Date.now()
-  if (state.launch !== current || committedAt >= current.expiresAt) {
+  if (state.closed || state.launch !== current) {
     sendError(res, 403, 'forbidden')
     return
   }
   const sessionToken = randomBytes(TOKEN_BYTES).toString('base64url')
   const sessionDigest = digest(sessionToken)
   pruneSessions(state, committedAt)
-  state.launch = undefined
   if (state.sessions.length >= MAX_SESSIONS) {
     let oldestIndex = 0
     for (let index = 1; index < state.sessions.length; index += 1) {
@@ -913,7 +921,6 @@ async function serveBootstrap(
   }
   state.sessions.push({ digest: sessionDigest, lastSeen: committedAt })
   sendJson(res, 200, { token: sessionToken })
-  void rotateLaunch(state)
 }
 
 async function serveView(
@@ -1293,10 +1300,6 @@ function closeControl(
   if (state.closing !== undefined) return state.closing
   state.closing = (async () => {
     state.closed = true
-    if (state.refreshTimer !== undefined) {
-      clearInterval(state.refreshTimer)
-      state.refreshTimer = undefined
-    }
     if (state.abortHandler !== undefined) {
       signal.removeEventListener('abort', state.abortHandler)
       state.abortHandler = undefined
@@ -1307,9 +1310,12 @@ function closeControl(
     state.launch = undefined
     state.sessions = []
     try {
-      await removeLauncher(state.directory)
+      await writeLauncherAtomic(
+        state.directory,
+        Buffer.from(stoppedHtml(), 'utf8'),
+      )
     } catch {
-      // Best-effort removal of the owner-only launcher.
+      // Best-effort neutralization of the owner-only launcher.
     }
     for (const socket of sockets) {
       try {
@@ -1366,7 +1372,6 @@ export async function startDashboard(
     launch: undefined,
     launchWrite: Promise.resolve(),
     sessions: [],
-    refreshTimer: undefined,
     abortHandler: undefined,
   }
 
@@ -1428,17 +1433,11 @@ export async function startDashboard(
     }
     signal.addEventListener('abort', state.abortHandler, { once: true })
     if (signal.aborted) throw new Error('Dashboard aborted')
-    await rotateLaunch(state)
+    await publishLauncher(state)
     if (state.launch === undefined) {
       throw new Error('Dashboard launcher unavailable')
     }
     if (state.closed) throw new Error('Dashboard aborted')
-    const timer = setInterval(() => {
-      pruneSessions(state, Date.now())
-      void rotateLaunch(state)
-    }, LAUNCH_TTL_MS)
-    timer.unref()
-    state.refreshTimer = timer
   } catch (error) {
     await shutdown()
     if (error instanceof Error) throw error

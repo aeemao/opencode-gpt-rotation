@@ -138,7 +138,7 @@ rm -rf ~/.config/opencode/plugins/opencode-gpt-rotation
 | `usage.json` | 本地统计 | 插件首次运行时 |
 | `usage.html` | 静态汇总面板，每 10 秒重新读取文件 | 同上 |
 | `error-history.json` | 最近 100 条错误记录 | 第一条错误被记录时 |
-| `dashboard-launch.html` | 临时的私有启动页：一次性链接，仅在监听器存活期间可用 | 面板运行时 |
+| `dashboard-launch.html` | 永久书签：同一文件在每次服务器启动时重写为当前临时回环端口和新的内部凭据 | 面板运行时（每次服务器启动） |
 | `rotation.log` | 确认的切换和拒绝切换的原因；超过 256 KiB 轮转为 `rotation.log.1` | 第一条事件被写入时，因此在第一次切换或拒绝之前可能不存在 |
 
 ```bash
@@ -160,7 +160,7 @@ tail -n 20 ~/Library/Logs/OpenCodeRotation/rotation.log
 <a id="dashboard"></a>
 ## 面板
 
-`dashboard-launch.html` 是临时文件：它只含一次性的私有链接，仅在监听器存活期间有效，不要把链接存起来复用。打开面板需要两项环境变量，且两者都必须在 OpenCode 服务器启动之前以字面量 `1` 存在于服务器进程的环境里；它们是面板本身的开关，不是旧版补丁的别名或遗留开关。只在启动面板的浏览器里设置无效：
+`dashboard-launch.html` 是绑在 `localhost` 上的永久书签，不是一次性文件：同一文件在每次服务器启动时被重写为当前临时端口和新的内部凭据，因此可以反复打开——它不会在 60 秒后过期，也不会在交换过程中被消耗。服务器重启后同一书签仍然可用，因为文件已经更新，而旧进程的令牌会被拒绝；正常停止后留下的则是一个不含令牌的静止页面，可以长期保留并复用。打开面板需要两项环境变量，且两者都必须在 OpenCode 服务器启动之前以字面量 `1` 存在于服务器进程的环境里；它们是面板本身的开关，不是旧版补丁的别名或遗留开关。只在启动面板的浏览器里设置无效：
 
 ```bash
 OPENAI_OAUTH_PATCHES=1 OPENAI_OAUTH_DASHBOARD=1 opencode
@@ -175,10 +175,11 @@ OPENAI_OAUTH_PATCHES=1 OPENAI_OAUTH_DASHBOARD=1 opencode
 - 只显示安全标签加 `#N` 编号，不出现标识符、邮箱或令牌。
 - 读取 `error-history.json` 中最新的 100 条错误。
 - 每 2 秒刷新一次，且只在页面可见时刷新；`usage.html` 仍是固定的 10 秒。
-- 启动链接只绑定 `localhost`，一次性有效，60 秒后过期。
+- 启动页只接受 `localhost` 上的 `Host`/`Origin`、`fetch` 与 `JSON` 请求；这些限制没有改变。
+- 同一书签可多次打开，不会在 60 秒后过期，也不会在交换过程中被消耗。
 - 启用后，本地监听器和启动页一直可用，直到插件停止。
 - 在可见标签页中成功刷新会让该会话保持存活；15 分钟没有活动只让这一个会话过期，监听器继续运行。
-- 会话结束后重新打开 `dashboard-launch.html` 即可取得新链接，不需要 `/reload`。
+- 会话结束后重新打开 `dashboard-launch.html` 即可重新连上：文件在每次启动时已更新，旧进程的令牌会被拒绝。
 - 可以手动切换配置文件，并按[使用](#usage)中的同一套规则，对符合条件的单个会话做一次可选的续做——单条聊天或 Goal，最多一次。
 - 界面默认使用英语，页头提供 EN/RU 切换。面板中不出现 macOS 品牌标识。
 
@@ -283,7 +284,7 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 <details>
 <summary>日志、统计和面板保存在哪里？</summary>
 
-在 `~/Library/Logs/OpenCodeRotation/`：`rotation.log`（轮转后为 `rotation.log.1`）、`usage.json`、`usage.html`、`error-history.json`。`dashboard-launch.html` 只在面板运行时存在，是一次性私有链接，仅在监听器存活期间可用，链接过期或监听器停止后就不能再用。面板要求 `OPENAI_OAUTH_PATCHES=1` 和 `OPENAI_OAUTH_DASHBOARD=1` 两项都以字面量 `1` 在服务器启动前设置好——它们是面板自身的开关，不是旧版补丁的遗留开关。卸载插件后其余文件仍然保留。
+在 `~/Library/Logs/OpenCodeRotation/`：`rotation.log`（轮转后为 `rotation.log.1`）、`usage.json`、`usage.html`、`error-history.json`。`dashboard-launch.html` 是面板的永久书签：同一文件在每次服务器启动时重写为当前临时端口，可重复打开，会话结束后仍可用它重新连接；正常停止后只剩一个不含令牌的静止页面。面板要求 `OPENAI_OAUTH_PATCHES=1` 和 `OPENAI_OAUTH_DASHBOARD=1` 两项都以字面量 `1` 在服务器启动前设置好——它们是面板自身的开关，不是旧版补丁的遗留开关。卸载插件后其余文件仍然保留。
 
 </details>
 

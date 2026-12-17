@@ -3,18 +3,25 @@
  *
  * The user-visible symptom this file pins down is the shell notice
  * `Сервер не выдал сессию`: it must appear only when the server answered the
- * launch exchange without a usable session, and that answer must never be
- * retried and must never be followed by a `POST /view`.
+ * launch exchange with a 5xx or with a 200 that carried no usable session, and
+ * that answer must never be retried and must never be followed by a `POST /view`.
  *
  * Contract under test (inline client inside `renderLiveShell(nonce)`):
  * - the launch capability from `location.hash` is exchanged exactly once by
  *   `POST /bootstrap` with the body `{}` and `Authorization: Bearer <launch>`;
  * - a reply with `{ token }` (non-empty string, different from the launch)
  *   becomes the bearer of the first `POST /view`;
- * - an unparseable body, a missing, empty or non-string `token`, and any
- *   non-2xx status (400/401/403/503) end the attempt without a retry, without
- *   arming the 2 second poll timer and without requesting `/view`;
- * - an absent capability sends nothing at all.
+ * - an absent capability sends nothing at all and shows `Not connected` with
+ *   the reconnect notice, because the launcher file is reusable;
+ * - 400, 401 and 403 mean the launch exchange was not accepted: the shell
+ *   shows `Not connected` plus the reconnect notice and ends the attempt
+ *   without a retry, without arming the 2 second poll timer and without
+ *   requesting `/view`;
+ * - a 5xx, an unparseable body, or a missing, empty or non-string `token`
+ *   means the server issued no session: the shell shows `Server unavailable`
+ *   plus the bootstrap-failure notice, again without a retry or a `/view`;
+ * - neither branch may warn about a key: the capability is bookmarked and
+ *   reusable, so no key, one-use or expiry wording is shown in either locale.
  *
  * The script is executed with `node:vm` against a minimal fake DOM and a
  * synthetic `fetch`. No listener, socket, launcher file, credential or real
@@ -35,10 +42,34 @@ const NONCE = "n0nce-bootstrap";
 /** Documented poll interval of the inline client (`POLL_MS`). */
 const POLL_MS = 2000;
 
-/** Notice the user reported, quoted from the shell. */
-const NO_SESSION_NOTICE = "The server did not issue a session";
-/** Notice for a rejected/reused capability, which is a different branch. */
-const REJECTED_NOTICE = "The launch key was rejected or already used";
+/** Status and notices of the two documented bootstrap outcomes. */
+const NO_SESSION_NOTICE =
+  "The server did not issue a session. Open dashboard-launch.html again and retry.";
+/** Status shown when the launch exchange was refused or no capability is present. */
+const NOT_CONNECTED = "Not connected";
+/** Reconnect notice for a refused exchange and for an absent capability. */
+const RECONNECT_NOTICE = "Open dashboard-launch.html to connect again.";
+/** Status shown when a 5xx or a 200 without a usable token answered. */
+const SERVER_UNAVAILABLE = "Server unavailable";
+
+/**
+ * Wording that belonged to the removed one-use launch key. The capability is
+ * now a reusable bookmark, so neither locale may warn about a key at all.
+ */
+const STALE_KEY_WORDING = [
+  "Key rejected",
+  "No launch key",
+  "launch key",
+  "one-use",
+  "one-time key",
+  "already used",
+  "Ключ отклонён",
+  "ключа запуска",
+  "без ключа",
+  "одноразов",
+  "уже использован",
+  "Ключ панели",
+];
 
 const VIEW_BODY = {
   data: {
@@ -155,6 +186,22 @@ function extractScript(html: string): string {
   const match = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
   assert.ok(match, "the shell must carry exactly one inline script");
   return match[1];
+}
+
+/**
+ * Copy table embedded in the inline client.
+ *
+ * The shell renders English on load and only switches to Russian once an
+ * authenticated `/view` carries the language header, which a failed bootstrap
+ * never reaches. Reading the emitted table is therefore the only way to pin
+ * both locales of the bootstrap copy without inventing a reachable session.
+ */
+function emittedTextTable(): Record<string, { en: string; ru: string }> {
+  const match = extractScript(renderLiveShell(NONCE)).match(
+    /var TEXT = (\{.*\});/,
+  );
+  assert.ok(match, "the shell must embed its copy table");
+  return JSON.parse(match[1]) as Record<string, { en: string; ru: string }>;
 }
 
 /**
@@ -387,7 +434,7 @@ describe("live shell bootstrap handshake", () => {
     assert.equal(
       view.headers.Authorization.includes(LAUNCH),
       false,
-      "the one-use launch capability is not reused as a session",
+      "the launch capability is a bookmark, never a session bearer",
     );
   });
 
@@ -411,9 +458,10 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 200, invalidJson: true }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "the user is told the server issued no session",
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "an unparseable body is reported as no issued session",
     );
   });
 
@@ -423,9 +471,15 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 200, body: {} }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "a missing token is reported as no session",
+    assert.equal(
+      harness.text("status-text"),
+      SERVER_UNAVAILABLE,
+      "a missing token leaves the server unusable, not the launch refused",
+    );
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "a missing token is reported as no issued session",
     );
   });
 
@@ -435,9 +489,10 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 200, body: { token: "" } }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "an empty token is reported as no session",
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "an empty token is reported as no issued session",
     );
   });
 
@@ -447,9 +502,10 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 200, body: { token: 42 } }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "a non-string token is reported as no session",
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "a non-string token is reported as no issued session",
     );
   });
 
@@ -459,9 +515,15 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 400, body: { error: "bad-request" } }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "a rejected body is reported as no session",
+    assert.equal(
+      harness.text("status-text"),
+      NOT_CONNECTED,
+      "a refused exchange is reported as not connected",
+    );
+    assert.equal(
+      harness.text("notice"),
+      RECONNECT_NOTICE,
+      "a refused exchange points at the reusable launcher file",
     );
   });
 
@@ -474,12 +536,13 @@ describe("live shell bootstrap handshake", () => {
       assertNoSession(harness);
       assert.equal(
         harness.text("status-text"),
-        "Key rejected",
-        `${status} is reported as a rejected launch key`,
+        NOT_CONNECTED,
+        `${status} is reported as not connected`,
       );
-      assert.ok(
-        harness.text("notice").includes(REJECTED_NOTICE),
-        `${status} tells the user to open a fresh launcher file`,
+      assert.equal(
+        harness.text("notice"),
+        RECONNECT_NOTICE,
+        `${status} points at the reusable launcher file instead of a key warning`,
       );
     }
   });
@@ -490,9 +553,33 @@ describe("live shell bootstrap handshake", () => {
       reply: () => ({ status: 503, body: { error: "unavailable" } }),
     });
     assertNoSession(harness);
-    assert.ok(
-      harness.text("notice").includes(NO_SESSION_NOTICE),
-      "a busy server is reported as no session",
+    assert.equal(
+      harness.text("status-text"),
+      SERVER_UNAVAILABLE,
+      "a busy server is reported as unavailable",
+    );
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "a busy server is reported as no issued session",
+    );
+  });
+
+  test("500 from bootstrap is reported the same way as any other server error", async () => {
+    const harness = await runShell({
+      hash: `#${LAUNCH}`,
+      reply: () => ({ status: 500, body: { error: "internal" } }),
+    });
+    assertNoSession(harness);
+    assert.equal(
+      harness.text("status-text"),
+      SERVER_UNAVAILABLE,
+      "the whole 5xx class stays on the server-unavailable branch",
+    );
+    assert.equal(
+      harness.text("notice"),
+      NO_SESSION_NOTICE,
+      "a 500 is reported as no issued session too",
     );
   });
 
@@ -501,13 +588,62 @@ describe("live shell bootstrap handshake", () => {
       hash: "",
       reply: () => ({ status: 200, body: { token: SESSION } }),
     });
-    assert.deepEqual(harness.requests, [], "no request without a launch key");
-    assert.deepEqual(harness.timers, [], "no timer without a launch key");
+    assert.deepEqual(harness.requests, [], "no request without a capability");
+    assert.deepEqual(harness.timers, [], "no timer without a capability");
     assert.equal(
       harness.text("status-text"),
-      "No launch key",
-      "the shell says the key is missing",
+      NOT_CONNECTED,
+      "the shell reports that it is not connected",
     );
+    assert.equal(
+      harness.text("notice"),
+      RECONNECT_NOTICE,
+      "the shell points at the reusable launcher file, not at a missing key",
+    );
+  });
+
+  test("the bootstrap copy names no key in either locale", () => {
+    const table = emittedTextTable();
+    assert.deepEqual(
+      table.statusNotConnected,
+      { en: "Not connected", ru: "Не подключено" },
+      "the refused-exchange status is translated in both locales",
+    );
+    assert.deepEqual(
+      table.noticeReconnect,
+      {
+        en: "Open dashboard-launch.html to connect again.",
+        ru: "Откройте dashboard-launch.html, чтобы подключиться снова.",
+      },
+      "the reconnect notice is translated in both locales",
+    );
+    assert.deepEqual(
+      table.noticeBootstrapFailed,
+      {
+        en: "The server did not issue a session. Open dashboard-launch.html again and retry.",
+        ru: "Сервер не выдал сессию. Откройте dashboard-launch.html заново и повторите.",
+      },
+      "the bootstrap-failure notice is translated in both locales",
+    );
+    for (const [key, pair] of Object.entries(table)) {
+      for (const locale of ["en", "ru"] as const) {
+        for (const phrase of STALE_KEY_WORDING) {
+          assert.equal(
+            pair[locale].toLowerCase().includes(phrase.toLowerCase()),
+            false,
+            `${key}.${locale} must not warn about a key ("${phrase}")`,
+          );
+        }
+      }
+    }
+    const html = renderLiveShell(NONCE).toLowerCase();
+    for (const phrase of STALE_KEY_WORDING) {
+      assert.equal(
+        html.includes(phrase.toLowerCase()),
+        false,
+        `the rendered shell must not carry stale key wording ("${phrase}")`,
+      );
+    }
   });
 });
 

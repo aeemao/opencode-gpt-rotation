@@ -155,7 +155,7 @@ The files do not appear at the same time:
 |---|---|---|
 | `~/Library/Logs/OpenCodeRotation/usage.json` | on the plugin's first start | local statistics |
 | `~/Library/Logs/OpenCodeRotation/usage.html` | at the same location, refreshed every 10 seconds | dashboard |
-| `~/Library/Logs/OpenCodeRotation/dashboard-launch.html` | with the dashboard, refreshed every 2 seconds | one-use localhost launcher |
+| `~/Library/Logs/OpenCodeRotation/dashboard-launch.html` | with the dashboard, regenerated at every server start and refreshed every 2 seconds | bookmarkable localhost launcher for the current process |
 | `~/Library/Logs/OpenCodeRotation/error-history.json` | — | private file holding up to 100 sanitized error and exhaustion entries |
 | `~/Library/Logs/OpenCodeRotation/rotation.log` | with the first logged event, so it may be missing before the first switch or first rejection | confirmed switches and the reasons a switch was discarded; moves to `rotation.log.1` above 256 KiB |
 
@@ -184,7 +184,7 @@ The offline reports are scriptless, so they only display the report and hold no 
 - The colour scheme follows the system appearance automatically: dark when the system is dark, with no toggle.
 - Journal events are listed 10 per page. `error-history.json` holds up to 100 sanitized error and exhaustion entries.
 - Refresh: `usage.html` re-reads its state every 10 seconds; `dashboard-launch.html` re-reads every 2 seconds.
-- `dashboard-launch.html` hands out a localhost link that is valid once and expires after 60 seconds. Once enabled, the local listener and the launcher stay available until the plugin stops. A successful refresh in a visible tab keeps that session alive; 15 minutes without activity expire that session only, not the listener. A fifth launch replaces the least recently used session. After its session has ended, reopen `dashboard-launch.html` for a fresh link; no `/reload` is needed.
+- `dashboard-launch.html` is the permanent bookmark for the dashboard: the same file is regenerated automatically at every server start, with the current ephemeral loopback port and a fresh internal capability. The capability can be reused for any number of opens while the process runs: it does not expire after 60 seconds and is not consumed by the exchange. The bookmark keeps working across restarts because that same file is updated in place; a token left over from an earlier process is rejected. A graceful stop overwrites the launcher with an inert stopped page that carries no token. Once enabled, the local listener and the launcher stay available until the plugin stops. A successful refresh in a visible tab keeps that session alive; 15 minutes without activity expire that session only, not the listener. A fifth launch replaces the least recently used session. After its session has ended, open `dashboard-launch.html` to connect again — no `/reload` is needed.
 - A profile can be switched by hand from the dashboard. That switch is counted as manual and resets the chain; optionally, once, it can be followed by a single continuation of the interrupted chat, or by `/goal resume` when the goal is eligible.
 
 Counters:
@@ -257,7 +257,7 @@ grep 'reason=' ~/Library/Logs/OpenCodeRotation/rotation.log | tail -n 20
 
 If there is no line at all, check that the directory is in `~/.config/opencode/plugins/`, that the old `openai-oauth-rotation` has been moved out of it, and run `/reload`.
 
-The `usage.html` dashboard opens locally, without JavaScript or external resources; its counters update on the next state write and the page re-reads the file every 10 seconds. `dashboard-launch.html` re-reads every 2 seconds and hands out a one-use 60-second localhost link. Only the interactive dashboard requires both `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, set literally before the server starts. The static `usage.html` report works without them.
+The `usage.html` dashboard opens locally, without JavaScript or external resources; its counters update on the next state write and the page re-reads the file every 10 seconds. `dashboard-launch.html` re-reads every 2 seconds and carries the bookmarkable localhost link for the current process, rewritten at each server start. Only the interactive dashboard requires both `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, set literally before the server starts. The static `usage.html` report works without them.
 
 <a id="faq"></a>
 ## FAQ

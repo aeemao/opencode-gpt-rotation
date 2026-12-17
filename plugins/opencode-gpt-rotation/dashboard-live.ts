@@ -149,8 +149,8 @@ const TEXT: Readonly<Record<string, TextPair>> = {
   nextAction: { en: 'Next working profile', ru: 'Следующий рабочий профиль' },
   launcherTitle: { en: 'Session ended', ru: 'Сессия завершена' },
   launcherIntro: {
-    en: 'The dashboard key is no longer valid: it expired, the dashboard restarted, or another open dashboard replaced it. Data in this tab is no longer requested. Opening the dashboard again needs a fresh one-time key:',
-    ru: 'Ключ панели больше не действует: истёк срок, панель перезапущена или её заменила другая открытая панель. Данные в этой вкладке больше не запрашиваются. Чтобы открыть панель снова, нужен новый одноразовый ключ:',
+    en: 'Open dashboard-launch.html to connect again.',
+    ru: 'Откройте dashboard-launch.html, чтобы подключиться снова.',
   },
   launcherStep1Prefix: { en: 'Find the private file', ru: 'Найдите приватный файл' },
   launcherStep1Suffix: {
@@ -158,8 +158,8 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'в папке OpenCodeRotation.',
   },
   launcherStep2: {
-    en: 'Open this file in a browser — it issues a new key and opens the dashboard.',
-    ru: 'Откройте этот файл в браузере — он выдаст новый ключ и перейдёт в панель.',
+    en: 'Open this file in a browser — it opens the dashboard.',
+    ru: 'Откройте этот файл в браузере — он перейдёт в панель.',
   },
   launcherStep3: {
     en: 'If the file is missing, the control surface is off: enable it in the plugin. While the plugin is on, the file refreshes itself, so after 15 idle minutes opening it again is enough.',
@@ -170,12 +170,12 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Ссылки на файл здесь нет намеренно: этот адрес обслуживает локальный сервер плагина и страницу запуска не отдаёт, поэтому переход по относительной ссылке закрыл бы панель ошибкой.',
   },
   footerDisclaimer: {
-    en: 'Local data: the session lives only in this tab’s memory, keys are not stored.',
-    ru: 'Данные локальные: сессия живёт только в памяти вкладки, ключи не сохраняются.',
+    en: 'Local data: the session lives only in this tab’s memory, nothing is stored.',
+    ru: 'Данные локальные: сессия живёт только в памяти вкладки, ничего не сохраняется.',
   },
   footerNote: {
-    en: 'The dashboard talks only to the plugin’s local server: view, switch and preference requests go to this same address, with no third-party resources. The session key travels only in the request header and never reaches the page address or links. While the plugin is on, the dashboard stays available, and a 2-second auto-refresh in a visible tab keeps the session active. A hidden tab sends no requests, and returning to it refreshes the data at once. After 15 idle minutes the session closes and profile data is removed from the page: reopen dashboard-launch.html then. Dates use local time.',
-    ru: 'Панель общается только с локальным сервером плагина: запросы вида, переключения и настроек отправляются на этот же адрес, без сторонних ресурсов. Ключ сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Пока плагин включён, панель доступна, а автообновление каждые 2 секунды в видимой вкладке поддерживает сессию активной. В скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия сессия закрывается и данные профилей удаляются со страницы: тогда откройте dashboard-launch.html заново. Даты — по местному времени.',
+    en: 'The dashboard talks only to the plugin’s local server: view, switch and preference requests go to this same address, with no third-party resources. The session token travels only in the request header and never reaches the page address or links. While the plugin is on, the dashboard stays available, and a 2-second auto-refresh in a visible tab keeps the session active. A hidden tab sends no requests, and returning to it refreshes the data at once. After 15 idle minutes the session closes and profile data is removed from the page: reopen dashboard-launch.html then. Dates use local time.',
+    ru: 'Панель общается только с локальным сервером плагина: запросы вида, переключения и настроек отправляются на этот же адрес, без сторонних ресурсов. Токен сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Пока плагин включён, панель доступна, а автообновление каждые 2 секунды в видимой вкладке поддерживает сессию активной. В скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия сессия закрывается и данные профилей удаляются со страницы: тогда откройте dashboard-launch.html заново. Даты — по местному времени.',
   },
   statusConnecting: { en: 'Connecting…', ru: 'Подключение…' },
   statusConnected: { en: 'Connected · {time}', ru: 'Подключено · {time}' },
@@ -184,21 +184,16 @@ const TEXT: Readonly<Record<string, TextPair>> = {
   statusNoConnection: { en: 'No connection', ru: 'Нет связи' },
   statusSessionClosed: { en: 'Session closed', ru: 'Сессия закрыта' },
   statusSessionEnded: { en: 'Session ended', ru: 'Сессия завершена' },
-  statusNoLaunch: { en: 'No launch key', ru: 'Нет ключа запуска' },
-  statusLaunchRejected: { en: 'Key rejected', ru: 'Ключ отклонён' },
+  statusNotConnected: { en: 'Not connected', ru: 'Не подключено' },
   statusServerUnavailable: { en: 'Server unavailable', ru: 'Сервер недоступен' },
   noData: { en: 'No data', ru: 'Нет данных' },
-  noticeNoLaunch: {
-    en: 'The dashboard was opened without a launch key. Open the private dashboard-launch.html file in the OpenCodeRotation folder — no data is requested without a key.',
-    ru: 'Панель открыта без ключа запуска. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation — без ключа данные не запрашиваются.',
-  },
-  noticeLaunchRejected: {
-    en: 'The launch key was rejected or already used. Open the private dashboard-launch.html file in the OpenCodeRotation folder again and retry.',
-    ru: 'Ключ запуска отклонён или уже использован. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation заново и повторите.',
+  noticeReconnect: {
+    en: 'Open dashboard-launch.html to connect again.',
+    ru: 'Откройте dashboard-launch.html, чтобы подключиться снова.',
   },
   noticeBootstrapFailed: {
-    en: 'The server did not issue a session. Open the private dashboard-launch.html file again and retry.',
-    ru: 'Сервер не выдал сессию. Откройте приватный файл запуска dashboard-launch.html заново и повторите.',
+    en: 'The server did not issue a session. Open dashboard-launch.html again and retry.',
+    ru: 'Сервер не выдал сессию. Откройте dashboard-launch.html заново и повторите.',
   },
   noticeNoPrelaunchReply: {
     en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. After 15 idle minutes the session closes — open the private dashboard-launch.html file again and retry.',
@@ -219,14 +214,6 @@ const TEXT: Readonly<Record<string, TextPair>> = {
   noticeSessionExpired: {
     en: 'Session closed after 15 idle minutes: profile data has been removed from the page. While the tab is visible, auto-refresh keeps the session open; to continue now, open the private dashboard-launch.html file in the OpenCodeRotation folder.',
     ru: 'Сессия закрыта после 15 минут бездействия: данные профилей удалены со страницы. Пока вкладка видима, автообновление не даёт сессии закрыться; чтобы продолжить сейчас, откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.',
-  },
-  noticeHalted: {
-    en: 'The dashboard key is no longer valid. Open the private dashboard-launch.html file in the OpenCodeRotation folder and retry.',
-    ru: 'Ключ панели больше не действует. Откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation и повторите.',
-  },
-  noticeHaltReplaced: {
-    en: 'The session expired or was replaced when another dashboard was opened. Open dashboard-launch.html again.',
-    ru: 'Сессия истекла или была заменена при открытии другой панели. Откройте dashboard-launch.html заново.',
   },
   noticeBadSwitchBody: {
     en: 'The switch request was not formed: unexpected field set.',
@@ -2109,7 +2096,7 @@ export function renderLiveShell(nonce: string): string {
     logPage = 0;
     buttons = [];
     setStatus('statusSessionEnded', 'error');
-    setNotice('noticeHalted');
+    setNotice('noticeReconnect');
     clear(byId('profiles-body'));
     clear(byId('log-body'));
     clear(byId('alert'));
@@ -2122,13 +2109,12 @@ export function renderLiveShell(nonce: string): string {
 
   /**
    * Terminal teardown when the server no longer recognises this session:
-   * POST /view and POST /switch answer 401/403 once the session expired or a
-   * fifth login replaced the least recently used one. Cleanup is the same
-   * halt(); only the notice names the actual cause.
+   * POST /view and POST /switch answer 401/403 once the session expired, was
+   * replaced, or predates a server restart. Cleanup and the reconnect notice
+   * are the same as halt(), because the launch file can always be reused.
    */
   function haltInactiveSession() {
     halt();
-    setNotice('noticeHaltReplaced');
   }
 
   /**
@@ -2902,16 +2888,20 @@ export function renderLiveShell(nonce: string): string {
 
   function start(capability) {
     if (capability === '') {
-      setStatus('statusNoLaunch', 'error');
-      setNotice('noticeNoLaunch');
+      setStatus('statusNotConnected', 'error');
+      setNotice('noticeReconnect');
       return;
     }
     setStatus('statusConnecting', 'wait');
     post(ROUTES.bootstrap, {}, capability)
       .then(function (reply) {
-        if (reply.status === 401 || reply.status === 403) {
-          setStatus('statusLaunchRejected', 'error');
-          setNotice('noticeLaunchRejected');
+        if (
+          reply.status === 400 ||
+          reply.status === 401 ||
+          reply.status === 403
+        ) {
+          setStatus('statusNotConnected', 'error');
+          setNotice('noticeReconnect');
           return;
         }
         if (
