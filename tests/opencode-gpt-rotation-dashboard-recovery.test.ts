@@ -610,6 +610,12 @@ type AdapterEnvOptions = {
   preferences?:
     | { language?: "en" | "ru"; automaticTraversal?: boolean }
     | undefined;
+  /**
+   * Optional delivery behaviour of `ctx.session.prompt`. The harness still
+   * records the attempt before delegating, so a failure can be distinguished
+   * from a request that was never made.
+   */
+  promptImpl?: ((input: unknown) => unknown | Promise<unknown>) | undefined;
 };
 
 function createAdapterEnv(options: AdapterEnvOptions) {
@@ -662,6 +668,9 @@ function createAdapterEnv(options: AdapterEnvOptions) {
         options.sessionMock?.(sessionIDOf(input))?.context,
       prompt: async (input: unknown) => {
         prompts.push(input);
+        if (options.promptImpl !== undefined) {
+          return await options.promptImpl(input);
+        }
         return undefined;
       },
       command: async (input: unknown) => {
@@ -708,7 +717,10 @@ function createAdapterEnv(options: AdapterEnvOptions) {
     },
   };
 
-  const modelRequest = async (sessionID: string) => {
+  const modelRequest = async (
+    sessionID: string,
+    assistantMessageID = "",
+  ) => {
     const hook = hooks.find((entry) => entry.name === "model.request");
     assert.ok(hook, "expected a model.request hook");
     await hook.cb({
@@ -717,6 +729,7 @@ function createAdapterEnv(options: AdapterEnvOptions) {
       model: { providerID: "openai", id: "gpt-5" },
       kind: "primary",
       headers: {},
+      ...(assistantMessageID.length > 0 ? { assistantMessageID } : {}),
     });
   };
 
@@ -962,7 +975,10 @@ async function waitForPrompts(
  * A valid idle-session snapshot whose only turn is the failed assistant step
  * of `sessionID` after its user message, as the recovery inspection expects.
  */
-function recoverySessionMock(sessionID: string) {
+function recoverySessionMockFor(
+  sessionID: string,
+  failedAssistantMessageID: string,
+) {
   const model = { providerID: "openai", id: "gpt-5" };
   return {
     get: {
@@ -976,7 +992,7 @@ function recoverySessionMock(sessionID: string) {
         { role: "user", id: `u-${sessionID}` },
         {
           role: "assistant",
-          id: assistantID(sessionID),
+          id: failedAssistantMessageID,
           agent: "build",
           model,
           content: [],
@@ -985,6 +1001,10 @@ function recoverySessionMock(sessionID: string) {
       ],
     },
   };
+}
+
+function recoverySessionMock(sessionID: string) {
+  return recoverySessionMockFor(sessionID, assistantID(sessionID));
 }
 
 describe("adapter dashboard host", () => {
@@ -1731,7 +1751,7 @@ describe("adapter manual traversal with preferences off", () => {
   );
 
   test(
-    "host.next resume:true schedules the continuation for the unique interruption or reports it unavailable",
+    "host.next resume:true schedules the continuation for the unique interruption",
     { timeout: 8000 },
     async () => {
       const sessionID = "s-next-resume";
@@ -1815,6 +1835,262 @@ describe("adapter manual traversal with preferences off", () => {
             reused.outcome,
             "stale",
             "the revision cannot resume twice",
+          );
+        },
+      );
+    },
+  );
+
+  test(
+    "a failed recovery prompt revokes the traversal grant",
+    { timeout: 12000 },
+    async () => {
+      const modes: ReadonlyArray<{
+        label: string;
+        impl: () => never | Promise<never>;
+      }> = [
+        {
+          label: "synchronous throw",
+          impl: () => {
+            throw new Error("prompt failed synchronously");
+          },
+        },
+        {
+          label: "rejected thenable",
+          impl: () => Promise.reject(new Error("prompt rejected")),
+        },
+      ];
+
+      for (const [index, mode] of modes.entries()) {
+        const sessionID = `s-next-prompt-${index}`;
+        await withAdapter(
+          {
+            preferences: { automaticTraversal: false },
+            sessionMock: (id) =>
+              id === sessionID ? recoverySessionMock(id) : undefined,
+            promptImpl: mode.impl,
+          },
+          async (adapter) => {
+            const captured = requireHost(adapter.captured);
+            await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+            await adapter.settle(100);
+
+            const view = await captured.host.view();
+            assert.equal(
+              view.recoverable,
+              true,
+              `${mode.label}: the unique interruption must be offered`,
+            );
+            const next = captured.host.next;
+            assert.ok(
+              typeof next === "function",
+              "index.ts must wire the optional host.next(request) action",
+            );
+
+            const reply = await next.call(captured.host, {
+              revision: view.revision,
+              resume: true,
+            });
+            assert.equal(reply.outcome, "activated", `${mode.label}: hop`);
+            assert.equal(
+              reply.recovery,
+              "scheduled",
+              `${mode.label}: the continuation was attempted`,
+            );
+
+            await waitForPrompts(adapter, 1);
+            await adapter.settle(500);
+            assert.equal(
+              adapter.prompts.length,
+              1,
+              `${mode.label}: the failing prompt is attempted once`,
+            );
+            assert.deepEqual(
+              adapter.activated,
+              ["b"],
+              `${mode.label}: the hop activated b once`,
+            );
+
+            // A new eligible failure on the now-active b must not use the
+            // grant whose prompt delivery failed: no second hop, no prompt.
+            await adapter.modelRequest(sessionID);
+            adapter.stream.push(
+              adapterStepStarted(sessionID, `m2-${sessionID}`),
+            );
+            await adapter.settle(10);
+            adapter.stream.push(
+              adapterStepFailed(sessionID, `m2-${sessionID}`, QUOTA_ERROR),
+            );
+            await adapter.settle(150);
+
+            assert.deepEqual(
+              adapter.activated,
+              ["b"],
+              `${mode.label}: a dead grant must not activate a second profile`,
+            );
+            assert.equal(
+              adapter.prompts.length,
+              1,
+              `${mode.label}: a dead grant must not prompt again`,
+            );
+          },
+        );
+      }
+    },
+  );
+
+  test(
+    "host.next resume:true leaves a source that turned needs_auth after the failure",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-next-needs-auth";
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID ? recoverySessionMock(id) : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          // The quota failure is captured while the source is healthy.
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          // The source credential now needs a fresh sign-in. It stays the
+          // observed active profile but may never be an activation target.
+          adapter.statuses.a = "needs_auth";
+          const view = await captured.host.view();
+          assert.equal(
+            view.recoverable,
+            true,
+            "a needs_auth source must not erase the captured interruption",
+          );
+
+          const next = captured.host.next;
+          assert.ok(
+            typeof next === "function",
+            "index.ts must wire the optional host.next(request) action",
+          );
+          const reply = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(reply.outcome, "activated");
+          assert.equal(reply.recovery, "scheduled");
+          assert.deepEqual(
+            adapter.activated,
+            ["b"],
+            "the needs_auth source is skipped and b is activated",
+          );
+
+          const prompts = await waitForPrompts(adapter, 1);
+          await adapter.settle(500);
+          assert.equal(
+            adapter.prompts.length,
+            1,
+            "the continuation is scheduled exactly once",
+          );
+          const prompt = prompts[0] as Record<string, unknown>;
+          assert.equal(prompt.sessionID, sessionID);
+          assert.equal(prompt.text, RECOVERY_TEXT);
+        },
+      );
+    },
+  );
+
+  test(
+    "an admitted continuation hops once more and then stops at the frozen membership",
+    { timeout: 15000 },
+    async () => {
+      const sessionID = "s-next-multihop";
+      let lastAssistantID = assistantID(sessionID);
+      await withAdapter(
+        {
+          preferences: { automaticTraversal: false },
+          sessionMock: (id) =>
+            id === sessionID
+              ? recoverySessionMockFor(id, lastAssistantID)
+              : undefined,
+        },
+        async (adapter) => {
+          const captured = requireHost(adapter.captured);
+          await failBoundStep(adapter, sessionID, QUOTA_ERROR);
+          await adapter.settle(100);
+
+          const view = await captured.host.view();
+          assert.equal(view.recoverable, true);
+          const next = captured.host.next;
+          assert.ok(
+            typeof next === "function",
+            "index.ts must wire the optional host.next(request) action",
+          );
+
+          const first = await next.call(captured.host, {
+            revision: view.revision,
+            resume: true,
+          });
+          assert.equal(first.outcome, "activated");
+          assert.equal(first.recovery, "scheduled");
+          await waitForPrompts(adapter, 1);
+          await adapter.settle(500);
+          assert.deepEqual(adapter.activated, ["b"]);
+          assert.equal(adapter.prompts.length, 1);
+
+          // The delivered continuation request fails on b. It is admitted as
+          // the grant's own request, so one further hop is allowed.
+          lastAssistantID = `m2-${sessionID}`;
+          await adapter.modelRequest(sessionID, lastAssistantID);
+          adapter.stream.push(
+            adapterStepStarted(sessionID, lastAssistantID),
+          );
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, lastAssistantID, QUOTA_ERROR),
+          );
+          for (
+            let attempt = 0;
+            attempt < 500 && adapter.activated.length < 2;
+            attempt += 1
+          ) {
+            await adapter.settle(10);
+          }
+          assert.deepEqual(
+            adapter.activated,
+            ["b", "c"],
+            "the admitted continuation performs exactly one further hop",
+          );
+          const prompts = await waitForPrompts(adapter, 2);
+          await adapter.settle(500);
+          assert.equal(
+            adapter.prompts.length,
+            2,
+            "each hop delivers one continuation prompt",
+          );
+          const secondPrompt = prompts[1] as Record<string, unknown>;
+          assert.equal(secondPrompt.sessionID, sessionID);
+          assert.equal(secondPrompt.text, RECOVERY_TEXT);
+
+          // A third failure on c exhausts the frozen membership: no further
+          // activation and no further prompt.
+          lastAssistantID = `m3-${sessionID}`;
+          await adapter.modelRequest(sessionID, lastAssistantID);
+          adapter.stream.push(
+            adapterStepStarted(sessionID, lastAssistantID),
+          );
+          await adapter.settle(10);
+          adapter.stream.push(
+            adapterStepFailed(sessionID, lastAssistantID, QUOTA_ERROR),
+          );
+          await adapter.settle(200);
+          assert.deepEqual(
+            adapter.activated,
+            ["b", "c"],
+            "the exhausted membership activates nothing further",
+          );
+          assert.equal(
+            adapter.prompts.length,
+            2,
+            "the exhausted membership prompts nothing further",
           );
         },
       );

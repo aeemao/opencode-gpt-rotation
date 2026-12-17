@@ -1325,7 +1325,7 @@ describe("policy", () => {
       assert.deepEqual(activated, ["b", "c", "a"]);
     });
 
-    test("retains the earliest failure past individual expiry while the chain keeps advancing", async () => {
+    test("does not extend the earliest exclusion as the chain advances", async () => {
       const t0 = 10_000;
       const stepMs = 100_000;
       const gate = makeGate();
@@ -1336,6 +1336,7 @@ describe("policy", () => {
         (_, index) => `p${String(index + 1).padStart(2, "0")}`,
       );
       const { port, activated } = makePort(connectionsFor(ids), ids[0]);
+      const earliestExpiry = t0 + EXCLUSION_MS;
 
       for (let index = 0; index < ids.length - 1; index += 1) {
         const at = t0 + index * stepMs;
@@ -1351,18 +1352,41 @@ describe("policy", () => {
           ),
           "activated",
         );
+        if (index === 0) {
+          // The first failure records its own individual window, which is the
+          // latest instant the chain may ever exclude it until.
+          assert.equal(gate.excludedUntil.get(ids[0]), earliestExpiry);
+        }
       }
       assert.equal(activated.length, ids.length - 1);
+      assert.deepEqual(activated, ids.slice(1));
 
       const exhaustedAt = t0 + (ids.length - 1) * stepMs;
       const lastActivationAt = t0 + (ids.length - 2) * stepMs;
-      assert.ok(exhaustedAt > t0 + EXCLUSION_MS);
+      assert.ok(exhaustedAt > earliestExpiry);
+      // The live chain never revived or postponed the earliest failure: once
+      // its own window has passed the entry is pruned from the exclusion map
+      // even though the chain deadline is still ahead.
+      assert.ok(gate.chainExpiresAt !== undefined);
+      assert.ok(gate.chainExpiresAt > exhaustedAt);
+      assert.equal(gate.excludedUntil.get(ids[0]), undefined);
+
+      // Recent candidates keep their own earliest chain deadline: a repeat
+      // failure caps an entry with min(existing, chainUntil), so a later
+      // activation never refreshes an earlier exclusion.
       assert.equal(
-        gate.excludedUntil.get(ids[0]),
+        gate.excludedUntil.get(ids[ids.length - 3]),
+        lastActivationAt - stepMs + CHAIN_TTL_MS,
+      );
+      assert.equal(
+        gate.excludedUntil.get(ids[ids.length - 2]),
         lastActivationAt + CHAIN_TTL_MS,
       );
 
-      const exhausted = await rotateDetailed(
+      // The newest failure is still excluded through the chain deadline, so the
+      // chain skips it and advances to the oldest candidate whose own earliest
+      // expiry has already passed.
+      const advanced = await rotateDetailed(
         failureAt(exhaustedAt, {
           observedCredentialID: ids[ids.length - 1],
           observedEpoch: gate.epoch,
@@ -1371,8 +1395,13 @@ describe("policy", () => {
         gate,
         () => exhaustedAt,
       );
-      assert.equal(exhausted.outcome, "unavailable");
-      assert.equal(activated.length, ids.length - 1);
+      assert.equal(advanced.outcome, "activated");
+      assert.deepEqual(activated, [...ids.slice(1), ids[0]]);
+      assert.equal(gate.excludedUntil.get(ids[0]), undefined);
+      assert.equal(
+        gate.excludedUntil.get(ids[ids.length - 2]),
+        lastActivationAt + CHAIN_TTL_MS,
+      );
     });
   });
 

@@ -377,8 +377,10 @@ function invalidateRotationPreferences(control: RotationControl): void {
 }
 
 function automaticTraversalAllowed(control: RotationControl): boolean {
-  if (!dashboardEnabled()) return true
-  return control.preferences?.automaticTraversal === true
+  if (control.preferences !== undefined) {
+    return control.preferences.automaticTraversal === true
+  }
+  return !dashboardEnabled()
 }
 
 async function readStoredRotationPreferences(
@@ -592,6 +594,7 @@ type RecoverySeed = RecoverySeedBase & {
 type PendingRecovery = {
   seed: RecoverySeed
   recoveryID?: string
+  traversalGrant?: TraversalState
   timer?: ReturnType<typeof setTimeout>
   checking: boolean
   recheck: boolean
@@ -1557,6 +1560,16 @@ export default Plugin.define({
       pendingRecoveries.delete(sessionID)
       if (preserveTraversal) return
       const control = sharedRotationControl()
+      const boundGrant = current.traversalGrant
+      if (boundGrant !== undefined) {
+        if (
+          control.traversal === boundGrant &&
+          boundGrant.owner === observerToken
+        ) {
+          delete control.traversal
+        }
+        return
+      }
       if (
         control.traversal !== undefined &&
         control.traversal.owner === observerToken &&
@@ -1573,14 +1586,6 @@ export default Plugin.define({
     ): void => {
       if (pendingRecoveries.get(sessionID) !== pending) return
       clearPending(sessionID, pending)
-      const control = sharedRotationControl()
-      if (
-        control.traversal !== undefined &&
-        control.traversal.owner === observerToken &&
-        control.traversal.sessionID === sessionID
-      ) {
-        delete control.traversal
-      }
       reportRecovery(code)
     }
 
@@ -2414,7 +2419,22 @@ export default Plugin.define({
         gate.epoch === grant.expectedEpoch
           ? grant
           : undefined
+      if (pending.traversalGrant !== undefined) {
+        const boundGrant = pending.traversalGrant
+        if (
+          admittedGrant === undefined ||
+          admittedGrant !== boundGrant ||
+          control.traversal !== boundGrant ||
+          boundGrant.owner !== observerToken ||
+          !traversalGrantLive(boundGrant)
+        ) {
+          stopRecovery(sessionID, pending, 'policy-rejected')
+          return
+        }
+      }
       if (admittedGrant !== undefined) {
+        admittedGrant.activeRequestID = undefined
+        admittedGrant.expectedStepID = undefined
         admittedGrant.expectedRecoveryMessageID = admission.id
         admittedGrant.expectedRecoveryText = admission.text
         admittedGrant.phase = 'awaiting-result'
@@ -2426,13 +2446,17 @@ export default Plugin.define({
       try {
         result = ctx.session.prompt(admission)
       } catch {
+        if (admittedGrant !== undefined) releaseTraversal(admittedGrant)
         reportRecovery('prompt-error')
         return
       }
       if (isThenable(result)) {
         void Promise.resolve(result).then(
           () => reportRecovery('prompt-returned'),
-          () => reportRecovery('prompt-error'),
+          () => {
+            if (admittedGrant !== undefined) releaseTraversal(admittedGrant)
+            reportRecovery('prompt-error')
+          },
         )
       } else {
         reportRecovery('prompt-returned')
@@ -2538,9 +2562,13 @@ export default Plugin.define({
       targetConnectionID: string,
       failureAt: number,
       deadlineOverride?: number,
+      grant?: TraversalState,
     ): boolean => {
       if (disabled) {
         reportRecovery('disabled')
+        return false
+      }
+      if (grant !== undefined && !traversalGrantLive(grant)) {
         return false
       }
       const sessionID = seedBase.sessionID
@@ -2583,6 +2611,7 @@ export default Plugin.define({
       const pending: PendingRecovery = {
         seed,
         recoveryID: randomBytes(16).toString('base64url'),
+        ...(grant !== undefined ? { traversalGrant: grant } : {}),
         checking: false,
         recheck: false,
         sawGoal:
@@ -3406,6 +3435,13 @@ export default Plugin.define({
       if (grant.owner !== observerToken) return undefined
       if (grant.sessionID !== request.sessionID) return undefined
       if (grant.activeRequestID !== request.id) return undefined
+      if (
+        typeof request.observedCredentialID !== 'string' ||
+        request.observedCredentialID.length === 0 ||
+        grant.currentID !== request.observedCredentialID
+      ) {
+        return undefined
+      }
       if (!traversalGrantLive(grant)) return undefined
       if (
         grant.expectedStepID !== undefined &&
@@ -3611,6 +3647,7 @@ export default Plugin.define({
                 auto.target,
                 failureAt,
                 grant === undefined ? undefined : grant.deadline,
+                grant,
               )
               if (
                 scheduledHop &&
@@ -5210,7 +5247,22 @@ export default Plugin.define({
       let activeID: string | undefined
       try {
         const active = await port.active()
-        activeID = asProfile(active)?.id
+        const activeProfile = asProfile(active)
+        if (activeProfile !== undefined) {
+          activeID = activeProfile.id
+        } else if (
+          isRecord(active) &&
+          active.type === 'credential' &&
+          active.method === 'oauth' &&
+          needsAuthConnection(active)
+        ) {
+          const normalized = asProfile({
+            type: 'credential',
+            method: 'oauth',
+            id: active.id,
+          })
+          if (normalized !== undefined) activeID = normalized.id
+        }
       } catch {
         return undefined
       }
@@ -5987,13 +6039,23 @@ export default Plugin.define({
               ) {
                 return rejected('stale')
               }
-              const members = new Set<string>()
+              const memberSet = new Set<string>([activeID])
+              let hasAlternative = false
               for (const item of fresh.entries) {
-                if (item.activatable) members.add(item.id)
+                if (item.id === activeID) continue
+                if (!item.activatable) continue
+                memberSet.add(item.id)
+                hasAlternative = true
               }
-              if (!members.has(activeID) || members.size < 2) {
+              const currentPresent = fresh.entries.some(
+                (item) => item.id === activeID,
+              )
+              if (!currentPresent || !hasAlternative) {
                 return rejected('unavailable')
               }
+              const members = Object.freeze(
+                memberSet,
+              ) as unknown as ReadonlySet<string>
               const existingTraversal = control.traversal
               if (existingTraversal !== undefined) {
                 const stale =
@@ -6144,7 +6206,7 @@ export default Plugin.define({
         },
         async getPreferences(): Promise<Preferences | undefined> {
           const owner = state.owners.get(state.activeOwner)
-          if (disabled || state.closed || owner === undefined) return undefined
+          if (state.closed || owner === undefined) return undefined
           const read = owner.host.getPreferences
           if (typeof read !== 'function') return undefined
           return await read.call(owner.host)
@@ -6153,14 +6215,14 @@ export default Plugin.define({
           patch: PreferencePatch,
         ): Promise<Preferences | undefined> {
           const owner = state.owners.get(state.activeOwner)
-          if (disabled || state.closed || owner === undefined) return undefined
+          if (state.closed || owner === undefined) return undefined
           const update = owner.host.updatePreferences
           if (typeof update !== 'function') return undefined
           return await update.call(owner.host, patch)
         },
         async next(request: NextRequest): Promise<NextReply> {
           const owner = state.owners.get(state.activeOwner)
-          if (disabled || state.closed || owner === undefined) {
+          if (state.closed || owner === undefined) {
             return { outcome: 'unavailable', recovery: 'not-requested' }
           }
           const next = owner.host.next

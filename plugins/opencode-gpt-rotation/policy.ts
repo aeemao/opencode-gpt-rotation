@@ -1037,21 +1037,15 @@ async function rotateCore(
     } => {
       // Candidate selection uses a temporary exclusion snapshot; the gate is
       // not mutated until every confirmable check has passed. Only the current
-      // consecutive chain's failures are excluded; an expired or unrelated
-      // chain starts again from the full eligible inventory in circular order.
-      // While a chain with recorded metadata is live, every failed id from it
-      // stays excluded until the refreshed inactivity deadline instead of
-      // aging out individually; legacy gates without chain metadata keep
-      // per-entry expiry.
+      // consecutive chain's live failures are excluded; an expired or
+      // unrelated chain starts again from the full eligible inventory in
+      // circular order. Each exclusion keeps its own earliest expiry, so a
+      // repeat failure cannot postpone a profile's return.
       const chained = isFiniteNumber(gate.chainExpiresAt)
       const continuing = chainHistoryLive(gate, observedID, at)
       const excluded = new Set<string>()
       if (continuing) {
-        if (chained) {
-          for (const id of gate.excludedUntil.keys()) excluded.add(id)
-        } else {
-          for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
-        }
+        for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
       }
       excluded.add(observedID)
       const trail = stable
@@ -1180,15 +1174,23 @@ async function rotateCore(
     // no earlier return can have left a stale exclusion or reserved cooldown.
     const chainUntil = activationAt + CHAIN_TTL_MS
     if (!final.continuing) gate.excludedUntil.clear()
+    pruneExclusions(gate, activationAt)
     if (final.chained) {
       if (final.continuing) {
         for (const id of gate.excludedUntil.keys()) {
-          gate.excludedUntil.set(id, chainUntil)
+          const existing = gate.excludedUntil.get(id)
+          gate.excludedUntil.set(
+            id,
+            Math.min(existing ?? Infinity, chainUntil),
+          )
         }
       }
-      gate.excludedUntil.set(observedID, chainUntil)
+      const existing = gate.excludedUntil.get(observedID)
+      gate.excludedUntil.set(
+        observedID,
+        Math.min(existing ?? Infinity, chainUntil),
+      )
     } else {
-      pruneExclusions(gate, activationAt)
       const existing = gate.excludedUntil.get(observedID)
       gate.excludedUntil.set(
         observedID,
@@ -1444,7 +1446,9 @@ async function activateManualCore(
       if (targetEntry === undefined) return { outcome: 'unavailable' }
     }
 
-    const active = await readActive(port)
+    const active = manual
+      ? await readActive(port)
+      : await readActiveFor(port, true)
     if (active === undefined) return { outcome: 'unavailable' }
     if (active !== expectedActiveID) return { outcome: 'stale' }
 
@@ -1477,7 +1481,9 @@ async function activateManualCore(
     // Final await, then synchronously revalidate owner, epoch, barrier, active
     // identity and authority with no await before invalidation and the single
     // activation.
-    const activeAgain = await readActive(port)
+    const activeAgain = manual
+      ? await readActive(port)
+      : await readActiveFor(port, true)
     if (!portIsCurrent(port)) return { outcome: 'stale' }
     if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
     if (gate.historicalCheck !== undefined) return { outcome: 'stale' }

@@ -2,6 +2,7 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  CHAIN_TTL_MS,
   EXCLUSION_MS,
   SNAPSHOT_TTL_MS,
   SWITCH_COOLDOWN_MS,
@@ -250,6 +251,47 @@ describe("exclusion window under the master switch", () => {
       );
       assert.deepEqual(snapshot(blocked), blockedBefore);
       assert.deepEqual(blockedPort.activated, []);
+    });
+  });
+
+  test("keeps a live chain's earlier expiries while the plain path gives only the observed id a fixed window", async () => {
+    await withEnv(MASTER_ONLY, async () => {
+      const t = 10_000;
+
+      // A live consecutive chain reported from the observed credential: the
+      // walk skips both open windows, and each expiry keeps its own earlier
+      // bound because the committed chain deadline is later than both.
+      const chained = makeGate();
+      chained.chainExpiresAt = t + CHAIN_TTL_MS;
+      chained.lastActivatedID = "a";
+      const earlierA = t + 1_000;
+      const earlierB = t + 2_000;
+      chained.excludedUntil.set("a", earlierA);
+      chained.excludedUntil.set("b", earlierB);
+      const chainPort = makePort(["a", "b", "c"], "a");
+      assert.deepEqual(
+        await rotateDetailed(failureAt(t), chainPort.port, chained, () => t),
+        { outcome: "activated", from: 1, to: 3, verified: 3 },
+      );
+      assert.deepEqual(chainPort.activated, ["c"]);
+      assert.equal(chained.excludedUntil.size, 2);
+      assert.equal(chained.excludedUntil.get("a"), earlierA);
+      assert.equal(chained.excludedUntil.get("b"), earlierB);
+      assert.equal(chained.chainExpiresAt, t + CHAIN_TTL_MS);
+
+      // Without chain metadata only the observed credential is recorded, with
+      // the fixed 30 minute window.
+      const ordinary = makeGate();
+      const ordinaryPort = makePort(["a", "b", "c"], "a");
+      assert.deepEqual(
+        await rotateDetailed(failureAt(t), ordinaryPort.port, ordinary, () => t),
+        { outcome: "activated", from: 1, to: 2, verified: 2 },
+      );
+      assert.deepEqual(ordinaryPort.activated, ["b"]);
+      assert.deepEqual(
+        [...ordinary.excludedUntil.entries()],
+        [["a", t + EXCLUSION_MS]],
+      );
     });
   });
 });
