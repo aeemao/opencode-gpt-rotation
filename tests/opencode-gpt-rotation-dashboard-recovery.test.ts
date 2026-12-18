@@ -852,6 +852,7 @@ function adapterStepStarted(
   sessionID: string,
   assistantMessageID: string,
   variant?: string,
+  credentialID?: string,
 ) {
   return {
     id: `evt-${sessionID}-${assistantMessageID}-started`,
@@ -866,6 +867,7 @@ function adapterStepStarted(
         id: "gpt-5",
         ...(variant !== undefined ? { variant } : {}),
       },
+      ...(credentialID !== undefined ? { credentialID } : {}),
       started: Date.now(),
     },
   };
@@ -1697,6 +1699,129 @@ describe("adapter switch-and-resume binding", () => {
           adapter.prompts.length,
           0,
           "an unconfirmed cause must send no recovery message",
+        );
+      });
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Request-less quota fallback.
+//
+// A `session.step.started` that carries its own `credentialID` but never got a
+// matching `model.request` still has one trustworthy attribution: the step's
+// credential on the current epoch. A confirmed quota `session.step.failed` must
+// rotate after the policy's fresh active check when that attribution is unique
+// and current, and must fail closed when it is missing or the session is
+// ambiguous.
+// ---------------------------------------------------------------------------
+
+describe("adapter request-less quota fallback", () => {
+  test(
+    "activates the next profile on a confirmed quota step.failed when the unique nonterminal step carries the credential and has no request",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-fallback-quota";
+      const messageID = assistantID(sessionID);
+      await withAdapter({}, async (adapter) => {
+        requireHost(adapter.captured);
+
+        // No `adapter.modelRequest`: the step is the only attribution.
+        adapter.stream.push(
+          adapterStepStarted(sessionID, messageID, undefined, "a"),
+        );
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed(sessionID, messageID, QUOTA_ERROR),
+        );
+        await adapter.settle(80);
+
+        assert.deepEqual(
+          adapter.activated,
+          ["b"],
+          "a request-less quota failure on a unique credential-bearing step must rotate to the next profile",
+        );
+      });
+    },
+  );
+
+  test(
+    "fails closed on a quota step.failed when the step carries no credentialID",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-fallback-no-credential";
+      const messageID = assistantID(sessionID);
+      await withAdapter({}, async (adapter) => {
+        requireHost(adapter.captured);
+
+        adapter.stream.push(adapterStepStarted(sessionID, messageID));
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed(sessionID, messageID, QUOTA_ERROR),
+        );
+        await adapter.settle(80);
+
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "without a step credential there is no attribution to rotate away from",
+        );
+      });
+    },
+  );
+
+  test(
+    "fails closed on a quota step.failed when the session has multiple nonterminal steps",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-fallback-ambiguous";
+      await withAdapter({}, async (adapter) => {
+        requireHost(adapter.captured);
+
+        adapter.stream.push(
+          adapterStepStarted(sessionID, "m-ambiguous-one", undefined, "a"),
+        );
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepStarted(sessionID, "m-ambiguous-two", undefined, "a"),
+        );
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed(sessionID, "m-ambiguous-two", QUOTA_ERROR),
+        );
+        await adapter.settle(80);
+
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "an ambiguous session with more than one nonterminal step must never rotate",
+        );
+      });
+    },
+  );
+
+  test(
+    "never treats a confirm-account provider.auth as a request-less quota fallback",
+    { timeout: 8000 },
+    async () => {
+      const sessionID = "s-fallback-confirm-account";
+      const messageID = assistantID(sessionID);
+      await withAdapter({ nestedStatus: "needs_auth" }, async (adapter) => {
+        requireHost(adapter.captured);
+
+        adapter.stream.push(
+          adapterStepStarted(sessionID, messageID, undefined, "a"),
+        );
+        await adapter.settle(10);
+        adapter.stream.push(
+          adapterStepFailed(sessionID, messageID, AUTH_ERROR),
+        );
+        await adapter.settle(80);
+
+        assert.deepEqual(
+          adapter.activated,
+          [],
+          "confirm-account is not quota-eligible, so a missing request must still fail closed",
         );
       });
     },

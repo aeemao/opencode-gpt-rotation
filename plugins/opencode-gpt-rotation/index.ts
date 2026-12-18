@@ -550,6 +550,7 @@ type StepRecord = {
   providerID: string
   modelID: string
   readonly observedEpoch: number
+  readonly observedAt: number
   variant?: string
   credentialID?: string
   request?: RequestRecord
@@ -4562,6 +4563,7 @@ export default Plugin.define({
         providerID,
         modelID,
         observedEpoch: gate.epoch,
+        observedAt: now,
         terminal: false,
         consumed: false,
         ...(credentialID !== undefined ? { credentialID } : {}),
@@ -4857,6 +4859,27 @@ export default Plugin.define({
           allowed: automaticTraversalAllowed(authorityControl),
         }
       if (request !== undefined) request.autoAuthority = observationAuthority
+      const fallbackQuotaCredential =
+        request === undefined &&
+        classification.decision === 'eligible' &&
+        (classification.cause === 'quota' ||
+          classification.cause === 'workspace-quota') &&
+        rawErrorType !== undefined &&
+        step.providerID === OPENAI &&
+        step.observedEpoch === gate.epoch &&
+        !step.terminal &&
+        !step.consumed &&
+        typeof step.observedAt === 'number' &&
+        Number.isFinite(step.observedAt) &&
+        now >= step.observedAt &&
+        now - step.observedAt <= SNAPSHOT_TTL_MS &&
+        step.credentialID !== undefined &&
+        acceptedOAuthID(step.credentialID) !== undefined &&
+        !session.requests.some((item) => !item.terminal) &&
+        [...session.steps.values()].filter((item) => !item.terminal)
+          .length === 1
+          ? acceptedOAuthID(step.credentialID as string)
+          : undefined
       let suppression:
         | 'unmatched-no-request'
         | 'unmatched-mismatch'
@@ -4864,7 +4887,9 @@ export default Plugin.define({
         | undefined
       if (reportable) {
         if (request === undefined || request.terminal) {
-          suppression = 'unmatched-no-request'
+          if (fallbackQuotaCredential === undefined) {
+            suppression = 'unmatched-no-request'
+          }
         } else if (
           step.providerID !== OPENAI ||
           request.sessionID !== sessionID ||
@@ -4945,6 +4970,22 @@ export default Plugin.define({
           ...(step.credentialID !== undefined
             ? { stepCredentialID: step.credentialID }
             : {}),
+        }
+      } else if (
+        reportable &&
+        suppression === undefined &&
+        rawErrorType !== undefined &&
+        request === undefined &&
+        fallbackQuotaCredential !== undefined &&
+        step.providerID === OPENAI
+      ) {
+        failure = {
+          providerID: OPENAI,
+          type: rawErrorType,
+          observedCredentialID: fallbackQuotaCredential,
+          observedEpoch: step.observedEpoch,
+          observedAt: step.observedAt,
+          stepCredentialID: fallbackQuotaCredential,
         }
       }
       const requestGrant = request?.traversalGrant
