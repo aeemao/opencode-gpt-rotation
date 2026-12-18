@@ -197,12 +197,12 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Откройте dashboard-launch.html, чтобы подключиться снова.',
   },
   noticeBootstrapFailed: {
-    en: 'The server did not issue a session. Open dashboard-launch.html again and retry.',
-    ru: 'Сервер не выдал сессию. Откройте dashboard-launch.html заново и повторите.',
+    en: 'The server did not issue a session. The launch capability is kept in this tab’s memory: return to the tab, restore the connection or try an action to reconnect. If the server was restarted, open dashboard-launch.html again and retry.',
+    ru: 'Сервер не выдал сессию. Код запуска хранится в памяти этой вкладки: вернитесь во вкладку, восстановите соединение или попробуйте действие, чтобы подключиться снова. Если сервер был перезапущен, откройте dashboard-launch.html заново и повторите.',
   },
   noticeNoPrelaunchReply: {
-    en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. If the server was restarted, open the private dashboard-launch.html file again and retry.',
-    ru: 'Локальный сервер не ответил. Убедитесь, что плагин включён: панель доступна, пока он работает. Если сервер был перезапущен, откройте приватный файл запуска dashboard-launch.html заново и повторите.',
+    en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. The launch capability is kept in this tab’s memory: return to the tab, restore the connection or try an action to reconnect. If the server was restarted, open the private dashboard-launch.html file again and retry.',
+    ru: 'Локальный сервер не ответил. Убедитесь, что плагин включён: панель доступна, пока он работает. Код запуска хранится в памяти этой вкладки: вернитесь во вкладку, восстановите соединение или попробуйте действие, чтобы подключиться снова. Если сервер был перезапущен, откройте приватный файл запуска dashboard-launch.html заново и повторите.',
   },
   noticeNoData: {
     en: 'The server returned no data. Retrying in 2 seconds.',
@@ -1472,6 +1472,13 @@ export function renderLiveShell(nonce: string): string {
   var launchCapability = '';
   var reauthInFlight = false;
   var reauthUsed = false;
+  /*
+   * True when a bootstrap attempt failed transiently (offline, 503 or another
+   * non-auth error). The capability is kept and the next retry waits for the
+   * tab to become visible, the network to come back or a user action; no timer
+   * retries a failed bootstrap on its own.
+   */
+  var reconnectPending = false;
   var inFlight = 0;
   var viewSeq = 0;
   var appliedSeq = 0;
@@ -1810,7 +1817,12 @@ export function renderLiveShell(nonce: string): string {
    * reports it, and the caller refreshes afterwards.
    */
   function savePreference(field, value) {
-    if (halted || session === '' || view === null) return;
+    if (halted) return;
+    if (needsReconnect()) {
+      recoverSession();
+      return;
+    }
+    if (reauthInFlight || session === '' || view === null) return;
     if (busy || saving) {
       renderPreferenceControls();
       return;
@@ -1849,12 +1861,14 @@ export function renderLiveShell(nonce: string): string {
         saving = false;
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
         reauthUsed = false;
+        reconnectPending = false;
         var parsed = parsePreferenceReply(reply.data);
         if (parsed !== null) {
           applyPreferences(parsed);
@@ -1874,6 +1888,7 @@ export function renderLiveShell(nonce: string): string {
         saving = false;
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (idleExpired()) {
           expireSession();
           return;
@@ -1960,8 +1975,27 @@ export function renderLiveShell(nonce: string): string {
     return document.hidden === true;
   }
 
+  /** True when a retained capability can retry a bootstrap without reopening. */
+  function needsReconnect() {
+    return (
+      !halted &&
+      !reauthInFlight &&
+      launchCapability !== '' &&
+      (reconnectPending || session === '')
+    );
+  }
+
   function schedule() {
-    if (halted || reauthInFlight || timer !== null) return;
+    if (
+      halted ||
+      hidden() ||
+      reauthInFlight ||
+      reconnectPending ||
+      session === '' ||
+      timer !== null
+    ) {
+      return;
+    }
     timer = window.setTimeout(function () {
       timer = null;
       refresh();
@@ -1992,6 +2026,7 @@ export function renderLiveShell(nonce: string): string {
     idleTimer = window.setTimeout(function () {
       idleTimer = null;
       if (halted) return;
+      if (hidden()) return;
       if (Date.now() < idleDeadline) {
         armIdle();
         return;
@@ -2007,6 +2042,10 @@ export function renderLiveShell(nonce: string): string {
 
   function expireSession() {
     if (halted || reauthInFlight) return;
+    if (hidden()) {
+      stopIdle();
+      return;
+    }
     idleDeadline = 0;
     stopIdle();
     /* Idle expiry is a fresh failure cycle: allow one transparent re-bootstrap. */
@@ -2015,7 +2054,7 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function refresh(force) {
-    if (halted || reauthInFlight) return;
+    if (halted || reauthInFlight || reconnectPending) return;
     if (idleExpired()) {
       expireSession();
       return;
@@ -2032,6 +2071,7 @@ export function renderLiveShell(nonce: string): string {
       .then(function (reply) {
         inFlight -= 1;
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (idleExpired()) {
           expireSession();
           return;
@@ -2053,6 +2093,7 @@ export function renderLiveShell(nonce: string): string {
           return;
         }
         reauthUsed = false;
+        reconnectPending = false;
         releaseNotice();
         var failed = false;
         var applied = false;
@@ -2076,6 +2117,7 @@ export function renderLiveShell(nonce: string): string {
       .catch(function () {
         inFlight -= 1;
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (idleExpired()) {
           expireSession();
           return;
@@ -2087,15 +2129,38 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function onVisibility() {
+    if (hidden()) {
+      stopTimer();
+      stopIdle();
+      return;
+    }
+    if (halted || reauthInFlight) return;
+    if (needsReconnect()) {
+      reauthUsed = false;
+      recoverSession();
+      return;
+    }
     if (idleExpired()) {
       expireSession();
       return;
     }
-    if (hidden()) {
-      stopTimer();
+    if (session === '' || inFlight > 0) return;
+    stopTimer();
+    refresh();
+  }
+
+  function onOnline() {
+    if (halted || reauthInFlight || hidden()) return;
+    if (needsReconnect()) {
+      reauthUsed = false;
+      recoverSession();
       return;
     }
-    if (halted || reauthInFlight || session === '' || inFlight > 0) return;
+    if (idleExpired()) {
+      expireSession();
+      return;
+    }
+    if (session === '' || inFlight > 0) return;
     stopTimer();
     refresh();
   }
@@ -2105,6 +2170,7 @@ export function renderLiveShell(nonce: string): string {
     inFlight = 0;
     reauthInFlight = false;
     reauthUsed = false;
+    reconnectPending = false;
     launchCapability = '';
     stopTimer();
     stopIdle();
@@ -2130,12 +2196,14 @@ export function renderLiveShell(nonce: string): string {
   }
 
   /**
-   * Transparent re-authentication. One 401/403 starts a failure cycle: the
-   * capability retained in this closure is exchanged once for a fresh bearer,
-   * then polling and actions resume. A second auth failure before any accepted
-   * view, a rejected capability, an unexpected bootstrap reply or a transport
-   * error ends the cycle with the existing neutral reconnect notice. No timer
-   * or automatic retry survives either outcome.
+   * Transparent re-authentication. One 401/403 or idle expiry starts a failure
+   * cycle: the capability retained in this closure is exchanged once for a
+   * fresh bearer, then polling and actions resume. A second auth failure before
+   * any accepted view, or a capability rejected by the server, ends the cycle
+   * with the neutral reconnect notice. A transient failure (offline, 503 or
+   * another non-auth error) keeps the capability and pauses instead: the next
+   * retry happens only on visibility, the online event or a user action, never
+   * on a timer and never in a tight loop.
    */
   function recoverSession() {
     if (halted || reauthInFlight) return;
@@ -2145,6 +2213,7 @@ export function renderLiveShell(nonce: string): string {
     }
     reauthUsed = true;
     reauthInFlight = true;
+    reconnectPending = false;
     stopTimer();
     stopIdle();
     invalidatePolls();
@@ -2170,10 +2239,23 @@ export function renderLiveShell(nonce: string): string {
           typeof reply.data.token !== 'string' ||
           reply.data.token === ''
         ) {
-          halt();
+          reauthUsed = false;
+          reconnectPending = true;
+          stopTimer();
+          stopIdle();
+          setStatus('statusServerUnavailable', 'error');
+          setNotice('noticeBootstrapFailed');
           return;
         }
+        reconnectPending = false;
         session = reply.data.token;
+        if (hidden()) {
+          reauthUsed = false;
+          stopIdle();
+          idleDeadline = 0;
+          setStatus('statusConnecting', 'wait');
+          return;
+        }
         renewIdle();
         setStatus('statusConnecting', 'ok');
         refresh(true);
@@ -2181,7 +2263,14 @@ export function renderLiveShell(nonce: string): string {
       .catch(function () {
         reauthInFlight = false;
         if (halted) return;
-        halt();
+        reauthUsed = false;
+        reconnectPending = true;
+        session = '';
+        stopTimer();
+        stopIdle();
+        idleDeadline = 0;
+        setStatus('statusNoConnection', 'error');
+        setNotice('noticeNoPrelaunchReply');
       });
   }
 
@@ -2840,7 +2929,12 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function submit(target, resume) {
-    if (busy || halted || session === '' || view === null) return;
+    if (halted) return;
+    if (needsReconnect()) {
+      recoverSession();
+      return;
+    }
+    if (busy || reauthInFlight || session === '' || view === null) return;
     if (typeof target !== 'number' || !isFinite(target)) return;
 
     var body = { target: target, revision: view.revision, resume: resume === true };
@@ -2862,12 +2956,14 @@ export function renderLiveShell(nonce: string): string {
       .then(function (reply) {
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
         reauthUsed = false;
+        reconnectPending = false;
         renewIdle();
         var payload = pick(reply.data, REPLY_KEYS);
         if (isObject(payload) && typeof payload.outcome === 'string') {
@@ -2891,6 +2987,7 @@ export function renderLiveShell(nonce: string): string {
       .catch(function () {
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (idleExpired()) {
           expireSession();
           return;
@@ -2906,7 +3003,12 @@ export function renderLiveShell(nonce: string): string {
    * scheduled, and the plain activation message states that quota is unverified.
    */
   function submitNext() {
-    if (busy || halted || session === '' || view === null) return;
+    if (halted) return;
+    if (needsReconnect()) {
+      recoverSession();
+      return;
+    }
+    if (busy || reauthInFlight || session === '' || view === null) return;
     if (!manualTraversal()) return;
 
     var body = { revision: view.revision, resume: view.recoverable === true };
@@ -2929,12 +3031,14 @@ export function renderLiveShell(nonce: string): string {
       .then(function (reply) {
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
         reauthUsed = false;
+        reconnectPending = false;
         if (parseNextReply(reply.data, body.resume) !== null) {
           holdNotice(nextMessage(reply.data, body.resume));
           refresh(true);
@@ -2956,6 +3060,7 @@ export function renderLiveShell(nonce: string): string {
       .catch(function () {
         setBusy(false);
         if (halted) return;
+        if (reauthInFlight || reconnectPending) return;
         if (idleExpired()) {
           expireSession();
           return;
@@ -2972,15 +3077,21 @@ export function renderLiveShell(nonce: string): string {
       setNotice('noticeReconnect');
       return;
     }
+    reauthInFlight = true;
+    reauthUsed = false;
+    reconnectPending = false;
     setStatus('statusConnecting', 'wait');
     post(ROUTES.bootstrap, {}, launchCapability)
       .then(function (reply) {
+        reauthInFlight = false;
+        if (halted) return;
         if (
           reply.status === 400 ||
           reply.status === 401 ||
           reply.status === 403
         ) {
           launchCapability = '';
+          reconnectPending = false;
           setStatus('statusNotConnected', 'error');
           setNotice('noticeReconnect');
           return;
@@ -2991,16 +3102,31 @@ export function renderLiveShell(nonce: string): string {
           typeof reply.data.token !== 'string' ||
           reply.data.token === ''
         ) {
+          reconnectPending = true;
+          stopIdle();
+          idleDeadline = 0;
           setStatus('statusServerUnavailable', 'error');
           setNotice('noticeBootstrapFailed');
           return;
         }
+        reconnectPending = false;
         session = reply.data.token;
+        if (hidden()) {
+          stopIdle();
+          idleDeadline = 0;
+          setStatus('statusConnecting', 'wait');
+          return;
+        }
         renewIdle();
         setStatus('statusConnecting', 'ok');
         refresh();
       })
       .catch(function () {
+        reauthInFlight = false;
+        if (halted) return;
+        reconnectPending = true;
+        stopIdle();
+        idleDeadline = 0;
         setStatus('statusNoConnection', 'error');
         setNotice('noticeNoPrelaunchReply');
       });
@@ -3029,6 +3155,9 @@ export function renderLiveShell(nonce: string): string {
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', onVisibility);
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onOnline);
   }
 
   applyChrome();
