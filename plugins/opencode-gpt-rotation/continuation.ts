@@ -382,7 +382,7 @@ export function decideRecovery(
     throw new TypeError('Invalid recovery clock')
   }
 
-  if (now > candidate.deadline) return 'expired'
+  if (now >= candidate.deadline) return 'expired'
   if (candidate.sessionID !== snapshot.sessionID) return 'session-mismatch'
   if (!snapshot.eligibleRoot || !snapshot.idle) return 'not-idle'
   if (

@@ -1614,6 +1614,10 @@ export default Plugin.define({
       return true
     }
 
+    const releaseRecoveryClaim = (key: string): void => {
+      recoveryClaims.delete(key)
+    }
+
     const clearPending = (
       sessionID: string,
       only?: PendingRecovery,
@@ -2147,13 +2151,17 @@ export default Plugin.define({
           text: 'resume',
         })
       } catch {
+        releaseRecoveryClaim(key)
         reportRecovery('goal-error')
         return
       }
       if (isThenable(result)) {
         void Promise.resolve(result).then(
           () => reportRecovery('goal-returned'),
-          () => reportRecovery('goal-error'),
+          () => {
+            releaseRecoveryClaim(key)
+            reportRecovery('goal-error')
+          },
         )
       } else {
         reportRecovery('goal-returned')
@@ -2660,7 +2668,7 @@ export default Plugin.define({
         return false
       }
       const now = Date.now()
-      const deadline = deadlineOverride ?? now + RECOVERY_TIMEOUT_MS
+      const deadline = deadlineOverride ?? failureAt + RECOVERY_TIMEOUT_MS
       if (!(deadline > now)) {
         reportRecovery('expired')
         return false
@@ -3131,7 +3139,9 @@ export default Plugin.define({
           step.providerID === request.providerID &&
           step.modelID === request.modelID,
       )
-      if (candidates.length === 0) return
+      if (candidates.length === 0) {
+        return
+      }
       if (candidates.length > 1) {
         session.ambiguous = true
         return
@@ -3153,7 +3163,9 @@ export default Plugin.define({
           request.providerID === step.providerID &&
           request.modelID === step.modelID,
       )
-      if (candidates.length === 0) return
+      if (candidates.length === 0) {
+        return
+      }
       if (candidates.length > 1) {
         session.ambiguous = true
         return
@@ -3326,7 +3338,9 @@ export default Plugin.define({
       assistantMessageID = '',
     ): RequestRecord | undefined => {
       const session = sessionFor(sessionID, observedAt)
-      if (session === undefined) return undefined
+      if (session === undefined) {
+        return undefined
+      }
       const retry = tryRetryRequest(
         session,
         sessionID,
@@ -4433,13 +4447,30 @@ export default Plugin.define({
         }
       }
       bumpActivity(sessionID, preserveTraversal)
-      if (!isRecord(data.model)) return
+      if (!isRecord(data.model)) {
+        return
+      }
       const assistantMessageID = text(data.assistantMessageID)
       const agent = text(data.agent)
       const providerID = text(data.model.providerID)
       const modelID = text(data.model.id)
       const variant =
         typeof data.model.variant === 'string' ? data.model.variant : undefined
+      const logStepStarted = (
+        reason: string,
+        currentSession?: SessionRecord,
+        knownStep?: StepRecord,
+      ): void => {
+        const current =
+          currentSession ??
+          (sessionID.length > 0 ? sessions.get(sessionID) : undefined)
+        const existingStep =
+          knownStep ??
+          (assistantMessageID.length > 0
+            ? current?.steps.get(assistantMessageID)
+            : undefined)
+        const request = existingStep?.request
+      }
       if (
         sessionID.length === 0 ||
         assistantMessageID.length === 0 ||
@@ -4447,9 +4478,13 @@ export default Plugin.define({
         providerID.length === 0 ||
         modelID.length === 0
       ) {
+        logStepStarted('empty-ids')
         return
       }
-      if (providerID !== OPENAI) return
+      if (providerID !== OPENAI) {
+        logStepStarted('non-openai')
+        return
+      }
 
       let credentialID: string | undefined
       if (data.credentialID !== undefined) {
@@ -4460,17 +4495,28 @@ export default Plugin.define({
       const now = Date.now()
       pruneSessions(now)
       pruneRetired(now)
-      if (now < globalQuarantineUntil) return
+      if (now < globalQuarantineUntil) {
+        logStepStarted('quarantine')
+        return
+      }
       const retirement = retired.get(sessionID)
       if (
         retirement !== undefined &&
         (retirement.uncertainUntil > now ||
           (retirement.stepExpiries.get(assistantMessageID) ?? 0) > now)
       ) {
+        logStepStarted(
+          (retirement.stepExpiries.get(assistantMessageID) ?? 0) > now
+            ? 'retired-expired'
+            : 'retired-uncertain',
+        )
         return
       }
       const session = sessionFor(sessionID, now)
-      if (session === undefined) return
+      if (session === undefined) {
+        logStepStarted('session-missing')
+        return
+      }
       const existing = session.steps.get(assistantMessageID)
       if (existing !== undefined) {
         const same =
@@ -4482,6 +4528,7 @@ export default Plugin.define({
             credentialID === undefined ||
             existing.credentialID === credentialID)
         if (!same) {
+          logStepStarted('existing-different', session, existing)
           markCohortIncomplete(session)
           session.ambiguous = true
           session.updatedAt = now
@@ -4494,11 +4541,13 @@ export default Plugin.define({
           existing.variant = variant
         }
         matchStep(session, existing)
+        logStepStarted('existing-same', session, existing)
         session.updatedAt = now
         return
       }
 
       if (session.steps.size >= MAX_SESSION_STEPS) {
+        logStepStarted('max-steps', session)
         markCohortIncomplete(session)
         session.ambiguous = true
         session.updatedAt = now
@@ -4520,6 +4569,7 @@ export default Plugin.define({
       }
       session.steps.set(assistantMessageID, step)
       matchStep(session, step)
+      logStepStarted('created', session, step)
       session.updatedAt = now
     }
 
@@ -4998,6 +5048,8 @@ export default Plugin.define({
         return
       }
       if (suppression !== undefined) {
+        if (suppression === 'unmatched-no-request') {
+        }
         releaseRequestGrant(request)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: suppression })
@@ -5238,9 +5290,38 @@ export default Plugin.define({
       const providerID =
         modelValue === undefined ? '' : text(modelValue.providerID)
       const assistantMessageID = text(event.assistantMessageID)
+      const kindToken =
+        event.kind === 'primary' ||
+        event.kind === 'title' ||
+        event.kind === 'compaction' ||
+        event.kind === 'generate'
+          ? event.kind
+          : typeof event.kind === 'string'
+            ? 'other'
+            : 'unknown'
       const control = sharedRotationControl()
       const candidateGrant = control.traversal
       let admittedGrant: TraversalState | undefined
+      const secondaryLiveGrant =
+        candidateGrant !== undefined &&
+        candidateGrant.owner === observerToken &&
+        candidateGrant.sessionID === requestSessionID &&
+        candidateGrant.activeRequestID !== undefined &&
+        event.kind !== 'primary' &&
+        requestSessionID.length > 0 &&
+        agent.length > 0 &&
+        modelID.length > 0 &&
+        providerID === OPENAI &&
+        traversalGrantLive(candidateGrant) &&
+        candidateGrant.binding.agent === agent &&
+        candidateGrant.binding.model.providerID === OPENAI &&
+        candidateGrant.binding.model.id === modelID &&
+        !(
+          candidateGrant.binding.model.variant !== undefined &&
+          modelValue !== undefined &&
+          typeof modelValue.variant === 'string' &&
+          modelValue.variant !== candidateGrant.binding.model.variant
+        )
       if (
         candidateGrant !== undefined &&
         candidateGrant.owner === observerToken &&
@@ -5268,6 +5349,7 @@ export default Plugin.define({
         candidateGrant !== undefined &&
         candidateGrant.owner === observerToken &&
         candidateGrant.sessionID === requestSessionID &&
+        !secondaryLiveGrant &&
         (candidateGrant.activeRequestID !== undefined ||
           event.kind === 'primary' ||
           candidateGrant.phase !== 'awaiting-result')
@@ -5275,7 +5357,7 @@ export default Plugin.define({
         releaseTraversal(candidateGrant)
       }
       if (admittedGrant === undefined) {
-        bumpActivity(requestSessionID)
+        if (!secondaryLiveGrant) bumpActivity(requestSessionID)
         if (event.kind !== 'primary') return
         if (modelValue === undefined || providerID !== OPENAI) return
       }

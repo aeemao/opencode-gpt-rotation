@@ -387,11 +387,15 @@ describe("continuation policy", () => {
       );
     });
 
-    test("accepts now equal to the deadline and expires one tick later", () => {
+    test("expires at the deadline boundary and accepts one tick earlier", () => {
       const c = candidate({ deadline: 10_000 });
       assert.equal(
-        decideRecovery(c, snapshot(), 10_000),
+        decideRecovery(c, snapshot(), 9_999),
         "eligible",
+      );
+      assert.equal(
+        decideRecovery(c, snapshot(), 10_000),
+        "expired",
       );
       assert.equal(
         decideRecovery(c, snapshot(), 10_001),
