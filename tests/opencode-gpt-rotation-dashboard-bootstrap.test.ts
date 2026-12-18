@@ -844,6 +844,8 @@ type LiveHarness = {
   fireOnline: () => void;
   /** Dispatches the click listener of the first rendered action button. */
   clickFirstAction: () => boolean;
+  /** Dispatches the `change` listener of a rendered preference control. */
+  fireChange: (id: string) => boolean;
 };
 
 /**
@@ -1122,6 +1124,18 @@ async function runLive(options: {
       const button = firstActionButton();
       if (button === undefined) return false;
       for (const handler of clickHandlers(button)) handler();
+      return true;
+    },
+    fireChange(id: string): boolean {
+      const element = fakeDocument.getElementById(id);
+      const handlers = (
+        element as unknown as
+          | { handlers?: Record<string, Array<() => void>> }
+          | undefined
+      )?.handlers;
+      const list = handlers?.change ?? [];
+      if (list.length === 0) return false;
+      for (const handler of list) handler();
       return true;
     },
   };
@@ -1913,6 +1927,263 @@ describe("live shell session lifetime", () => {
       harness.text("stat-active-value"),
       "#3",
       "the active profile stays the one from the newer reply",
+    );
+  });
+
+  test("a late 401 that arrives while the tab is hidden pauses without a bootstrap", async () => {
+    const late = deferred<Reply>();
+    let bootstraps = 0;
+    const harness = await runLive({
+      reply: (url, call) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        return call === 2
+          ? { status: 200, body: POPULATED_VIEW }
+          : late.promise;
+      },
+    });
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "the visible view is applied before the poll is issued",
+    );
+
+    await harness.clock.advance(POLL_MS);
+    assert.equal(harness.viewCalls(), 2, "the poll request is still outstanding");
+
+    harness.setHidden(true);
+    late.resolve({ status: 401, body: { error: "unauthorized" } });
+    await harness.settle();
+    assert.equal(
+      bootstraps,
+      1,
+      "a hidden tab must not bootstrap a replacement session",
+    );
+    assert.equal(
+      harness.clock.pending(),
+      0,
+      "the paused shell arms no poll or idle timer, so nothing retries while hidden",
+    );
+    assert.equal(
+      harness.text("notice"),
+      "",
+      "pausing for the hidden tab is not reported as a failure",
+    );
+
+    harness.setHidden(false);
+    await harness.settle();
+    const bootstrapRequests = harness.requests.filter(
+      (request) => request.url === "/bootstrap",
+    );
+    assert.equal(
+      bootstrapRequests.length,
+      2,
+      "returning to the paused tab retries the retained capability exactly once",
+    );
+    assert.equal(
+      bootstrapRequests[1].headers.Authorization,
+      `Bearer ${LAUNCH}`,
+      "the visibility retry reuses the retained capability",
+    );
+    assert.equal(
+      liveViews(harness).at(-1)?.headers.Authorization,
+      `Bearer ${SESSION2}`,
+      "polling resumes with the replacement session token",
+    );
+  });
+});
+
+describe("live shell switch writes", () => {
+  test("a switch drops the poll already in flight, so its late reply cannot publish", async () => {
+    const poll = deferred<Reply>();
+    const afterSwitch = deferred<Reply>();
+    let views = 0;
+    const harness = await runLive({
+      reply: (url) => {
+        if (url === "/bootstrap") {
+          return { status: 200, body: { token: SESSION } };
+        }
+        if (url === "/switch") {
+          return {
+            status: 200,
+            body: { outcome: "activated", recovery: "none" },
+          };
+        }
+        views += 1;
+        if (views === 1) return { status: 200, body: POPULATED_VIEW };
+        return views === 2 ? poll.promise : afterSwitch.promise;
+      },
+    });
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "the first view reports its two profiles",
+    );
+
+    await harness.clock.advance(POLL_MS);
+    assert.equal(harness.viewCalls(), 2, "the poll is in flight");
+
+    assert.equal(harness.clickFirstAction(), true, "a switch button is rendered");
+    await harness.settle();
+    assert.equal(
+      harness.viewCalls(),
+      3,
+      "the accepted switch asks for a fresh view",
+    );
+
+    poll.resolve({ status: 200, body: OLDER_VIEW });
+    await harness.settle();
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "a poll superseded by the switch must not publish its older state",
+    );
+
+    afterSwitch.resolve({ status: 200, body: NEWER_VIEW });
+    await harness.settle();
+    assert.equal(
+      harness.text("stat-profiles"),
+      "3",
+      "the post-switch view is still applied",
+    );
+  });
+
+  test("a failed switch does not extend the idle deadline", async () => {
+    const switchReply = deferred<Reply>();
+    let bootstraps = 0;
+    const harness = await runLive({
+      reply: (url, call) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        if (url === "/switch") return switchReply.promise;
+        return call === 2
+          ? { status: 200, body: POPULATED_VIEW }
+          : { status: 503, body: {} };
+      },
+    });
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "the accepted view starts the idle window",
+    );
+
+    await harness.clock.advance(10 * 60_000);
+    assert.equal(harness.clickFirstAction(), true, "a switch button is rendered");
+    await harness.settle();
+
+    await harness.clock.advance(4 * 60_000);
+    switchReply.resolve({ status: 200, body: { outcome: "failed" } });
+    await harness.settle();
+    assert.equal(bootstraps, 1, "a failed switch is not an accepted write");
+
+    await harness.clock.advance(60_000);
+    const bootstrapRequests = harness.requests.filter(
+      (request) => request.url === "/bootstrap",
+    );
+    assert.equal(
+      bootstrapRequests.length,
+      2,
+      "the idle deadline still expires fifteen minutes after the last accepted view",
+    );
+    assert.equal(
+      bootstrapRequests[1].at,
+      harness.clock.start + SESSION_IDLE_MS,
+      "a failed switch must not renew the idle deadline",
+    );
+  });
+
+  test("an accepted switch renews the idle deadline", async () => {
+    let bootstraps = 0;
+    const harness = await runLive({
+      reply: (url, call) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        if (url === "/switch") {
+          return { status: 200, body: { outcome: "already-active" } };
+        }
+        return call === 2
+          ? { status: 200, body: POPULATED_VIEW }
+          : { status: 503, body: {} };
+      },
+    });
+    assert.equal(
+      harness.text("stat-profiles"),
+      "2",
+      "the accepted view starts the idle window",
+    );
+
+    await harness.clock.advance(10 * 60_000);
+    assert.equal(harness.clickFirstAction(), true, "a switch button is rendered");
+    await harness.settle();
+    assert.equal(
+      harness.requests.filter((request) => request.url === "/switch").length,
+      1,
+      "the accepted switch is sent once",
+    );
+
+    await harness.clock.advance(10 * 60_000);
+    assert.equal(
+      bootstraps,
+      1,
+      "an accepted switch re-opens the idle window instead of expiring it",
+    );
+    const bootstrapRequests = harness.requests.filter(
+      (request) => request.url === "/bootstrap",
+    );
+    assert.equal(bootstrapRequests.length, 1, "no reauthentication is needed");
+  });
+
+  test("changing a preference while a switch runs reports the busy notice and saves nothing", async () => {
+    const switchReply = deferred<Reply>();
+    const harness = await runLive({
+      reply: (url) => {
+        if (url === "/bootstrap") {
+          return { status: 200, body: { token: SESSION } };
+        }
+        if (url === "/switch") return switchReply.promise;
+        if (url === "/preferences") {
+          return {
+            status: 200,
+            body: { language: "en", automaticTraversal: true },
+          };
+        }
+        return { status: 200, body: POPULATED_VIEW };
+      },
+    });
+    assert.equal(harness.clickFirstAction(), true, "a switch button is rendered");
+    await harness.settle();
+    assert.equal(harness.text("notice"), "Switching…", "the switch owns the controls");
+
+    assert.equal(
+      harness.fireChange("prefs-auto"),
+      true,
+      "the traversal toggle carries a change listener",
+    );
+    await harness.settle();
+    assert.equal(
+      harness.text("notice"),
+      "Another save or switch is still running. Wait for it to finish, then change the preference again.",
+      "a rapid toggle during a switch reports the busy notice",
+    );
+    assert.equal(
+      harness.requests.filter((request) => request.url === "/preferences").length,
+      0,
+      "no preference write is attempted while a switch is running",
     );
   });
 });

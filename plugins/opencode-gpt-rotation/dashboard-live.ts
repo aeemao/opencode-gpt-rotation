@@ -249,6 +249,10 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     en: 'Saving preferences…',
     ru: 'Сохранение настроек…',
   },
+  noticePreferenceBusy: {
+    en: 'Another save or switch is still running. Wait for it to finish, then change the preference again.',
+    ru: 'Сохранение или переключение ещё выполняется. Дождитесь завершения и измените настройку снова.',
+  },
   noticePreferencesSaved: {
     en: 'Preferences saved.',
     ru: 'Настройки сохранены.',
@@ -1824,6 +1828,7 @@ export function renderLiveShell(nonce: string): string {
     }
     if (reauthInFlight || session === '' || view === null) return;
     if (busy || saving) {
+      setNotice('noticePreferenceBusy');
       renderPreferenceControls();
       return;
     }
@@ -1864,6 +1869,10 @@ export function renderLiveShell(nonce: string): string {
         if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
+          if (hidden()) {
+            pauseForSession();
+            return;
+          }
           haltInactiveSession();
           return;
         }
@@ -1985,6 +1994,22 @@ export function renderLiveShell(nonce: string): string {
     );
   }
 
+  /**
+   * Defers a bootstrap while the tab is hidden. No request is sent from a
+   * hidden tab: the retained capability is enough to retry once visibility,
+   * the online event or a user action makes the page active again.
+   */
+  function pauseForSession() {
+    reauthUsed = false;
+    reconnectPending = true;
+    session = '';
+    idleDeadline = 0;
+    stopTimer();
+    stopIdle();
+    setStatus('statusConnecting', 'wait');
+    setNotice('');
+  }
+
   function schedule() {
     if (
       halted ||
@@ -2083,6 +2108,10 @@ export function renderLiveShell(nonce: string): string {
         appliedSeq = seq;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
+          if (hidden()) {
+            pauseForSession();
+            return;
+          }
           haltInactiveSession();
           return;
         }
@@ -2207,6 +2236,10 @@ export function renderLiveShell(nonce: string): string {
    */
   function recoverSession() {
     if (halted || reauthInFlight) return;
+    if (hidden()) {
+      pauseForSession();
+      return;
+    }
     if (reauthUsed || launchCapability === '') {
       halt();
       return;
@@ -2949,6 +2982,7 @@ export function renderLiveShell(nonce: string): string {
     }
 
     setBusy(true);
+    invalidatePolls();
     setNotice(resume ? 'noticeSwitchingResume' : 'noticeSwitching');
     var bearer = session;
 
@@ -2959,14 +2993,20 @@ export function renderLiveShell(nonce: string): string {
         if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
+          if (hidden()) {
+            pauseForSession();
+            return;
+          }
           haltInactiveSession();
           return;
         }
         reauthUsed = false;
         reconnectPending = false;
-        renewIdle();
         var payload = pick(reply.data, REPLY_KEYS);
         if (isObject(payload) && typeof payload.outcome === 'string') {
+          if (payload.outcome === 'activated' || payload.outcome === 'already-active') {
+            renewIdle();
+          }
           holdNotice(switchMessage(payload, resume));
           refresh(true);
           return;
@@ -3034,6 +3074,10 @@ export function renderLiveShell(nonce: string): string {
         if (reauthInFlight || reconnectPending) return;
         if (reply.status === 401 || reply.status === 403) {
           if (bearer !== session) return;
+          if (hidden()) {
+            pauseForSession();
+            return;
+          }
           haltInactiveSession();
           return;
         }

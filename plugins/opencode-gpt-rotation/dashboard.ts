@@ -27,7 +27,7 @@ export type DashboardOptions = {
   liveAvailable?: boolean
   /** Output language; English by default, so `usage.html` stays canonical. */
   language?: Language
-  /** Whether the Russian sibling `usage.ru.html` was published. */
+  /** Whether the Russian sibling `usage.ru.html` was published; defaults to true. */
   alternateAvailable?: boolean
 }
 
@@ -117,22 +117,6 @@ const CAUSE_TONES: Readonly<Record<ErrorCause, BadgeTone>> = {
   'auth-unconfirmed': 'unknown',
   'invalid-error': 'unknown',
   unknown: 'unknown',
-}
-
-const SOURCE_LABELS: Readonly<Record<ErrorSource, string>> = {
-  step: 'шаг',
-  execution: 'выполнение',
-  tool: 'инструмент',
-  compaction: 'уплотнение',
-  retry: 'повтор',
-}
-
-const OUTCOME_LABELS: Readonly<Record<ErrorOutcome, string>> = {
-  observed: 'Наблюдение',
-  stopped: 'Ротация остановлена',
-  suppressed: 'Подавлено',
-  switched: 'Переключено',
-  'activation-failed': 'Активация не удалась',
 }
 
 const OUTCOME_TONES: Readonly<Record<ErrorOutcome, BadgeTone>> = {

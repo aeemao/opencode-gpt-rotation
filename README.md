@@ -101,9 +101,11 @@ The profile change is global: it affects all OpenCode sessions, not only the one
 Continuation runs only in a root session without a fork, with the same agent and the same model, and only if the last message is exactly that assistant answer which failed with the error and the original user message sits directly before it.
 
 1. The goal is checked first. If it was paused precisely because of this failure (reason `The session failed: …` or `The goal stopped after an error`), `/goal resume` is called.
-2. Otherwise, not earlier than 500 ms after the failure and before 5 seconds elapse, a single visible message is queued asking the model to continue the unfinished answer within the original request and not to repeat actions already performed. The message is written in Russian by the plugin.
+2. Otherwise, not earlier than 500 ms after the failure and before the continuation window elapses, a single visible message is queued asking the model to continue the unfinished answer within the original request and not to repeat actions already performed. The message is written in Russian by the plugin.
 
-The attempt is single: it is logged before sending, and there are no retries and no alternative path if sending fails. The wait is cancelled by a new input or new activity in the session, by a profile change, and when 5 seconds elapse.
+The attempt is single: it is logged before sending, and there are no retries and no alternative path if sending fails. The wait is cancelled by a new input or new activity in the session, by a profile change, and when the window elapses.
+
+The window is `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS`: 5000 ms by default, clamped to at most 30000 ms, and honoured only while `OPENAI_OAUTH_PATCHES` is on. Empty, non-numeric or non-positive values fall back to 5000.
 
 ### Global profile effects
 
@@ -122,12 +124,14 @@ The attempt is single: it is logged before sending, and there are no retries and
 <a id="configuration"></a>
 ## Configuration
 
-There are no plugin options in `opencode.json`; the directory in `~/.config/opencode/plugins/` is enough and `/reload` is all a load fix needs. Two environment variables gate the optional patches and the dashboard; further options, if any, are listed in the plugin README:
+There are no plugin options in `opencode.json`; the directory in `~/.config/opencode/plugins/` is enough and `/reload` is all a load fix needs. Two environment variables gate the optional patches and the dashboard; two more tune continuation. Further options, if any, are listed in the plugin README:
 
-| Variable | Enables |
+| Variable | Effect |
 |---|---|
 | `OPENAI_OAUTH_PATCHES` | Master switch for optional patches. Trimmed empty, unset, `0` and `false` count as off; any other value counts as on. |
 | `OPENAI_OAUTH_DASHBOARD=1` | the dashboard entry points; on its own it does not turn the dashboard on |
+| `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | length of the continuation window in whole milliseconds: default `5000`, clamped to at most `30000`; empty, non-numeric or non-positive falls back to `5000`. Read only when `OPENAI_OAUTH_PATCHES` is on, so with patches off the window is always `5000`. |
+| `OPENAI_OAUTH_SYNTHETIC_USER` | treats synthetic `<background-result …>` messages as user input, which closes the current turn. Off by default; only meaningful when `OPENAI_OAUTH_PATCHES` is on. |
 
 The variables are read from the environment of the OpenCode server process, so they must be set before it starts; a value changed after the server is up has no effect until it restarts. Dashboard activation is the one exception to the general switch rule: it is enabled only when both variables are the literal `1`, so `OPENAI_OAUTH_DASHBOARD=1` alone is not enough and `true` for either does not enable it.
 
@@ -155,6 +159,7 @@ The files do not appear at the same time:
 |---|---|---|
 | `~/Library/Logs/OpenCodeRotation/usage.json` | on the plugin's first start | local statistics |
 | `~/Library/Logs/OpenCodeRotation/usage.html` | at the same location, refreshed every 10 seconds | dashboard |
+| `~/Library/Logs/OpenCodeRotation/usage.ru.html` | written with `usage.html`, refreshed every 10 seconds | Russian translation of the same report: static, scriptless and report-only |
 | `~/Library/Logs/OpenCodeRotation/dashboard-launch.html` | with the dashboard, regenerated at every server start and refreshed every 2 seconds | bookmarkable localhost launcher for the current process |
 | `~/Library/Logs/OpenCodeRotation/error-history.json` | — | private file holding up to 100 sanitized error and exhaustion entries |
 | `~/Library/Logs/OpenCodeRotation/rotation.log` | with the first logged event, so it may be missing before the first switch or first rejection | confirmed switches and the reasons a switch was discarded; moves to `rotation.log.1` above 256 KiB |
@@ -286,7 +291,7 @@ By the permanent dashboard numbers: traversal goes in ascending number order, ci
 <details>
 <summary>Why is there no continuation after the switch?</summary>
 
-Continuation is best-effort and is sent at most once. If the session is still busy, the log shows `recovery reason=waiting-idle`: the plugin waits for it to become free and re-checks the session within 5 seconds, after which it writes `recovery reason=expired` and abandons the attempt. The entries `recovery reason=goal-returned` and `recovery reason=prompt-returned` only mean that `/goal resume` or the message send returned without an error; they do not prove that the model continued the work. A partially ready answer and earlier assistant steps do not prevent continuation; what matters is that the last message is still that failed answer. A new input, a profile change or a modified history cancel the attempt.
+Continuation is best-effort and is sent at most once. If the session is still busy, the log shows `recovery reason=waiting-idle`: the plugin waits for it to become free and re-checks the session within the continuation window, after which it writes `recovery reason=expired` and abandons the attempt. That window is `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` — 5000 ms by default, at most 30000 ms, read only while `OPENAI_OAUTH_PATCHES` is on. The entries `recovery reason=goal-returned` and `recovery reason=prompt-returned` only mean that `/goal resume` or the message send returned without an error; they do not prove that the model continued the work. A partially ready answer and earlier assistant steps do not prevent continuation; what matters is that the last message is still that failed answer. A new input, a profile change or a modified history cancel the attempt.
 
 </details>
 
@@ -307,14 +312,14 @@ The log and the notification print the profile's position in the connection list
 <details>
 <summary>Where are the log, statistics and dashboard stored?</summary>
 
-In `~/Library/Logs/OpenCodeRotation/`: `rotation.log` (`rotation.log.1` after rotation), `usage.json`, `usage.html`, `dashboard-launch.html`, `error-history.json`. When the plugin is uninstalled, these files remain.
+In `~/Library/Logs/OpenCodeRotation/`: `rotation.log` (`rotation.log.1` after rotation), `usage.json`, `usage.html`, `usage.ru.html`, `dashboard-launch.html`, `error-history.json`. When the plugin is uninstalled, these files remain.
 
 </details>
 
 <details>
 <summary>Is anything configured in <code>opencode.json</code>?</summary>
 
-No plugin options. The `plugins/opencode-gpt-rotation` directory in `~/.config/opencode/plugins/` is enough; if the plugin does not load, run `/reload`. The only switches are the environment variables `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, both literal and set before the server starts ([Configuration](#configuration)).
+No plugin options. The `plugins/opencode-gpt-rotation` directory in `~/.config/opencode/plugins/` is enough; if the plugin does not load, run `/reload`. The only switches are the environment variables `OPENAI_OAUTH_PATCHES=1` and `OPENAI_OAUTH_DASHBOARD=1`, both literal and set before the server starts, plus the optional `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window and the `OPENAI_OAUTH_SYNTHETIC_USER` classification flag ([Configuration](#configuration)).
 
 </details>
 
