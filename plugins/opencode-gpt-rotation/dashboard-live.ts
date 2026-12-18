@@ -7,8 +7,13 @@
  * `history.replaceState` before the first request, so it never survives in the
  * address bar or in the browser history entry of this page.
  *
- * The session token lives in a closure for the lifetime of the document: no
- * storage, cookie or log. Every dynamic value reaches the DOM through
+ * The session token and the launch capability live in a closure for the
+ * lifetime of the document: no storage, cookie or log. The capability is read
+ * from the URL fragment once and removed with `history.replaceState` before
+ * the first request, so it never survives in the address bar or in the
+ * browser history entry of this page. While the process keeps accepting that
+ * capability, an expired or evicted session is re-established transparently;
+ * no extra endpoints are introduced. Every dynamic value reaches the DOM through
  * `textContent`; there is no `innerHTML` and no inline event handler. The only
  * script is the nonce-bound module below, and the only outbound requests are
  * same-origin `POST`s to the loopback control surface.
@@ -162,8 +167,8 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Откройте этот файл в браузере — он перейдёт в панель.',
   },
   launcherStep3: {
-    en: 'If the file is missing, the control surface is off: enable it in the plugin. While the plugin is on, the file refreshes itself, so after 15 idle minutes opening it again is enough.',
-    ru: 'Если файла нет, панель управления выключена: включите её в плагине. Пока плагин включён, файл обновляется сам, поэтому после 15 минут бездействия достаточно открыть его снова.',
+    en: 'If the file is missing, the control surface is off: enable it in the plugin. While the plugin is on, the file refreshes itself, and an open dashboard reconnects automatically after 15 idle minutes while the same server keeps running. Open the file again after a server restart or if the server no longer accepts the saved capability.',
+    ru: 'Если файла нет, панель управления выключена: включите её в плагине. Пока плагин включён, файл обновляется сам, а открытая панель автоматически подключается снова после 15 минут бездействия, пока работает тот же сервер. Откройте файл заново после перезапуска сервера или если сервер больше не принимает сохранённый код запуска.',
   },
   launcherNote: {
     en: 'A link to the file is deliberately absent here: this address is served by the plugin’s local server and does not serve the launch page, so following a relative link would close the dashboard with an error.',
@@ -174,8 +179,8 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Данные локальные: сессия живёт только в памяти вкладки, ничего не сохраняется.',
   },
   footerNote: {
-    en: 'The dashboard talks only to the plugin’s local server: view, switch and preference requests go to this same address, with no third-party resources. The session token travels only in the request header and never reaches the page address or links. While the plugin is on, the dashboard stays available, and a 2-second auto-refresh in a visible tab keeps the session active. A hidden tab sends no requests, and returning to it refreshes the data at once. After 15 idle minutes the session closes and profile data is removed from the page: reopen dashboard-launch.html then. Dates use local time.',
-    ru: 'Панель общается только с локальным сервером плагина: запросы вида, переключения и настроек отправляются на этот же адрес, без сторонних ресурсов. Токен сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Пока плагин включён, панель доступна, а автообновление каждые 2 секунды в видимой вкладке поддерживает сессию активной. В скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия сессия закрывается и данные профилей удаляются со страницы: тогда откройте dashboard-launch.html заново. Даты — по местному времени.',
+    en: 'The dashboard talks only to the plugin’s local server: view, switch and preference requests go to this same address, with no third-party resources. The session token travels only in the request header and never reaches the page address or links. While the plugin is on, the dashboard stays available, and a 2-second auto-refresh in a visible tab keeps the session active. A hidden tab sends no requests, and returning to it refreshes the data at once. After 15 idle minutes the dashboard reconnects automatically with the launch capability kept only in this tab’s memory, without storing it or putting it back in the address bar. If the server was restarted or no longer accepts that capability, the session closes and profile data is removed from the page: reopen dashboard-launch.html then. Dates use local time.',
+    ru: 'Панель общается только с локальным сервером плагина: запросы вида, переключения и настроек отправляются на этот же адрес, без сторонних ресурсов. Токен сессии идёт только в заголовке запроса и никогда не попадает в адрес страницы или в ссылки. Пока плагин включён, панель доступна, а автообновление каждые 2 секунды в видимой вкладке поддерживает сессию активной. В скрытой вкладке запросы не отправляются, а при возврате данные обновляются сразу. После 15 минут бездействия панель автоматически подключается снова с помощью кода запуска, который хранится только в памяти этой вкладки и не сохраняется и не возвращается в адресную строку. Если сервер был перезапущен или больше не принимает этот код, сессия закрывается и данные профилей удаляются со страницы: тогда откройте dashboard-launch.html заново. Даты — по местному времени.',
   },
   statusConnecting: { en: 'Connecting…', ru: 'Подключение…' },
   statusConnected: { en: 'Connected · {time}', ru: 'Подключено · {time}' },
@@ -196,8 +201,8 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Сервер не выдал сессию. Откройте dashboard-launch.html заново и повторите.',
   },
   noticeNoPrelaunchReply: {
-    en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. After 15 idle minutes the session closes — open the private dashboard-launch.html file again and retry.',
-    ru: 'Локальный сервер не ответил. Убедитесь, что плагин включён: панель доступна, пока он работает. После 15 минут бездействия сессия закрывается — откройте приватный файл запуска dashboard-launch.html заново и повторите.',
+    en: 'The local server did not respond. Make sure the plugin is enabled: the dashboard is available while it runs. If the server was restarted, open the private dashboard-launch.html file again and retry.',
+    ru: 'Локальный сервер не ответил. Убедитесь, что плагин включён: панель доступна, пока он работает. Если сервер был перезапущен, откройте приватный файл запуска dashboard-launch.html заново и повторите.',
   },
   noticeNoData: {
     en: 'The server returned no data. Retrying in 2 seconds.',
@@ -208,12 +213,12 @@ const TEXT: Readonly<Record<string, TextPair>> = {
     ru: 'Данные получены, но отобразить их не удалось. Повтор через 2 секунды.',
   },
   noticeNoConnection: {
-    en: 'No connection to the local server. Retrying in 2 seconds. The dashboard is available while the plugin is on; if there is still no connection after 15 idle minutes, open dashboard-launch.html again.',
-    ru: 'Нет связи с локальным сервером. Повтор через 2 секунды. Панель доступна, пока включён плагин; если связи нет после 15 минут бездействия, откройте файл запуска dashboard-launch.html заново.',
+    en: 'No connection to the local server. Retrying in 2 seconds. The dashboard is available while the plugin is on; if the server was restarted, open dashboard-launch.html again.',
+    ru: 'Нет связи с локальным сервером. Повтор через 2 секунды. Панель доступна, пока включён плагин; если сервер был перезапущен, откройте файл запуска dashboard-launch.html заново.',
   },
   noticeSessionExpired: {
-    en: 'Session closed after 15 idle minutes: profile data has been removed from the page. While the tab is visible, auto-refresh keeps the session open; to continue now, open the private dashboard-launch.html file in the OpenCodeRotation folder.',
-    ru: 'Сессия закрыта после 15 минут бездействия: данные профилей удалены со страницы. Пока вкладка видима, автообновление не даёт сессии закрыться; чтобы продолжить сейчас, откройте приватный файл запуска dashboard-launch.html из папки OpenCodeRotation.',
+    en: 'Session closed after 15 idle minutes and the server no longer accepted the saved launch capability: profile data has been removed from the page. Open dashboard-launch.html to connect again.',
+    ru: 'Сессия закрыта после 15 минут бездействия, и сервер больше не принимает сохранённый код запуска: данные профилей удалены со страницы. Откройте dashboard-launch.html, чтобы подключиться снова.',
   },
   noticeBadSwitchBody: {
     en: 'The switch request was not formed: unexpected field set.',
@@ -1459,6 +1464,14 @@ export function renderLiveShell(nonce: string): string {
   };
 
   var session = '';
+  /*
+   * Launch capability retained in this closure only, after the fragment was
+   * cleared. It is used to re-bootstrap once per auth failure cycle; it is
+   * never written to storage, cookies or the URL.
+   */
+  var launchCapability = '';
+  var reauthInFlight = false;
+  var reauthUsed = false;
   var inFlight = 0;
   var viewSeq = 0;
   var appliedSeq = 0;
@@ -1829,16 +1842,19 @@ export function renderLiveShell(nonce: string): string {
     invalidatePolls();
     setBusy(true);
     setNotice('noticePreferenceSaving');
+    var bearer = session;
 
-    post(ROUTES.preferences, body, session)
+    post(ROUTES.preferences, body, bearer)
       .then(function (reply) {
         saving = false;
         setBusy(false);
         if (halted) return;
         if (reply.status === 401 || reply.status === 403) {
+          if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
+        reauthUsed = false;
         var parsed = parsePreferenceReply(reply.data);
         if (parsed !== null) {
           applyPreferences(parsed);
@@ -1945,7 +1961,7 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function schedule() {
-    if (halted || timer !== null) return;
+    if (halted || reauthInFlight || timer !== null) return;
     timer = window.setTimeout(function () {
       timer = null;
       refresh();
@@ -1990,16 +2006,16 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function expireSession() {
-    if (halted) return;
+    if (halted || reauthInFlight) return;
     idleDeadline = 0;
     stopIdle();
-    halt();
-    setStatus('statusSessionClosed', 'error');
-    setNotice('noticeSessionExpired');
+    /* Idle expiry is a fresh failure cycle: allow one transparent re-bootstrap. */
+    reauthUsed = false;
+    recoverSession();
   }
 
   function refresh(force) {
-    if (halted) return;
+    if (halted || reauthInFlight) return;
     if (idleExpired()) {
       expireSession();
       return;
@@ -2010,8 +2026,9 @@ export function renderLiveShell(nonce: string): string {
     var seq = viewSeq + 1;
     viewSeq = seq;
     var epoch = preferenceEpoch;
+    var bearer = session;
     inFlight += 1;
-    post(ROUTES.view, {}, session)
+    post(ROUTES.view, {}, bearer)
       .then(function (reply) {
         inFlight -= 1;
         if (halted) return;
@@ -2025,6 +2042,7 @@ export function renderLiveShell(nonce: string): string {
         }
         appliedSeq = seq;
         if (reply.status === 401 || reply.status === 403) {
+          if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
@@ -2034,6 +2052,7 @@ export function renderLiveShell(nonce: string): string {
           schedule();
           return;
         }
+        reauthUsed = false;
         releaseNotice();
         var failed = false;
         var applied = false;
@@ -2076,7 +2095,7 @@ export function renderLiveShell(nonce: string): string {
       stopTimer();
       return;
     }
-    if (halted || session === '' || inFlight > 0) return;
+    if (halted || reauthInFlight || session === '' || inFlight > 0) return;
     stopTimer();
     refresh();
   }
@@ -2084,6 +2103,9 @@ export function renderLiveShell(nonce: string): string {
   function halt() {
     halted = true;
     inFlight = 0;
+    reauthInFlight = false;
+    reauthUsed = false;
+    launchCapability = '';
     stopTimer();
     stopIdle();
     session = '';
@@ -2108,13 +2130,64 @@ export function renderLiveShell(nonce: string): string {
   }
 
   /**
-   * Terminal teardown when the server no longer recognises this session:
-   * POST /view and POST /switch answer 401/403 once the session expired, was
-   * replaced, or predates a server restart. Cleanup and the reconnect notice
-   * are the same as halt(), because the launch file can always be reused.
+   * Transparent re-authentication. One 401/403 starts a failure cycle: the
+   * capability retained in this closure is exchanged once for a fresh bearer,
+   * then polling and actions resume. A second auth failure before any accepted
+   * view, a rejected capability, an unexpected bootstrap reply or a transport
+   * error ends the cycle with the existing neutral reconnect notice. No timer
+   * or automatic retry survives either outcome.
    */
+  function recoverSession() {
+    if (halted || reauthInFlight) return;
+    if (reauthUsed || launchCapability === '') {
+      halt();
+      return;
+    }
+    reauthUsed = true;
+    reauthInFlight = true;
+    stopTimer();
+    stopIdle();
+    invalidatePolls();
+    session = '';
+    idleDeadline = 0;
+    setStatus('statusConnecting', 'wait');
+    setNotice('');
+    post(ROUTES.bootstrap, {}, launchCapability)
+      .then(function (reply) {
+        reauthInFlight = false;
+        if (halted) return;
+        if (
+          reply.status === 400 ||
+          reply.status === 401 ||
+          reply.status === 403
+        ) {
+          halt();
+          return;
+        }
+        if (
+          !reply.ok ||
+          !isObject(reply.data) ||
+          typeof reply.data.token !== 'string' ||
+          reply.data.token === ''
+        ) {
+          halt();
+          return;
+        }
+        session = reply.data.token;
+        renewIdle();
+        setStatus('statusConnecting', 'ok');
+        refresh(true);
+      })
+      .catch(function () {
+        reauthInFlight = false;
+        if (halted) return;
+        halt();
+      });
+  }
+
+  /** A session auth failure is recoverable while the launch capability lasts. */
   function haltInactiveSession() {
-    halt();
+    recoverSession();
   }
 
   /**
@@ -2783,15 +2856,18 @@ export function renderLiveShell(nonce: string): string {
 
     setBusy(true);
     setNotice(resume ? 'noticeSwitchingResume' : 'noticeSwitching');
+    var bearer = session;
 
-    post(ROUTES.switching, body, session)
+    post(ROUTES.switching, body, bearer)
       .then(function (reply) {
         setBusy(false);
         if (halted) return;
         if (reply.status === 401 || reply.status === 403) {
+          if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
+        reauthUsed = false;
         renewIdle();
         var payload = pick(reply.data, REPLY_KEYS);
         if (isObject(payload) && typeof payload.outcome === 'string') {
@@ -2847,15 +2923,18 @@ export function renderLiveShell(nonce: string): string {
     setBusy(true);
     invalidatePolls();
     setNotice('noticeNextSwitching');
+    var bearer = session;
 
-    post(ROUTES.next, body, session)
+    post(ROUTES.next, body, bearer)
       .then(function (reply) {
         setBusy(false);
         if (halted) return;
         if (reply.status === 401 || reply.status === 403) {
+          if (bearer !== session) return;
           haltInactiveSession();
           return;
         }
+        reauthUsed = false;
         if (parseNextReply(reply.data, body.resume) !== null) {
           holdNotice(nextMessage(reply.data, body.resume));
           refresh(true);
@@ -2887,19 +2966,21 @@ export function renderLiveShell(nonce: string): string {
   }
 
   function start(capability) {
-    if (capability === '') {
+    launchCapability = typeof capability === 'string' ? capability : '';
+    if (launchCapability === '') {
       setStatus('statusNotConnected', 'error');
       setNotice('noticeReconnect');
       return;
     }
     setStatus('statusConnecting', 'wait');
-    post(ROUTES.bootstrap, {}, capability)
+    post(ROUTES.bootstrap, {}, launchCapability)
       .then(function (reply) {
         if (
           reply.status === 400 ||
           reply.status === 401 ||
           reply.status === 403
         ) {
+          launchCapability = '';
           setStatus('statusNotConnected', 'error');
           setNotice('noticeReconnect');
           return;

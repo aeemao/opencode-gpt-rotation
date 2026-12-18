@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   readlink,
@@ -16,6 +17,7 @@ import {
   createUsage,
   localUsage,
 } from "../plugins/opencode-gpt-rotation/usage.ts";
+import { dataDirectory } from "../plugins/opencode-gpt-rotation/paths.ts";
 
 const ALPHA = "cred-alpha-111";
 const BRAVO = "cred-bravo-222";
@@ -710,4 +712,73 @@ test("returns only anonymous numbers from profile lookups and never raw identifi
 test("exports the observer factories the renamed plugin adapter imports", () => {
   assert.equal(typeof createUsage, "function");
   assert.equal(typeof localUsage, "function");
+});
+
+test("reloads a cached legacy observer without preferences methods", async () => {
+  await withDir(async (dir) => {
+    const usageKey = Symbol.for("openai-oauth-rotation.usage.v1");
+    const hadGlobal = Object.prototype.hasOwnProperty.call(globalThis, usageKey);
+    const previousGlobal = Reflect.get(globalThis, usageKey);
+    const previousHome = process.env.HOME;
+    const previousXdg = process.env.XDG_STATE_HOME;
+
+    try {
+      const home = join(dir, "home");
+      const stateHome = join(dir, "state");
+      await mkdir(home, { recursive: true });
+      await mkdir(stateHome, { recursive: true });
+      process.env.HOME = home;
+      process.env.XDG_STATE_HOME = stateHome;
+
+      const legacy = {
+        inventory: () => {},
+        terminal: () => {},
+        switched: () => {},
+        beginAuto: () => 0,
+        finishAuto: () => {},
+        flush: () => Promise.resolve(),
+      };
+      Reflect.set(globalThis, usageKey, legacy);
+
+      const observer = localUsage();
+      assert.equal(
+        typeof observer.getPreferences,
+        "function",
+        "reloaded observer must expose getPreferences",
+      );
+      assert.equal(
+        typeof observer.updatePreferences,
+        "function",
+        "reloaded observer must expose updatePreferences",
+      );
+      assert.deepEqual(await observer.getPreferences?.(), {
+        language: "en",
+        automaticTraversal: true,
+      });
+
+      const preferencesDir = dataDirectory();
+      assert.ok(preferencesDir.length > 0);
+      await mkdir(preferencesDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(preferencesDir, "preferences.json"), "{invalid", {
+        mode: 0o600,
+      });
+      assert.equal(await observer.getPreferences?.(), undefined);
+    } finally {
+      if (hadGlobal) {
+        Reflect.set(globalThis, usageKey, previousGlobal);
+      } else {
+        Reflect.deleteProperty(globalThis, usageKey);
+      }
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      if (previousXdg === undefined) {
+        delete process.env.XDG_STATE_HOME;
+      } else {
+        process.env.XDG_STATE_HOME = previousXdg;
+      }
+    }
+  });
 });

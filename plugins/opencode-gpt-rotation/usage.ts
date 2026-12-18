@@ -867,7 +867,9 @@ function isObserver(value: unknown): value is UsageObserver {
     typeof value.switched === 'function' &&
     typeof value.beginAuto === 'function' &&
     typeof value.finishAuto === 'function' &&
-    typeof value.flush === 'function'
+    typeof value.flush === 'function' &&
+    typeof value.getPreferences === 'function' &&
+    typeof value.updatePreferences === 'function'
   )
 }
 

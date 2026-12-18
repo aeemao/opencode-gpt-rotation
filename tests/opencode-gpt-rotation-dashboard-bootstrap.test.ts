@@ -37,6 +37,8 @@ import { renderLiveShell } from "../plugins/opencode-gpt-rotation/dashboard-live
 const LAUNCH = "Lcap_4f8b2c9d1e6a7b3f5d0c8e2a9b1f7d4c6e";
 /** Synthetic session bearer, deliberately different from `LAUNCH`. */
 const SESSION = "St0ken_7c1d9e3b5a8f4c2d6e0b9a7f3d1c5e8b";
+/** Replacement session bearer issued by an automatic reauthentication. */
+const SESSION2 = "St0ken_2a9c4e6f8b1d3a5c7e9f0b2d4a6c8e1f";
 const NONCE = "n0nce-bootstrap";
 
 /** Documented poll interval of the inline client (`POLL_MS`). */
@@ -737,7 +739,14 @@ const OLDER_VIEW = {
   recoverable: false,
 };
 
-type LiveRequest = { url: string; at: number };
+type LiveRequest = {
+  url: string;
+  at: number;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  credentials: string;
+};
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -793,6 +802,14 @@ type LiveHarness = {
   text: (id: string) => string;
   childCount: (id: string) => number;
   viewCalls: () => number;
+  /** Final location after any `history.replaceState` calls. */
+  location: { hash: string; pathname: string; search: string };
+  /** URLs passed to `history.replaceState`. */
+  urlHistory: string[];
+  /** Every write to localStorage or sessionStorage. */
+  storageWrites: Array<{ area: string; key: string; value: string }>;
+  /** Every `document.cookie` assignment. */
+  cookieWrites: string[];
   /** Flips `document.hidden` and fires `visibilitychange`, as a browser does. */
   setHidden: (hidden: boolean) => void;
   /** Dispatches the click listener of the first rendered action button. */
@@ -809,7 +826,11 @@ type LiveHarness = {
  * is how a late or out-of-order response is produced.
  */
 async function runLive(options: {
-  reply: (url: string, call: number) => Reply | Promise<Reply>;
+  reply: (
+    url: string,
+    call: number,
+    request: LiveRequest,
+  ) => Reply | Promise<Reply>;
   hidden?: boolean;
   hash?: string;
 }): Promise<LiveHarness> {
@@ -823,11 +844,57 @@ async function runLive(options: {
   const fields = new Map<string, FakeElement>();
   const timers = new Map<number, { at: number; fn: () => void }>();
   const visibility: Array<() => void> = [];
+  const urlHistory: string[] = [];
+  const storageWrites: Array<{ area: string; key: string; value: string }> = [];
+  const cookieWrites: string[] = [];
   let now = BASE_TIME;
   let nextTimerId = 1;
 
+  const makeStorage = (area: string) => {
+    const data = new Map<string, string>();
+    const api = {
+      getItem(key: string): string | null {
+        return data.has(String(key)) ? data.get(String(key)) ?? null : null;
+      },
+      setItem(key: string, value: string): void {
+        data.set(String(key), String(value));
+        storageWrites.push({ area, key: String(key), value: String(value) });
+      },
+      removeItem(key: string): void {
+        data.delete(String(key));
+        storageWrites.push({ area, key: String(key), value: "" });
+      },
+      clear(): void {
+        data.clear();
+        storageWrites.push({ area, key: "", value: "" });
+      },
+    };
+    return new Proxy(api, {
+      set(_target, prop, value) {
+        if (typeof prop === "string") {
+          data.set(prop, String(value));
+          storageWrites.push({ area, key: prop, value: String(value) });
+        }
+        return true;
+      },
+      get(target, prop) {
+        if (typeof prop === "string" && !(prop in target)) {
+          return data.get(prop);
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+  };
+
+  const location = {
+    hash: options.hash ?? `#${LAUNCH}`,
+    pathname: "/",
+    search: "",
+  };
+
   const fakeDocument = {
     hidden: options.hidden === true,
+    cookie: "",
     getElementById(id: string): FakeElement {
       const seeded = elements.get(id);
       if (seeded) return seeded;
@@ -847,12 +914,31 @@ async function runLive(options: {
       }
     },
   };
+  Object.defineProperty(fakeDocument, "cookie", {
+    get: () => "",
+    set(value: string) {
+      cookieWrites.push(String(value));
+    },
+    configurable: true,
+  });
 
   const fakeWindow = {
-    location: { hash: options.hash ?? `#${LAUNCH}`, pathname: "/", search: "" },
+    location,
     history: {
-      replaceState(): void {
-        /* the launch fragment is not under test in these cases */
+      replaceState(_state: unknown, _title: string, url?: string): void {
+        const next = typeof url === "string" ? url : "";
+        urlHistory.push(next);
+        const hashAt = next.indexOf("#");
+        const queryAt = next.indexOf("?");
+        location.hash = hashAt >= 0 ? next.slice(hashAt) : "";
+        location.search =
+          queryAt >= 0 ? next.slice(queryAt, hashAt >= 0 ? hashAt : undefined) : "";
+        location.pathname =
+          queryAt >= 0
+            ? next.slice(0, queryAt)
+            : hashAt >= 0
+              ? next.slice(0, hashAt)
+              : next || "/";
       },
     },
     setTimeout(handler: () => void, delay?: number): number {
@@ -868,9 +954,18 @@ async function runLive(options: {
     },
   };
 
-  const fakeFetch = async (url: string) => {
-    requests.push({ url, at: now });
-    const reply = await options.reply(url, requests.length);
+  const fakeFetch = async (url: string, init?: Record<string, unknown>) => {
+    const headers = (init?.headers as Record<string, string>) ?? {};
+    const request: LiveRequest = {
+      url,
+      at: now,
+      method: String(init?.method ?? ""),
+      headers: { ...headers },
+      body: String(init?.body ?? ""),
+      credentials: String(init?.credentials ?? ""),
+    };
+    requests.push(request);
+    const reply = await options.reply(url, requests.length, request);
     return {
       status: reply.status,
       ok: reply.status >= 200 && reply.status < 300,
@@ -901,6 +996,8 @@ async function runLive(options: {
     fetch: fakeFetch,
     console,
     Date: ClockDate,
+    localStorage: makeStorage("localStorage"),
+    sessionStorage: makeStorage("sessionStorage"),
   });
   runInContext(extractScript(renderLiveShell(NONCE)), context, {
     filename: "dashboard-live-inline.js",
@@ -974,6 +1071,10 @@ async function runLive(options: {
     text: (id) => fakeDocument.getElementById(id)?.textContent ?? "",
     childCount: (id) => fakeDocument.getElementById(id)?.children.length ?? 0,
     viewCalls,
+    location,
+    urlHistory,
+    storageWrites,
+    cookieWrites,
     setHidden(value: boolean): void {
       fakeDocument.hidden = value;
       for (const listener of visibility) listener();
@@ -1077,76 +1178,225 @@ describe("live shell session lifetime", () => {
     );
   });
 
-  test("fifteen hidden minutes expire the session and wipe profile data", async () => {
-    const harness = await runLive({ reply: bootstrapThenView(POPULATED_VIEW) });
+  test("fifteen hidden minutes reconnect automatically when the capability is accepted", async () => {
+    let bootstraps = 0;
+    let sessionOneValid = true;
+    const harness = await runLive({
+      reply: (url, _call, request) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        if (url === "/view") {
+          if (request.headers.Authorization === `Bearer ${SESSION}`) {
+            return sessionOneValid
+              ? { status: 200, body: POPULATED_VIEW }
+              : { status: 401, body: { error: "session-expired" } };
+          }
+          if (request.headers.Authorization === `Bearer ${SESSION2}`) {
+            return { status: 200, body: POPULATED_VIEW };
+          }
+        }
+        return { status: 500, body: { error: "unexpected" } };
+      },
+    });
     assert.ok(
       harness.childCount("profiles-body") > 0,
-      "profile cards are rendered before expiry, so their removal is observable",
+      "profile cards are rendered before expiry, so the reconnect is observable",
     );
     assert.ok(harness.childCount("log-body") > 0, "the journal is rendered before expiry");
 
     harness.setHidden(true);
-    const hiddenAt = harness.viewCalls();
     await harness.clock.advance(SESSION_IDLE_MS + 60_000);
+    sessionOneValid = false;
+    harness.setHidden(false);
+    await harness.settle();
+    if (bootstraps < 2) {
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+    }
+    if (
+      !liveViews(harness).some(
+        (request) => request.headers.Authorization === `Bearer ${SESSION2}`,
+      )
+    ) {
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+    }
 
+    const bootstrapRequests = harness.requests.filter(
+      (request) => request.url === "/bootstrap",
+    );
     assert.equal(
-      harness.text("status-text"),
-      "Session closed",
-      "an abandoned session is closed after fifteen idle minutes",
+      bootstrapRequests.length,
+      2,
+      "idle expiry performs exactly one automatic bootstrap",
+    );
+    assert.equal(
+      bootstrapRequests[1].headers.Authorization,
+      `Bearer ${LAUNCH}`,
+      "automatic reconnect reuses the capability retained in memory",
+    );
+    assert.equal(
+      liveViews(harness).at(-1)?.headers.Authorization,
+      `Bearer ${SESSION2}`,
+      "polling resumes with the replacement session token",
     );
     assert.ok(
-      harness.text("notice").includes("15 idle minutes"),
-      "the notice names the fifteen minute idle window",
+      harness.text("status-text").startsWith("Connected"),
+      "the dashboard reconnects instead of closing the session",
     );
     assert.equal(
-      harness.childCount("profiles-body"),
-      0,
-      "profile data must be removed from the page",
+      harness.text("notice").includes("15 idle minutes"),
+      false,
+      "the idle-expiry notice is not shown after a successful reconnect",
     );
-    assert.equal(harness.childCount("log-body"), 0, "the journal must be removed too");
-    assert.equal(harness.childCount("alert"), 0, "the alert slot must be emptied");
+    assert.notEqual(
+      harness.text("notice"),
+      RECONNECT_NOTICE,
+      "the neutral reconnect notice is not shown when reconnect succeeds",
+    );
     assert.equal(
       harness.byId("summary")?.hidden,
-      true,
-      "the statistics block is hidden again",
+      false,
+      "the summary is visible after automatic reconnect",
     );
-    assert.equal(
-      harness.byId("profiles-section")?.hidden,
-      true,
-      "the profile section is hidden again",
-    );
-    assert.equal(
-      harness.byId("log-section")?.hidden,
-      true,
-      "the journal section is hidden again",
+    assert.ok(
+      harness.childCount("profiles-body") > 0,
+      "profile data is present after automatic reconnect",
     );
     assert.equal(
       harness.byId("launcher-section")?.hidden,
-      false,
-      "the launcher instructions replace the data",
+      true,
+      "the launcher instructions stay hidden after automatic reconnect",
     );
-    assert.equal(
-      harness.viewCalls(),
-      hiddenAt,
-      "a hidden tab must not request /view while it expires",
+    assert.ok(
+      harness.clock.pending() <= 2,
+      "automatic reconnect leaves no duplicate poll or idle timers",
     );
-    assert.equal(
-      harness.clock.pending(),
-      0,
-      "expiry must leave nothing armed, so nothing can poll again",
+    const before = harness.viewCalls();
+    await harness.clock.advance(POLL_MS);
+    assert.ok(
+      harness.viewCalls() > before,
+      "polling continues after automatic reconnect",
     );
   });
 
+  test("fifteen hidden minutes with a rejected capability show the neutral reconnect notice", async () => {
+    for (const status of [401, 403]) {
+      let bootstraps = 0;
+      let sessionOneValid = true;
+      const harness = await runLive({
+        reply: (url, _call, request) => {
+          if (url === "/bootstrap") {
+            bootstraps += 1;
+            return bootstraps === 1
+              ? { status: 200, body: { token: SESSION } }
+              : { status, body: { error: "server-restarted" } };
+          }
+          if (
+            url === "/view" &&
+            request.headers.Authorization === `Bearer ${SESSION}`
+          ) {
+            return sessionOneValid
+              ? { status: 200, body: POPULATED_VIEW }
+              : { status: 401, body: { error: "session-expired" } };
+          }
+          return { status: 500, body: { error: "unexpected" } };
+        },
+      });
+      assert.ok(
+        harness.childCount("profiles-body") > 0,
+        `${status}: profile cards are rendered before expiry`,
+      );
+
+      harness.setHidden(true);
+      await harness.clock.advance(SESSION_IDLE_MS + 60_000);
+      sessionOneValid = false;
+      harness.setHidden(false);
+      await harness.settle();
+      if (bootstraps < 2) {
+        await harness.clock.advance(POLL_MS);
+        await harness.settle();
+      }
+
+      const bootstrapRequests = harness.requests.filter(
+        (request) => request.url === "/bootstrap",
+      );
+      assert.equal(
+        bootstrapRequests.length,
+        2,
+        `${status}: idle expiry tries one automatic bootstrap`,
+      );
+      assert.equal(
+        bootstrapRequests[1].headers.Authorization,
+        `Bearer ${LAUNCH}`,
+        `${status}: the rejected attempt still uses the retained capability`,
+      );
+      assert.equal(
+        harness.text("notice"),
+        RECONNECT_NOTICE,
+        `${status}: a rejected capability shows the neutral reconnect notice`,
+      );
+      assert.equal(
+        harness.text("notice").includes("15 idle minutes"),
+        false,
+        `${status}: no idle-refresh notice is shown`,
+      );
+      assert.equal(
+        harness.childCount("profiles-body"),
+        0,
+        `${status}: profile data is removed from the page`,
+      );
+      assert.equal(
+        harness.childCount("log-body"),
+        0,
+        `${status}: the journal is removed too`,
+      );
+      assert.equal(
+        harness.byId("launcher-section")?.hidden,
+        false,
+        `${status}: launcher instructions replace the data`,
+      );
+      assert.equal(
+        harness.clock.pending(),
+        0,
+        `${status}: halt leaves nothing armed, so nothing can poll again`,
+      );
+      const after = harness.requests.length;
+      await harness.clock.advance(5 * POLL_MS);
+      assert.equal(
+        harness.requests.length,
+        after,
+        `${status}: the halted shell sends no further requests`,
+      );
+    }
+  });
+
   test("a failing view cannot renew the session it is polling", async () => {
+    let bootstraps = 0;
     const harness = await runLive({
       reply: (url, call) => {
-        if (url === "/bootstrap") return { status: 200, body: { token: SESSION } };
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
         return call === 2
           ? { status: 200, body: POPULATED_VIEW }
           : { status: 503, body: { error: "unavailable" } };
       },
     });
     assert.equal(harness.text("status-text").startsWith("Connected"), true);
+    assert.ok(
+      harness.childCount("profiles-body") > 0,
+      "the good view renders profile data before the server starts failing",
+    );
 
     await harness.clock.advance(10 * 60_000);
     assert.equal(
@@ -1158,84 +1408,418 @@ describe("live shell session lifetime", () => {
       harness.viewCalls() > 1,
       "the client keeps retrying a failed view on the poll interval",
     );
+    assert.equal(
+      bootstraps,
+      1,
+      "failed views do not trigger reauthentication before the idle deadline",
+    );
 
     await harness.clock.advance(6 * 60_000);
+    const bootstrapRequests = harness.requests.filter(
+      (request) => request.url === "/bootstrap",
+    );
     assert.equal(
-      harness.text("status-text"),
-      "Session closed",
+      bootstrapRequests.length,
+      2,
+      "idle expiry after failing polls performs exactly one automatic reauthentication",
+    );
+    assert.equal(
+      bootstrapRequests[1].at,
+      harness.clock.start + SESSION_IDLE_MS,
       "failed polls must not extend the fifteen minute deadline",
     );
     assert.equal(
-      harness.childCount("profiles-body"),
-      0,
-      "the data from the last good view is removed at expiry",
+      bootstrapRequests[1].headers.Authorization,
+      `Bearer ${LAUNCH}`,
+      "reauthentication reuses the retained capability, not the expired session",
     );
-
-    const closedAt = harness.viewCalls();
-    await harness.clock.advance(5 * 60_000);
     assert.equal(
-      harness.viewCalls(),
-      closedAt,
-      "a closed session must stop polling even though the server kept failing",
+      bootstrapRequests[1].body,
+      "{}",
+      "reauthentication sends the bootstrap body",
     );
-  });
-
-  test("a late valid reply cannot revive an expired session", async () => {
-    const held = deferred<Reply>();
-    const harness = await runLive({
-      reply: (url, call) => {
-        if (url === "/bootstrap") return { status: 200, body: { token: SESSION } };
-        return call === 2 ? { status: 200, body: POPULATED_VIEW } : held.promise;
-      },
-    });
+    assert.equal(
+      bootstrapRequests[1].credentials,
+      "omit",
+      "reauthentication sends no cookie or stored credential",
+    );
+    assert.equal(
+      liveViews(harness).at(-1)?.headers.Authorization,
+      `Bearer ${SESSION2}`,
+      "polling resumes with the replacement session token",
+    );
+    for (const request of harness.requests) {
+      assert.equal(
+        request.url.includes(LAUNCH),
+        false,
+        "the capability never appears in a request URL",
+      );
+      assert.equal(
+        request.body.includes(LAUNCH),
+        false,
+        "the capability never appears in a request body",
+      );
+      if (request.url === "/view") {
+        assert.notEqual(
+          request.headers.Authorization,
+          `Bearer ${LAUNCH}`,
+          "the capability never becomes a session bearer",
+        );
+      }
+    }
+    assert.notEqual(
+      harness.text("notice"),
+      RECONNECT_NOTICE,
+      "an accepted capability after idle expiry does not show the neutral reconnect notice",
+    );
+    assert.equal(
+      harness.text("status-text"),
+      "No data",
+      "an accepted capability keeps the session open while views still fail",
+    );
     assert.ok(
       harness.childCount("profiles-body") > 0,
-      "the first view is applied before the second one is held",
-    );
-    // The next poll is what gets held back: let the 2 second timer fire.
-    await harness.clock.advance(POLL_MS);
-    assert.equal(harness.viewCalls(), 2, "the pending poll is the held reply");
-
-    await harness.clock.advance(SESSION_IDLE_MS + 60_000);
-    assert.equal(
-      harness.text("status-text"),
-      "Session closed",
-      "the session expires while the reply is still outstanding",
-    );
-
-    held.resolve({ status: 200, body: NEWER_VIEW });
-    await harness.settle();
-
-    assert.equal(
-      harness.text("status-text"),
-      "Session closed",
-      "a late reply must not overwrite the closed status",
-    );
-    assert.equal(
-      harness.byId("summary")?.hidden,
-      true,
-      "a late reply must not un-hide the statistics block",
+      "profile data is not wiped while the capability is accepted",
     );
     assert.equal(
       harness.byId("launcher-section")?.hidden,
-      false,
-      "the launcher instructions stay visible",
+      true,
+      "the terminal launcher panel stays hidden while the session is alive",
     );
-    assert.equal(
-      harness.childCount("profiles-body"),
-      0,
-      "a late reply must not put profile data back on the page",
+    const before = harness.viewCalls();
+    await harness.clock.advance(POLL_MS);
+    assert.ok(
+      harness.viewCalls() > before,
+      "polling continues after the automatic reauthentication",
     );
-    assert.equal(
-      harness.viewCalls(),
-      2,
-      "a late reply must not start another poll",
-    );
-    assert.equal(
-      harness.clock.pending(),
-      0,
-      "a late reply must not arm a timer",
-    );
+
+    for (const status of [401, 403]) {
+      let rejectedBootstraps = 0;
+      const rejected = await runLive({
+        reply: (url, call) => {
+          if (url === "/bootstrap") {
+            rejectedBootstraps += 1;
+            return rejectedBootstraps === 1
+              ? { status: 200, body: { token: SESSION } }
+              : { status, body: { error: "server-restarted" } };
+          }
+          return call === 2
+            ? { status: 200, body: POPULATED_VIEW }
+            : { status: 503, body: { error: "unavailable" } };
+        },
+      });
+      await rejected.clock.advance(10 * 60_000);
+      assert.equal(
+        rejected.text("status-text"),
+        "No data",
+        `${status}: a failed view is reported and retried before expiry`,
+      );
+      assert.equal(
+        rejectedBootstraps,
+        1,
+        `${status}: failed views do not trigger reauthentication before the deadline`,
+      );
+
+      await rejected.clock.advance(6 * 60_000);
+      const rejectedBootstrapRequests = rejected.requests.filter(
+        (request) => request.url === "/bootstrap",
+      );
+      assert.equal(
+        rejectedBootstrapRequests.length,
+        2,
+        `${status}: idle expiry tries one automatic reauthentication`,
+      );
+      assert.equal(
+        rejectedBootstrapRequests[1].at,
+        rejected.clock.start + SESSION_IDLE_MS,
+        `${status}: failed polls must not extend the fifteen minute deadline`,
+      );
+      assert.equal(
+        rejectedBootstrapRequests[1].headers.Authorization,
+        `Bearer ${LAUNCH}`,
+        `${status}: the rejected attempt uses the retained capability`,
+      );
+      assert.equal(
+        rejectedBootstrapRequests[1].body,
+        "{}",
+        `${status}: the rejected attempt sends the bootstrap body`,
+      );
+      assert.equal(
+        rejectedBootstrapRequests[1].credentials,
+        "omit",
+        `${status}: the rejected attempt sends no cookie or stored credential`,
+      );
+      assert.equal(
+        rejected.text("notice"),
+        RECONNECT_NOTICE,
+        `${status}: a rejected capability shows the neutral reconnect notice`,
+      );
+      assert.notEqual(
+        rejected.text("status-text"),
+        "Session closed",
+        `${status}: a rejected reauthentication is not shown as a closed session`,
+      );
+      assert.equal(
+        rejected.childCount("profiles-body"),
+        0,
+        `${status}: profile data from the last good view is removed on rejection`,
+      );
+      assert.equal(
+        rejected.childCount("log-body"),
+        0,
+        `${status}: the journal is removed on rejection`,
+      );
+      assert.equal(
+        rejected.byId("launcher-section")?.hidden,
+        false,
+        `${status}: launcher instructions replace the data on rejection`,
+      );
+      assert.equal(
+        rejected.clock.pending(),
+        0,
+        `${status}: a rejected capability leaves nothing armed`,
+      );
+      for (const request of rejected.requests) {
+        assert.equal(
+          request.url.includes(LAUNCH),
+          false,
+          `${status}: the capability never appears in a request URL`,
+        );
+        assert.equal(
+          request.body.includes(LAUNCH),
+          false,
+          `${status}: the capability never appears in a request body`,
+        );
+        if (request.url === "/view") {
+          assert.notEqual(
+            request.headers.Authorization,
+            `Bearer ${LAUNCH}`,
+            `${status}: the capability never becomes a session bearer`,
+          );
+        }
+      }
+      const requestsAtHalt = rejected.requests.length;
+      await rejected.clock.advance(5 * 60_000);
+      assert.equal(
+        rejected.requests.length,
+        requestsAtHalt,
+        `${status}: a halted session stops polling even though the server kept failing`,
+      );
+    }
+  });
+
+  test("a late valid reply cannot revive an expired session", async () => {
+    for (const outcome of ["rejected", "accepted"] as const) {
+      const held = deferred<Reply>();
+      const reauthReply = deferred<Reply>();
+      let bootstraps = 0;
+      let oldViews = 0;
+      const harness = await runLive({
+        reply: (url, _call, request) => {
+          if (url === "/bootstrap") {
+            bootstraps += 1;
+            return bootstraps === 1
+              ? { status: 200, body: { token: SESSION } }
+              : reauthReply.promise;
+          }
+          if (url === "/view") {
+            if (request.headers.Authorization === `Bearer ${SESSION2}`) {
+              return { status: 200, body: NEWER_VIEW };
+            }
+            if (request.headers.Authorization === `Bearer ${SESSION}`) {
+              oldViews += 1;
+              return oldViews === 1
+                ? { status: 200, body: POPULATED_VIEW }
+                : held.promise;
+            }
+          }
+          return { status: 500, body: { error: "unexpected" } };
+        },
+      });
+      assert.ok(
+        harness.childCount("profiles-body") > 0,
+        `${outcome}: the first view is applied before the next poll is held`,
+      );
+      // The next poll is what gets held back: let the 2 second timer fire.
+      await harness.clock.advance(POLL_MS);
+      assert.equal(
+        harness.viewCalls(),
+        2,
+        `${outcome}: the pending poll is the held old-session reply`,
+      );
+
+      await harness.clock.advance(SESSION_IDLE_MS + 60_000);
+      assert.equal(
+        harness.text("status-text"),
+        "Connecting…",
+        `${outcome}: idle expiry enters reauthentication while the old reply is still outstanding`,
+      );
+      const bootstrapRequests = harness.requests.filter(
+        (request) => request.url === "/bootstrap",
+      );
+      assert.equal(
+        bootstrapRequests.length,
+        2,
+        `${outcome}: idle expiry posts one bootstrap for reauthentication`,
+      );
+      assert.equal(
+        bootstrapRequests[1].headers.Authorization,
+        `Bearer ${LAUNCH}`,
+        `${outcome}: reauthentication reuses the retained capability`,
+      );
+      assert.equal(
+        bootstrapRequests[1].body,
+        "{}",
+        `${outcome}: reauthentication sends the bootstrap body`,
+      );
+      assert.equal(
+        harness.clock.pending(),
+        0,
+        `${outcome}: no timer is armed while reauthentication is outstanding`,
+      );
+
+      if (outcome === "rejected") {
+        reauthReply.resolve({ status: 401, body: { error: "server-restarted" } });
+        await harness.settle();
+        assert.equal(
+          harness.text("notice"),
+          RECONNECT_NOTICE,
+          `${outcome}: a rejected capability shows the neutral reconnect notice`,
+        );
+        assert.notEqual(
+          harness.text("status-text"),
+          "Session closed",
+          `${outcome}: a rejected reauthentication is not shown as a closed session`,
+        );
+        assert.equal(
+          harness.byId("launcher-section")?.hidden,
+          false,
+          `${outcome}: the launcher instructions replace the data`,
+        );
+
+        held.resolve({ status: 200, body: NEWER_VIEW });
+        await harness.settle();
+
+        assert.equal(
+          harness.text("status-text"),
+          "Session ended",
+          `${outcome}: a late old-session reply must not overwrite the halted status`,
+        );
+        assert.equal(
+          harness.text("notice"),
+          RECONNECT_NOTICE,
+          `${outcome}: the neutral reconnect notice stays after the late reply`,
+        );
+        assert.equal(
+          harness.byId("summary")?.hidden,
+          true,
+          `${outcome}: a late reply must not un-hide the statistics block`,
+        );
+        assert.equal(
+          harness.byId("launcher-section")?.hidden,
+          false,
+          `${outcome}: the launcher instructions stay visible`,
+        );
+        assert.equal(
+          harness.childCount("profiles-body"),
+          0,
+          `${outcome}: a late reply must not put profile data back on the page`,
+        );
+        assert.equal(
+          harness.viewCalls(),
+          2,
+          `${outcome}: a late reply must not start another view`,
+        );
+        assert.equal(
+          harness.clock.pending(),
+          0,
+          `${outcome}: a late reply must not arm a timer`,
+        );
+        const requestsAtHalt = harness.requests.length;
+        await harness.clock.advance(5 * POLL_MS);
+        assert.equal(
+          harness.requests.length,
+          requestsAtHalt,
+          `${outcome}: the halted shell sends nothing after the late reply`,
+        );
+        continue;
+      }
+
+      reauthReply.resolve({ status: 200, body: { token: SESSION2 } });
+      await harness.settle();
+      assert.ok(
+        harness.text("status-text").startsWith("Connected"),
+        `${outcome}: an accepted capability reconnects with the replacement session`,
+      );
+      assert.equal(
+        harness.text("stat-profiles"),
+        "3",
+        `${outcome}: the new session renders its own newer view`,
+      );
+      assert.equal(
+        harness.viewCalls(),
+        3,
+        `${outcome}: the new session requests one view with the replacement token`,
+      );
+      assert.ok(
+        harness.clock.pending() <= 2,
+        `${outcome}: reauthentication leaves at most one poll timer and one idle deadline`,
+      );
+
+      held.resolve({ status: 200, body: OLDER_VIEW });
+      await harness.settle();
+
+      assert.equal(
+        harness.text("status-text").startsWith("Connected"),
+        true,
+        `${outcome}: a late old-session reply must not replace the new session status`,
+      );
+      assert.equal(
+        harness.text("stat-profiles"),
+        "3",
+        `${outcome}: a late old-session reply must not overwrite the new session data`,
+      );
+      assert.equal(
+        harness.text("stat-active-value"),
+        "#3",
+        `${outcome}: the active profile stays the one from the new session view`,
+      );
+      assert.equal(
+        harness.byId("summary")?.hidden,
+        false,
+        `${outcome}: the summary stays visible after the late reply`,
+      );
+      assert.equal(
+        harness.byId("launcher-section")?.hidden,
+        true,
+        `${outcome}: the launcher instructions stay hidden for the live session`,
+      );
+      assert.ok(
+        harness.childCount("profiles-body") > 0,
+        `${outcome}: the new session profile data stays rendered`,
+      );
+      assert.ok(
+        harness.clock.pending() <= 2,
+        `${outcome}: the late reply leaves no duplicate timer armed`,
+      );
+
+      const viewsBefore = harness.viewCalls();
+      await harness.clock.advance(3 * POLL_MS);
+      assert.equal(
+        harness.viewCalls() - viewsBefore,
+        3,
+        `${outcome}: each poll interval yields exactly one view after the late reply`,
+      );
+      assert.equal(
+        bootstraps,
+        2,
+        `${outcome}: continued polling does not bootstrap again`,
+      );
+      assert.ok(
+        harness.clock.pending() <= 2,
+        `${outcome}: no timer accumulates across continued polls`,
+      );
+    }
   });
 
   test("a stale view reply cannot replace newer data", async () => {
@@ -1290,6 +1874,367 @@ describe("live shell session lifetime", () => {
       harness.text("stat-active-value"),
       "#3",
       "the active profile stays the one from the newer reply",
+    );
+  });
+});
+
+describe("live shell transparent reauthentication", () => {
+  test("401 and 403 from view re-authenticate once with the retained capability and replace the session", async () => {
+    for (const status of [401, 403]) {
+      let bootstraps = 0;
+      let sessionOneViews = 0;
+      const harness = await runLive({
+        reply: (url, _call, request) => {
+          if (url === "/bootstrap") {
+            bootstraps += 1;
+            return {
+              status: 200,
+              body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+            };
+          }
+          if (url === "/view") {
+            if (request.headers.Authorization === `Bearer ${SESSION}`) {
+              sessionOneViews += 1;
+              if (sessionOneViews === 1) {
+                return { status: 200, body: POPULATED_VIEW };
+              }
+              return { status, body: { error: "session-invalid" } };
+            }
+            if (request.headers.Authorization === `Bearer ${SESSION2}`) {
+              return { status: 200, body: POPULATED_VIEW };
+            }
+            return { status: 500, body: { error: "unexpected-token" } };
+          }
+          return { status: 500, body: { error: "unexpected-route" } };
+        },
+      });
+      assert.ok(
+        harness.text("status-text").startsWith("Connected"),
+        `${status}: the first authenticated view connects`,
+      );
+
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+      if (
+        !liveViews(harness).some(
+          (request) => request.headers.Authorization === `Bearer ${SESSION2}`,
+        )
+      ) {
+        await harness.clock.advance(POLL_MS);
+        await harness.settle();
+      }
+
+      const bootstrapRequests = harness.requests.filter(
+        (request) => request.url === "/bootstrap",
+      );
+      assert.equal(
+        bootstrapRequests.length,
+        2,
+        `${status}: exactly one automatic bootstrap follows the unauthorized view`,
+      );
+      assert.equal(
+        bootstrapRequests[1].headers.Authorization,
+        `Bearer ${LAUNCH}`,
+        `${status}: reauthentication reuses the capability kept in memory`,
+      );
+      assert.equal(
+        bootstrapRequests[1].body,
+        "{}",
+        `${status}: reauthentication sends the bootstrap body`,
+      );
+      assert.equal(
+        liveViews(harness).at(-1)?.headers.Authorization,
+        `Bearer ${SESSION2}`,
+        `${status}: polling resumes with the replacement session token`,
+      );
+      assert.ok(
+        harness.text("status-text").startsWith("Connected"),
+        `${status}: the session stays connected`,
+      );
+      assert.equal(
+        harness.text("notice").includes("15 idle minutes"),
+        false,
+        `${status}: no idle-expiry notice is shown`,
+      );
+      assert.notEqual(
+        harness.text("notice"),
+        RECONNECT_NOTICE,
+        `${status}: no neutral reconnect notice is shown`,
+      );
+      assert.equal(
+        harness.byId("launcher-section")?.hidden,
+        true,
+        `${status}: the terminal launcher panel stays hidden`,
+      );
+      assert.ok(
+        harness.childCount("profiles-body") > 0,
+        `${status}: profile data stays rendered`,
+      );
+    }
+  });
+
+  test("transparent reauthentication leaves no duplicate timers", async () => {
+    let bootstraps = 0;
+    let sessionOneViews = 0;
+    const harness = await runLive({
+      reply: (url, _call, request) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        if (url === "/view") {
+          if (request.headers.Authorization === `Bearer ${SESSION}`) {
+            sessionOneViews += 1;
+            if (sessionOneViews === 1) {
+              return { status: 200, body: POPULATED_VIEW };
+            }
+            return { status: 401, body: { error: "session-invalid" } };
+          }
+          if (request.headers.Authorization === `Bearer ${SESSION2}`) {
+            return { status: 200, body: POPULATED_VIEW };
+          }
+        }
+        return { status: 500, body: { error: "unexpected" } };
+      },
+    });
+
+    await harness.clock.advance(POLL_MS);
+    await harness.settle();
+    if (
+      !liveViews(harness).some(
+        (request) => request.headers.Authorization === `Bearer ${SESSION2}`,
+      )
+    ) {
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+    }
+    assert.equal(bootstraps, 2, "one transparent reauthentication occurred");
+    assert.ok(
+      harness.clock.pending() <= 2,
+      "at most one poll timer and one idle deadline remain armed",
+    );
+
+    const before = harness.viewCalls();
+    await harness.clock.advance(3 * POLL_MS);
+    assert.equal(
+      harness.viewCalls() - before,
+      3,
+      "each poll interval yields exactly one view, so no poll timer was duplicated",
+    );
+    assert.equal(bootstraps, 2, "continued polling does not bootstrap again");
+    assert.ok(
+      harness.clock.pending() <= 2,
+      "no timer accumulates across continued polls",
+    );
+  });
+
+  test("reauthentication keeps the capability out of URLs and browser storage", async () => {
+    let bootstraps = 0;
+    let sessionOneViews = 0;
+    const harness = await runLive({
+      reply: (url, _call, request) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return {
+            status: 200,
+            body: { token: bootstraps === 1 ? SESSION : SESSION2 },
+          };
+        }
+        if (url === "/view") {
+          if (request.headers.Authorization === `Bearer ${SESSION}`) {
+            sessionOneViews += 1;
+            if (sessionOneViews === 1) {
+              return { status: 200, body: POPULATED_VIEW };
+            }
+            return { status: 401, body: { error: "session-invalid" } };
+          }
+          if (request.headers.Authorization === `Bearer ${SESSION2}`) {
+            return { status: 200, body: POPULATED_VIEW };
+          }
+        }
+        return { status: 500, body: { error: "unexpected" } };
+      },
+    });
+
+    await harness.clock.advance(POLL_MS);
+    await harness.settle();
+    if (
+      !liveViews(harness).some(
+        (request) => request.headers.Authorization === `Bearer ${SESSION2}`,
+      )
+    ) {
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+    }
+    assert.equal(
+      harness.requests.filter((request) => request.url === "/bootstrap").length,
+      2,
+      "the capability was reused for reauthentication",
+    );
+    for (const request of harness.requests) {
+      assert.equal(
+        request.url.includes(LAUNCH),
+        false,
+        "the capability never appears in a request URL",
+      );
+      assert.equal(
+        request.body.includes(LAUNCH),
+        false,
+        "the capability never appears in a request body",
+      );
+    }
+    assert.equal(
+      harness.location.hash.includes(LAUNCH),
+      false,
+      "the capability is not left in the address bar",
+    );
+    assert.equal(
+      harness.location.search.includes(LAUNCH),
+      false,
+      "the capability is not left in the query string",
+    );
+    for (const url of harness.urlHistory) {
+      assert.equal(
+        url.includes(LAUNCH),
+        false,
+        "history never receives a URL carrying the capability",
+      );
+    }
+    assert.equal(
+      harness.storageWrites.some(
+        (write) => `${write.key}:${write.value}`.includes(LAUNCH),
+      ),
+      false,
+      "the capability is never written to web storage",
+    );
+    assert.equal(
+      harness.storageWrites.length,
+      0,
+      "reauthentication persists nothing to web storage",
+    );
+    assert.equal(
+      harness.cookieWrites.some((cookie) => cookie.includes(LAUNCH)),
+      false,
+      "the capability is never written to a cookie",
+    );
+    assert.equal(
+      harness.cookieWrites.length,
+      0,
+      "reauthentication writes no cookie",
+    );
+  });
+
+  test("401 or 403 from reauthentication shows the neutral reconnect notice and halts", async () => {
+    for (const status of [401, 403]) {
+      let bootstraps = 0;
+      let sessionOneViews = 0;
+      const harness = await runLive({
+        reply: (url, _call, request) => {
+          if (url === "/bootstrap") {
+            bootstraps += 1;
+            return bootstraps === 1
+              ? { status: 200, body: { token: SESSION } }
+              : { status, body: { error: "server-restarted" } };
+          }
+          if (url === "/view") {
+            if (request.headers.Authorization === `Bearer ${SESSION}`) {
+              sessionOneViews += 1;
+              if (sessionOneViews === 1) {
+                return { status: 200, body: POPULATED_VIEW };
+              }
+              return { status: 401, body: { error: "session-invalid" } };
+            }
+          }
+          return { status: 500, body: { error: "unexpected" } };
+        },
+      });
+
+      await harness.clock.advance(POLL_MS);
+      await harness.settle();
+
+      const bootstrapRequests = harness.requests.filter(
+        (request) => request.url === "/bootstrap",
+      );
+      assert.equal(
+        bootstrapRequests.length,
+        2,
+        `${status}: the unauthorized view triggers one automatic bootstrap`,
+      );
+      assert.equal(
+        bootstrapRequests[1].headers.Authorization,
+        `Bearer ${LAUNCH}`,
+        `${status}: reauthentication uses the retained capability`,
+      );
+      assert.equal(
+        harness.text("notice"),
+        RECONNECT_NOTICE,
+        `${status}: a rejected capability after a server restart shows the neutral reconnect notice`,
+      );
+      assert.notEqual(
+        harness.text("status-text"),
+        "Session closed",
+        `${status}: a rejected reauthentication is not shown as a closed session`,
+      );
+      assert.equal(
+        harness.clock.pending(),
+        0,
+        `${status}: a rejected reauthentication leaves no timer armed`,
+      );
+      const after = harness.requests.length;
+      await harness.clock.advance(5 * POLL_MS);
+      assert.equal(
+        harness.requests.length,
+        after,
+        `${status}: a rejected reauthentication does not loop`,
+      );
+    }
+  });
+
+  test("a failed reauthentication does not loop", async () => {
+    let bootstraps = 0;
+    let sessionOneViews = 0;
+    const harness = await runLive({
+      reply: (url, _call, request) => {
+        if (url === "/bootstrap") {
+          bootstraps += 1;
+          return bootstraps === 1
+            ? { status: 200, body: { token: SESSION } }
+            : { status: 503, body: { error: "unavailable" } };
+        }
+        if (url === "/view") {
+          if (request.headers.Authorization === `Bearer ${SESSION}`) {
+            sessionOneViews += 1;
+            if (sessionOneViews === 1) {
+              return { status: 200, body: POPULATED_VIEW };
+            }
+            return { status: 401, body: { error: "session-invalid" } };
+          }
+        }
+        return { status: 500, body: { error: "unexpected" } };
+      },
+    });
+
+    await harness.clock.advance(POLL_MS);
+    await harness.settle();
+    assert.equal(
+      bootstraps,
+      2,
+      "the unauthorized view triggers exactly one reauthentication attempt",
+    );
+    const after = harness.requests.length;
+    await harness.clock.advance(10 * POLL_MS);
+    assert.equal(
+      harness.requests.length,
+      after,
+      "a failed reauthentication sends no further request",
+    );
+    assert.equal(
+      harness.clock.pending(),
+      0,
+      "a failed reauthentication leaves nothing armed",
     );
   });
 });
