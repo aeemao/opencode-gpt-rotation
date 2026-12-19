@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
+import { win32PrivateStorageEnabled } from './flags.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
 import type { FailureCause, FailureSource } from './failure.ts'
 import type { RotationResult } from './policy.ts'
@@ -201,29 +202,54 @@ const NOTIFICATION_SCRIPT: readonly string[] = [
 const NOTIFICATION_TIMEOUT_MS = 3_000
 const NOTIFICATION_MAX_OUTPUT = 1_024
 
-const EXISTING_LOG_FLAGS =
+/**
+ * Combine base open flags with optional protection bits.
+ *
+ * `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` do not exist on win32, so a
+ * straightforward bitwise OR turns the mask into `NaN` and every `open` fails.
+ * Bits are applied only when the platform actually provides them; otherwise the
+ * plain base flags are used.
+ */
+function withOptionalFlags(
+  base: number,
+  optional: readonly unknown[],
+): number {
+  let flags = base
+  for (const constant of optional) {
+    if (
+      typeof constant !== 'number' ||
+      !Number.isFinite(constant) ||
+      constant <= 0
+    ) {
+      return base
+    }
+    flags |= constant
+  }
+  return flags
+}
+
+const EXISTING_LOG_FLAGS = withOptionalFlags(
+  fsConstants.O_WRONLY | fsConstants.O_APPEND,
+  [fsConstants.O_NOFOLLOW, fsConstants.O_NONBLOCK],
+)
+
+const NEW_LOG_FLAGS = withOptionalFlags(
   fsConstants.O_WRONLY |
-  fsConstants.O_APPEND |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    fsConstants.O_APPEND,
+  [fsConstants.O_NOFOLLOW, fsConstants.O_NONBLOCK],
+)
 
-const NEW_LOG_FLAGS =
-  fsConstants.O_WRONLY |
-  fsConstants.O_CREAT |
-  fsConstants.O_EXCL |
-  fsConstants.O_APPEND |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+const DIRECTORY_FLAGS = withOptionalFlags(fsConstants.O_RDONLY, [
+  fsConstants.O_DIRECTORY,
+  fsConstants.O_NOFOLLOW,
+])
 
-const DIRECTORY_FLAGS =
-  fsConstants.O_RDONLY |
-  fsConstants.O_DIRECTORY |
-  fsConstants.O_NOFOLLOW
-
-const BACKUP_FLAGS =
-  fsConstants.O_RDONLY |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+const BACKUP_FLAGS = withOptionalFlags(fsConstants.O_RDONLY, [
+  fsConstants.O_NOFOLLOW,
+  fsConstants.O_NONBLOCK,
+])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -361,7 +387,23 @@ function expectedUid(): number | undefined {
   return undefined
 }
 
+/**
+ * Win32 keeps no POSIX owner uid and reports mode `0o666` for both files and
+ * directories, so the uid and permission-mode comparison cannot hold there.
+ * Private persistence on win32 is reachable only through the opt-in
+ * `OPENAI_OAUTH_WIN32_STORAGE` flag; the POSIX branch is unchanged.
+ */
+function win32PrivateStorage(): boolean {
+  return process.platform === 'win32' && win32PrivateStorageEnabled()
+}
+
 function assertSafeDirectory(stats: Stats): void {
+  if (win32PrivateStorage()) {
+    if (!stats.isDirectory()) {
+      throw new Error('Unsafe log directory')
+    }
+    return
+  }
   const uid = expectedUid()
   if (
     !stats.isDirectory() ||
@@ -374,6 +416,12 @@ function assertSafeDirectory(stats: Stats): void {
 }
 
 function assertSafeFile(stats: Stats): void {
+  if (win32PrivateStorage()) {
+    if (!stats.isFile() || !(stats.nlink >= 1)) {
+      throw new Error('Unsafe log file')
+    }
+    return
+  }
   const uid = expectedUid()
   if (
     !stats.isFile() ||
@@ -410,7 +458,9 @@ async function openLogDirectory(directory: string): Promise<FileHandle> {
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
-    if (created) await handle.chmod(DIRECTORY_MODE)
+    // Win32 cannot fchmod a directory descriptor (EPERM); modes are a POSIX
+    // concept there, so only the flag-gated win32 path skips it.
+    if (created && !win32PrivateStorage()) await handle.chmod(DIRECTORY_MODE)
     assertSafeDirectory(await handle.stat())
     return handle
   } catch (error) {

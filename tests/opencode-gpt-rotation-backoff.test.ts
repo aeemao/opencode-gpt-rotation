@@ -67,18 +67,27 @@ function makePort(ids: readonly string[], initialActive: string) {
   return { port, activated };
 }
 
-/** Run a body with an exact environment, restoring every key afterwards. */
+/** Prefix every flag variable shares. */
+const ENV_PREFIX = "OPENAI_OAUTH_";
+
+/**
+ * Run a body with an exact environment: every ambient `OPENAI_OAUTH_*` value
+ * is cleared before the body's own values are applied, and all of them are
+ * restored afterwards, so a key the caller's shell sets cannot leak in.
+ */
 async function withEnv<T>(
   values: Readonly<Record<string, string | undefined>>,
   fn: () => Promise<T> | T,
 ): Promise<T> {
-  const saved = Object.keys(values).map(
-    (key) => [key, process.env[key]] as const,
-  );
+  const keys = new Set([
+    ...Object.keys(process.env).filter((key) => key.startsWith(ENV_PREFIX)),
+    ...Object.keys(values),
+  ]);
+  const saved = [...keys].map((key) => [key, process.env[key]] as const);
   try {
+    for (const key of keys) delete process.env[key];
     for (const [key, value] of Object.entries(values)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      if (value !== undefined) process.env[key] = value;
     }
     return await fn();
   } finally {

@@ -25,6 +25,7 @@ import {
   type ExhaustionEntry,
   type HistoryEntry,
 } from './dashboard-history.ts'
+import { win32PrivateStorageEnabled } from './flags.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
 
 export type UsageTokens = {
@@ -125,21 +126,46 @@ const SWITCH_KINDS: ReadonlySet<string> = new Set([
   'unknown',
 ])
 
-const DIRECTORY_FLAGS =
-  fsConstants.O_RDONLY |
-  fsConstants.O_DIRECTORY |
-  fsConstants.O_NOFOLLOW
+/**
+ * Combine base open flags with optional protection bits.
+ *
+ * `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` do not exist on win32, so a
+ * straightforward bitwise OR turns the mask into `NaN` and every `open` fails.
+ * Bits are applied only when the platform actually provides them; otherwise the
+ * plain base flags are used.
+ */
+function withOptionalFlags(
+  base: number,
+  optional: readonly unknown[],
+): number {
+  let flags = base
+  for (const constant of optional) {
+    if (
+      typeof constant !== 'number' ||
+      !Number.isFinite(constant) ||
+      constant <= 0
+    ) {
+      return base
+    }
+    flags |= constant
+  }
+  return flags
+}
 
-const READ_FLAGS =
-  fsConstants.O_RDONLY |
-  fsConstants.O_NOFOLLOW |
-  fsConstants.O_NONBLOCK
+const DIRECTORY_FLAGS = withOptionalFlags(fsConstants.O_RDONLY, [
+  fsConstants.O_DIRECTORY,
+  fsConstants.O_NOFOLLOW,
+])
 
-const TEMP_FLAGS =
-  fsConstants.O_WRONLY |
-  fsConstants.O_CREAT |
-  fsConstants.O_EXCL |
-  fsConstants.O_NOFOLLOW
+const READ_FLAGS = withOptionalFlags(fsConstants.O_RDONLY, [
+  fsConstants.O_NOFOLLOW,
+  fsConstants.O_NONBLOCK,
+])
+
+const TEMP_FLAGS = withOptionalFlags(
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+  [fsConstants.O_NOFOLLOW],
+)
 
 const TOP_KEYS = [
   'version',
@@ -526,7 +552,23 @@ function expectedUid(): number | undefined {
   return undefined
 }
 
+/**
+ * Win32 keeps no POSIX owner uid and reports mode `0o666` for both files and
+ * directories, so the uid and permission-mode comparison cannot hold there.
+ * Private persistence on win32 is reachable only through the opt-in
+ * `OPENAI_OAUTH_WIN32_STORAGE` flag; the POSIX branch is unchanged.
+ */
+function win32PrivateStorage(): boolean {
+  return process.platform === 'win32' && win32PrivateStorageEnabled()
+}
+
 function assertSafeDirectory(stats: Stats): void {
+  if (win32PrivateStorage()) {
+    if (!stats.isDirectory()) {
+      throw new UnsafeStateError('Unsafe usage directory')
+    }
+    return
+  }
   const uid = expectedUid()
   if (
     !stats.isDirectory() ||
@@ -539,6 +581,12 @@ function assertSafeDirectory(stats: Stats): void {
 }
 
 function assertSafeFile(stats: Stats): void {
+  if (win32PrivateStorage()) {
+    if (!stats.isFile() || !(stats.nlink >= 1)) {
+      throw new UnsafeStateError('Unsafe usage file')
+    }
+    return
+  }
   const uid = expectedUid()
   if (
     !stats.isFile() ||
@@ -592,7 +640,9 @@ async function ensureDirectory(directory: string): Promise<void> {
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
-    if (created) await handle.chmod(DIRECTORY_MODE)
+    // Win32 cannot fchmod a directory descriptor (EPERM); modes are a POSIX
+    // concept there, so only the flag-gated win32 path skips it.
+    if (created && !win32PrivateStorage()) await handle.chmod(DIRECTORY_MODE)
     assertSafeDirectory(await handle.stat())
   } catch (error) {
     if (error instanceof UnsafeStateError) throw error

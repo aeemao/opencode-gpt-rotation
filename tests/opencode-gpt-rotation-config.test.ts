@@ -19,15 +19,21 @@ import {
 // never touched and no cache entry survives between tests (a new root means a
 // new path).
 
-/** Every environment variable the flags under test read. */
-const FLAG_KEYS = [
-  "OPENAI_OAUTH_PATCHES",
-  "OPENAI_OAUTH_CODEX_POOL",
-  "OPENAI_OAUTH_CODEX_POOL_IDS",
-  "OPENAI_OAUTH_BACKOFF",
-  "OPENAI_OAUTH_ROTATION_EXCLUSION_MS",
-  "OPENAI_OAUTH_WIN32_STORAGE",
-] as const;
+/** Prefix every flag variable shares. */
+const ENV_PREFIX = "OPENAI_OAUTH_";
+
+/**
+ * Snapshot and clear every ambient `OPENAI_OAUTH_*` value. The user
+ * environment sets several of them, so a fixed list of keys would let the rest
+ * leak into the test.
+ */
+function clearFlagEnv(): Array<readonly [string, string | undefined]> {
+  const saved = Object.keys(process.env)
+    .filter((key) => key.startsWith(ENV_PREFIX))
+    .map((key) => [key, process.env[key]] as const);
+  for (const [key] of saved) delete process.env[key];
+  return saved;
+}
 
 /** Environment variable `dataDirectory()` uses on this platform. */
 function platformRootKey(): string {
@@ -47,18 +53,17 @@ function rotationDirectory(root: string): string {
 const ROOT_KEY = platformRootKey();
 
 /**
- * Run one body against a private config file (or none) with every flag
- * variable cleared, restoring the environment afterwards.
+ * Run one body against a private config file (or none) with every
+ * `OPENAI_OAUTH_*` variable cleared, restoring the environment afterwards.
  */
 async function withConfigFile(
   contents: string | Buffer | undefined,
   fn: () => void | Promise<void>,
 ): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "rotation-flags-"));
-  const keys = [...FLAG_KEYS, ROOT_KEY];
-  const saved = keys.map((key) => [key, process.env[key]] as const);
+  const savedEnv = clearFlagEnv();
+  const savedRoot = process.env[ROOT_KEY];
   try {
-    for (const key of FLAG_KEYS) delete process.env[key];
     process.env[ROOT_KEY] = root;
     if (contents !== undefined) {
       const directory = rotationDirectory(root);
@@ -67,10 +72,12 @@ async function withConfigFile(
     }
     await fn();
   } finally {
-    for (const [key, value] of saved) {
+    for (const [key, value] of savedEnv) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    if (savedRoot === undefined) delete process.env[ROOT_KEY];
+    else process.env[ROOT_KEY] = savedRoot;
     rmSync(root, { recursive: true, force: true });
   }
 }
