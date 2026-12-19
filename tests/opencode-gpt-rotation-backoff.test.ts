@@ -2,10 +2,12 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  CHAIN_TTL_MS,
+  BACKOFF_CAP_MS,
   EXCLUSION_MS,
-  SNAPSHOT_TTL_MS,
-  SWITCH_COOLDOWN_MS,
+  exclusionWindow,
+  liveBlocked,
+  resetChain,
+  rotate,
   rotateDetailed,
 } from "../plugins/opencode-gpt-rotation/policy.ts";
 import type {
@@ -13,11 +15,7 @@ import type {
   Gate,
   Port,
 } from "../plugins/opencode-gpt-rotation/policy.ts";
-
-// Adapted from the filtered expiry regression. This build keeps the upstream
-// fixed exclusion window: the master switch alone changes nothing, an earlier
-// expiry is never extended, the backoff and long-exclusion overrides stay
-// inert, and a rejected rotation leaves the gate untouched.
+import { rotationExclusionBaseMS } from "../plugins/opencode-gpt-rotation/flags.ts";
 
 // Minimal fixtures, copied locally so this file never loads the large policy
 // suite (or the plugin SDK it stubs).
@@ -28,23 +26,19 @@ function makeGate(): Gate {
     epoch: 0,
     cooldownUntil: 0,
     excludedUntil: new Map(),
+    blockedUntil: new Map(),
+    failureCounts: new Map(),
   };
 }
 
-function failureAt(t: number): Failure {
+function failureAt(t: number, overrides: Partial<Failure> = {}): Failure {
   return {
     providerID: "openai",
     type: "provider.chatgpt-limit",
     observedCredentialID: "a",
     observedEpoch: 0,
     observedAt: t,
-  };
-}
-
-function failureOn(credentialID: string, t: number): Failure {
-  return {
-    ...failureAt(t),
-    observedCredentialID: credentialID,
+    ...overrides,
   };
 }
 
@@ -73,18 +67,27 @@ function makePort(ids: readonly string[], initialActive: string) {
   return { port, activated };
 }
 
-/** Run a body with an exact environment, restoring every key afterwards. */
+/** Prefix every flag variable shares. */
+const ENV_PREFIX = "OPENAI_OAUTH_";
+
+/**
+ * Run a body with an exact environment: every ambient `OPENAI_OAUTH_*` value
+ * is cleared before the body's own values are applied, and all of them are
+ * restored afterwards, so a key the caller's shell sets cannot leak in.
+ */
 async function withEnv<T>(
   values: Readonly<Record<string, string | undefined>>,
   fn: () => Promise<T> | T,
 ): Promise<T> {
-  const saved = Object.keys(values).map(
-    (key) => [key, process.env[key]] as const,
-  );
+  const keys = new Set([
+    ...Object.keys(process.env).filter((key) => key.startsWith(ENV_PREFIX)),
+    ...Object.keys(values),
+  ]);
+  const saved = [...keys].map((key) => [key, process.env[key]] as const);
   try {
+    for (const key of keys) delete process.env[key];
     for (const [key, value] of Object.entries(values)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      if (value !== undefined) process.env[key] = value;
     }
     return await fn();
   } finally {
@@ -95,33 +98,44 @@ async function withEnv<T>(
   }
 }
 
-/** Every observable gate field a rejected rotation must leave untouched. */
-function snapshot(gate: Gate) {
-  return {
-    busy: gate.busy,
-    epoch: gate.epoch,
-    cooldownUntil: gate.cooldownUntil,
-    excluded: [...gate.excludedUntil.entries()].sort(([left], [right]) =>
-      left < right ? -1 : left > right ? 1 : 0,
-    ),
-    lastActivatedID: gate.lastActivatedID,
-    chainExpiresAt: gate.chainExpiresAt,
-  };
+/**
+ * The backoff jitter documented on `exclusionWindow`: at most 15% of the
+ * window, so every expected value below is derived from it.
+ */
+const JITTER_RATIO = 0.15;
+
+/** Largest jitter a window of `size` ms can carry. */
+function jitterBound(size: number): number {
+  return Math.floor(size * JITTER_RATIO);
 }
 
-/** Only the master switch on: no backoff, no long-exclusion override. */
-const MASTER_ONLY = {
+// `OPENAI_OAUTH_BACKOFF` defaults to on, so it must be `'0'` to be off. Every
+// block lists all env keys the test depends on, so an ambient value from the
+// caller's shell cannot leak in.
+const PATCHES_OFF = {
+  OPENAI_OAUTH_PATCHES: "0",
+  OPENAI_OAUTH_BACKOFF: "0",
+  OPENAI_OAUTH_WIN32_STORAGE: "0",
+} as const;
+const PATCHES_ON = {
   OPENAI_OAUTH_PATCHES: "1",
-  OPENAI_OAUTH_BACKOFF: undefined,
+  OPENAI_OAUTH_BACKOFF: "0",
+  OPENAI_OAUTH_WIN32_STORAGE: "0",
+  OPENAI_OAUTH_ROTATION_EXCLUSION_MS: undefined,
+} as const;
+const BACKOFF_ON = {
+  OPENAI_OAUTH_PATCHES: "1",
+  OPENAI_OAUTH_BACKOFF: "1",
+  OPENAI_OAUTH_WIN32_STORAGE: "0",
   OPENAI_OAUTH_ROTATION_EXCLUSION_MS: undefined,
 } as const;
 
-describe("exclusion window under the master switch", () => {
-  test("keeps the fixed 30 minute window with only the master switch on", async () => {
-    await withEnv(MASTER_ONLY, async () => {
+describe("exclusion window backoff", () => {
+  test("writes the base window first and never extends an earlier expiry", async () => {
+    await withEnv(PATCHES_ON, async () => {
       const t = 10_000;
-      // The committed base is the fixed 30 minutes, not a configurable window.
-      assert.equal(EXCLUSION_MS, 30 * 60 * 1000);
+      // Derive the expectation from the configured base, not a copy of it.
+      const base = rotationExclusionBaseMS();
       const gate = makeGate();
       const { port, activated } = makePort(["a", "b", "c"], "a");
       assert.deepEqual(
@@ -129,16 +143,9 @@ describe("exclusion window under the master switch", () => {
         { outcome: "activated", from: 1, to: 2, verified: 2 },
       );
       assert.deepEqual(activated, ["b"]);
-      assert.equal(gate.excludedUntil.get("a"), t + EXCLUSION_MS);
-      assert.equal(gate.cooldownUntil, t + SWITCH_COOLDOWN_MS);
-    });
-  });
+      assert.equal(gate.excludedUntil.get("a"), t + base);
 
-  test("never extends an earlier expiry and pulls a later one back", async () => {
-    await withEnv(MASTER_ONLY, async () => {
-      const t = 10_000;
-
-      // An earlier open window survives a repeated failure untouched.
+      // A second commit for the same id keeps the earliest expiry.
       const second = makeGate();
       const earliest = t + 1_000;
       second.excludedUntil.set("a", earliest);
@@ -150,187 +157,132 @@ describe("exclusion window under the master switch", () => {
       assert.deepEqual(again.activated, ["b"]);
       assert.equal(second.excludedUntil.get("a"), earliest);
 
-      // A later open window is pulled back to the fresh fixed base window.
-      const third = makeGate();
-      third.excludedUntil.set("a", t + 10 * EXCLUSION_MS);
-      const latest = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), latest.port, third, () => t),
-        { outcome: "activated", from: 1, to: 2, verified: 2 },
+      // The override is wired: a zero base excludes nothing at all.
+      await withEnv(
+        { ...PATCHES_ON, OPENAI_OAUTH_ROTATION_EXCLUSION_MS: "0" },
+        async () => {
+          const zero = makeGate();
+          const zeroPort = makePort(["a", "b", "c"], "a");
+          assert.deepEqual(
+            await rotateDetailed(failureAt(t), zeroPort.port, zero, () => t),
+            { outcome: "activated", from: 1, to: 2, verified: 2 },
+          );
+          const committed = zero.excludedUntil.get("a");
+          assert.equal(committed === undefined || committed <= t, true);
+        },
       );
-      assert.deepEqual(latest.activated, ["b"]);
-      assert.equal(third.excludedUntil.get("a"), t + EXCLUSION_MS);
-
-      // An already closed window is pruned and replaced by the fresh one.
-      const fourth = makeGate();
-      fourth.excludedUntil.set("a", t - 1);
-      const expired = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), expired.port, fourth, () => t),
-        { outcome: "activated", from: 1, to: 2, verified: 2 },
-      );
-      assert.equal(fourth.excludedUntil.get("a"), t + EXCLUSION_MS);
     });
   });
 
-  test("keeps the window inert to the backoff and exclusion overrides", async () => {
-    const t = 10_000;
-    const overrides = [
-      {
-        OPENAI_OAUTH_PATCHES: "1",
-        OPENAI_OAUTH_BACKOFF: "1",
-        OPENAI_OAUTH_ROTATION_EXCLUSION_MS: undefined,
-      },
-      {
-        OPENAI_OAUTH_PATCHES: "1",
-        OPENAI_OAUTH_BACKOFF: "0",
-        OPENAI_OAUTH_ROTATION_EXCLUSION_MS: "0",
-      },
-      {
-        OPENAI_OAUTH_PATCHES: "0",
-        OPENAI_OAUTH_BACKOFF: "1",
-        OPENAI_OAUTH_ROTATION_EXCLUSION_MS: "0",
-      },
-      {
-        OPENAI_OAUTH_PATCHES: undefined,
-        OPENAI_OAUTH_BACKOFF: "1",
-        OPENAI_OAUTH_ROTATION_EXCLUSION_MS: "1",
-      },
-    ] as const;
+  test("doubles the window per failure and caps it at the backoff ceiling", async () => {
+    await withEnv(BACKOFF_ON, () => {
+      const gate = makeGate();
+      const first = exclusionWindow(gate, "a", EXCLUSION_MS);
+      const second = exclusionWindow(gate, "a", EXCLUSION_MS);
+      const third = exclusionWindow(gate, "a", EXCLUSION_MS);
+      const fourth = exclusionWindow(gate, "a", EXCLUSION_MS);
 
-    for (const values of overrides) {
-      await withEnv(values, async () => {
-        const gate = makeGate();
-        const { port, activated } = makePort(["a", "b", "c"], "a");
-        assert.deepEqual(
-          await rotateDetailed(failureAt(t), port, gate, () => t),
-          { outcome: "activated", from: 1, to: 2, verified: 2 },
-        );
-        assert.deepEqual(activated, ["b"]);
-        // No multiplier, no jitter and no configured window: the base stays.
-        assert.equal(gate.excludedUntil.get("a"), t + EXCLUSION_MS);
-      });
-    }
+      const windows = [
+        [first, EXCLUSION_MS],
+        [second, 2 * EXCLUSION_MS],
+        [third, 4 * EXCLUSION_MS],
+        [fourth, 4 * EXCLUSION_MS],
+      ] as const;
+      for (const [value, window] of windows) {
+        assert.ok(value >= window && value <= window + jitterBound(window));
+      }
+      assert.equal(gate.failureCounts?.get("a"), 4);
+
+      // The production base never reaches the ceiling on its own: the cap is
+      // proven with a larger base, where the uncapped 4x would overshoot.
+      assert.equal(4 * EXCLUSION_MS < BACKOFF_CAP_MS, true);
+      const bigBase = BACKOFF_CAP_MS / 3;
+      assert.equal(4 * bigBase > BACKOFF_CAP_MS, true);
+      exclusionWindow(gate, "cap", bigBase);
+      exclusionWindow(gate, "cap", bigBase);
+      // Third failure doubles to 4x, which overshoots the ceiling, so both this
+      // window and the next one must be clamped to BACKOFF_CAP_MS.
+      const atCap = exclusionWindow(gate, "cap", bigBase);
+      const beyond = exclusionWindow(gate, "cap", bigBase);
+      const capBound = jitterBound(BACKOFF_CAP_MS);
+      for (const value of [atCap, beyond]) {
+        assert.ok(value >= BACKOFF_CAP_MS && value <= BACKOFF_CAP_MS + capBound);
+      }
+    });
   });
 
-  test("leaves the gate unchanged when the rotation is rejected", async () => {
-    await withEnv(MASTER_ONLY, async () => {
+  test("keeps the jitter deterministic and within 15% of the window", async () => {
+    await withEnv(BACKOFF_ON, async () => {
+      const left = exclusionWindow(makeGate(), "a", EXCLUSION_MS);
+      const right = exclusionWindow(makeGate(), "a", EXCLUSION_MS);
+      assert.equal(left, right);
+      assert.equal(left - EXCLUSION_MS <= jitterBound(EXCLUSION_MS), true);
+      assert.equal(left - EXCLUSION_MS >= 0, true);
+
+      // A commit through the rotation path uses the same computation.
       const t = 10_000;
-
-      // An active cooldown rejects the rotation before any commit.
-      const cooling = makeGate();
-      cooling.cooldownUntil = t + SWITCH_COOLDOWN_MS;
-      const coolingBefore = snapshot(cooling);
-      const coolingPort = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), coolingPort.port, cooling, () => t),
-        { outcome: "cooldown" },
-      );
-      assert.deepEqual(snapshot(cooling), coolingBefore);
-      assert.deepEqual(coolingPort.activated, []);
-
-      // An expired failure snapshot is rejected without recording anything.
-      const stale = makeGate();
-      const staleBefore = snapshot(stale);
-      const stalePort = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(
-          failureAt(t - SNAPSHOT_TTL_MS - 1),
-          stalePort.port,
-          stale,
-          () => t,
-        ),
-        { outcome: "stale" },
-      );
-      assert.deepEqual(snapshot(stale), staleBefore);
-      assert.deepEqual(stalePort.activated, []);
-
-      // With every successor excluded the rotation has no candidate, and the
-      // open windows are preserved for the next attempt.
-      const blocked = makeGate();
-      blocked.excludedUntil.set("b", t + 1_000);
-      blocked.excludedUntil.set("c", t + 1_000);
-      const blockedBefore = snapshot(blocked);
-      const blockedPort = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), blockedPort.port, blocked, () => t),
-        { outcome: "unavailable", from: 1 },
-      );
-      assert.deepEqual(snapshot(blocked), blockedBefore);
-      assert.deepEqual(blockedPort.activated, []);
+      const base = rotationExclusionBaseMS();
+      const gate = makeGate();
+      const { port } = makePort(["a", "b", "c"], "a");
+      await rotateDetailed(failureAt(t), port, gate, () => t);
+      const expiry = gate.excludedUntil.get("a");
+      assert.ok(expiry !== undefined);
+      assert.equal(expiry >= t + base, true);
+      assert.equal(expiry <= t + base + jitterBound(base), true);
     });
   });
 
-  test("keeps a live chain's earlier expiries and gives each newly failed profile its own fixed window", async () => {
-    await withEnv(MASTER_ONLY, async () => {
-      const t = 10_000;
-
-      // A live consecutive chain reported from the observed credential: the
-      // walk skips both open windows. The short chain deadline no longer caps
-      // any expiry, so both earlier windows survive untouched, and the freshly
-      // activated successor is not recorded as failed.
-      const chained = makeGate();
-      chained.chainExpiresAt = t + CHAIN_TTL_MS;
-      chained.lastActivatedID = "a";
-      const earlierA = t + 1_000;
-      const earlierB = t + 2_000;
-      chained.excludedUntil.set("a", earlierA);
-      chained.excludedUntil.set("b", earlierB);
-      const chainPort = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), chainPort.port, chained, () => t),
-        { outcome: "activated", from: 1, to: 3, verified: 3 },
-      );
-      assert.deepEqual(chainPort.activated, ["c"]);
-      assert.deepEqual(
-        [...chained.excludedUntil.entries()],
-        [
-          ["a", earlierA],
-          ["b", earlierB],
-        ],
-      );
-      assert.equal(chained.excludedUntil.size, 2);
-      assert.equal(chained.excludedUntil.get("c"), undefined);
-      assert.equal(chained.chainExpiresAt, t + CHAIN_TTL_MS);
-
-      // A profile that newly fails inside a live chain gets the whole fixed 30
-      // minute window from its own failure instant, not the short chain
-      // deadline; the earlier windows are still neither extended nor shortened.
-      const fresh = makeGate();
-      fresh.chainExpiresAt = t + CHAIN_TTL_MS;
-      fresh.lastActivatedID = "c";
-      fresh.excludedUntil.set("a", earlierA);
-      fresh.excludedUntil.set("b", earlierB);
-      const freshPort = makePort(["a", "b", "c", "d"], "c");
-      assert.deepEqual(
-        await rotateDetailed(failureOn("c", t), freshPort.port, fresh, () => t),
-        { outcome: "activated", from: 3, to: 4, verified: 4 },
-      );
-      assert.deepEqual(freshPort.activated, ["d"]);
-      assert.deepEqual(
-        [...fresh.excludedUntil.entries()],
-        [
-          ["a", earlierA],
-          ["b", earlierB],
-          ["c", t + EXCLUSION_MS],
-        ],
-      );
-      assert.equal(fresh.excludedUntil.size, 3);
-      assert.equal(fresh.chainExpiresAt, t + CHAIN_TTL_MS);
-
-      // Without chain metadata only the observed credential is recorded, with
-      // the same fixed 30 minute window.
-      const ordinary = makeGate();
-      const ordinaryPort = makePort(["a", "b", "c"], "a");
-      assert.deepEqual(
-        await rotateDetailed(failureAt(t), ordinaryPort.port, ordinary, () => t),
-        { outcome: "activated", from: 1, to: 2, verified: 2 },
-      );
-      assert.deepEqual(ordinaryPort.activated, ["b"]);
-      assert.deepEqual(
-        [...ordinary.excludedUntil.entries()],
-        [["a", t + EXCLUSION_MS]],
-      );
+  test("keeps the plain base window while the backoff patch is off", async () => {
+    await withEnv(PATCHES_ON, () => {
+      const gate = makeGate();
+      assert.equal(exclusionWindow(gate, "a", EXCLUSION_MS), EXCLUSION_MS);
+      assert.equal(exclusionWindow(gate, "a", EXCLUSION_MS), EXCLUSION_MS);
+      assert.equal(gate.failureCounts?.size, 0);
     });
+    await withEnv(
+      { ...PATCHES_OFF, OPENAI_OAUTH_BACKOFF: "1" },
+      () => {
+        assert.equal(exclusionWindow(makeGate(), "a", EXCLUSION_MS), EXCLUSION_MS);
+      },
+    );
+  });
+});
+
+describe("hard blocks", () => {
+  test("reports a blocked id before expiry and prunes it afterwards", () => {
+    const gate = makeGate();
+    gate.blockedUntil = new Map([
+      ["a", 1_000],
+      ["b", 500],
+    ]);
+    assert.deepEqual([...liveBlocked(gate, 500)], ["a"]);
+    assert.equal(gate.blockedUntil.has("b"), false);
+    assert.equal(gate.blockedUntil.has("a"), true);
+
+    assert.equal(liveBlocked(gate, 1_000).size, 0);
+    assert.equal(gate.blockedUntil.size, 0);
+  });
+
+  test("skips a blocked credential while choosing a successor", async () => {
+    await withEnv(PATCHES_ON, async () => {
+      const t = 10_000;
+      const gate = makeGate();
+      gate.blockedUntil = new Map([["b", t + 60_000]]);
+      const { port, activated } = makePort(["a", "b", "c"], "a");
+      assert.equal(await rotate(failureAt(t), port, gate, () => t), "activated");
+      assert.deepEqual(activated, ["c"]);
+      assert.equal(gate.blockedUntil.get("b"), t + 60_000);
+    });
+  });
+
+  test("keeps the exclusions, the blocks and the counters across a chain reset", () => {
+    const gate = makeGate();
+    gate.excludedUntil.set("a", 1_000);
+    gate.blockedUntil = new Map([["a", 2_000]]);
+    gate.failureCounts = new Map([["a", 3]]);
+    resetChain(gate);
+    assert.equal(gate.excludedUntil.get("a"), 1_000);
+    assert.equal(gate.blockedUntil.get("a"), 2_000);
+    assert.equal(gate.failureCounts.get("a"), 3);
   });
 });

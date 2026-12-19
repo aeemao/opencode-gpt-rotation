@@ -36,6 +36,13 @@
 
 import { isRotationCause } from './failure.ts'
 import type { RotationCause } from './failure.ts'
+import {
+  authGuardEnabled,
+  backoffEnabled,
+  codexPoolEnabled,
+  fallbackRotationEnabled,
+  rotationExclusionBaseMS,
+} from './flags.ts'
 
 export type Profile = Readonly<{
   type: 'credential'
@@ -94,6 +101,10 @@ export type Gate = {
   epoch: number
   cooldownUntil: number
   excludedUntil: Map<string, number>
+  /** Hard-blocked credential ids mapped to the end of their block window. */
+  blockedUntil?: Map<string, number>
+  /** Consecutive quota-failure counters per credential id, for the backoff. */
+  failureCounts?: Map<string, number>
   lastActivatedID?: string
   /** End of the current consecutive failover chain's failure history. */
   chainExpiresAt?: number
@@ -194,8 +205,20 @@ export const EXCLUSION_MS = 1_800_000
  */
 export const CHAIN_TTL_MS = SNAPSHOT_TTL_MS
 
+/** Upper bound of one backed-off exclusion window. */
+export const BACKOFF_CAP_MS = 24 * 60 * 60 * 1000
+
 /** Provider whose usage-limit failures are eligible for rotation. */
 const OPENAI_PROVIDER = 'openai'
+
+/**
+ * Logical profile that stands for every host credential owned by the Codex
+ * plugin pool: those rows rotate as one profile, never as separate candidates.
+ */
+export const CODEX_POOL_ID = 'codex-pool'
+
+/** The generic rate limit OpenCode reports for a pool-wide `429`. */
+const POOL_RATE_LIMIT_TYPE = 'provider.rate-limit'
 
 /** The only failure types that justify a switch. */
 const QUOTA_TYPES: ReadonlySet<string> = new Set([
@@ -261,6 +284,24 @@ export function isExplicitQuota(failure: Failure): boolean {
   return QUOTA_TYPES.has(text(failure.type))
 }
 
+/**
+ * True only for a generic rate limit observed on the synthetic pool profile
+ * while the pool patch is on.
+ *
+ * The Codex plugin answers a pool-wide `all_accounts_rate_limited` with a plain
+ * `429`, which OpenCode maps to `provider.rate-limit` instead of a ChatGPT
+ * limit. Anywhere else — another profile, another type, pool patch off — a
+ * generic rate limit never justifies a switch.
+ */
+export function poolRateLimitEligible(
+  type: string,
+  observedCredentialID: string,
+): boolean {
+  if (text(type) !== POOL_RATE_LIMIT_TYPE) return false
+  if (text(observedCredentialID) !== CODEX_POOL_ID) return false
+  return codexPoolEnabled()
+}
+
 type CauseKind = 'quota' | 'account'
 
 function causeKind(cause: RotationCause): CauseKind {
@@ -269,8 +310,25 @@ function causeKind(cause: RotationCause): CauseKind {
     : 'account'
 }
 
+/**
+ * Flag-gated fallback confirmation: the observed credential is known and the
+ * type is not one the account-specific branches own.
+ *
+ * Semantics: the account was rejected; the same request may succeed on another
+ * profile. Off unless `OPENAI_OAUTH_FALLBACK_ROTATION` and the master switch
+ * are set, so the flag-off path is unchanged.
+ */
+function fallbackConfirmable(
+  failureValue: Record<string, unknown>,
+  type: string,
+): boolean {
+  if (!fallbackRotationEnabled()) return false
+  if (type === 'provider.auth') return false
+  return text(failureValue.observedCredentialID).length > 0
+}
+
 /** Exact failure type and provider agreement for a confirmed cause. */
-function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
+export function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
   if (!isRecord(value)) return undefined
   const failureValue = value.failure
   if (!isRecord(failureValue)) return undefined
@@ -283,7 +341,18 @@ function validateConfirmed(value: unknown): ConfirmedFailure | undefined {
 
   switch (causeText) {
     case 'quota':
-      if (type !== 'provider.chatgpt-limit') return undefined
+      if (type !== 'provider.chatgpt-limit') {
+        // A pool-wide `all_accounts_rate_limited` arrives as a plain
+        // `provider.rate-limit`, which qualifies only with the pool profile on.
+        if (type !== POOL_RATE_LIMIT_TYPE) {
+          if (!fallbackConfirmable(failureValue, type)) return undefined
+          break
+        }
+        if (!codexPoolEnabled()) {
+          if (!fallbackConfirmable(failureValue, type)) return undefined
+          break
+        }
+      }
       break
     case 'workspace-quota':
       if (type !== 'provider.chatgpt-workspace-limit') return undefined
@@ -604,6 +673,72 @@ function liveExclusions(gate: Gate, at: number): Map<string, number> {
 }
 
 /**
+ * Snapshot the hard-blocked credential ids still inside their block window,
+ * dropping entries that have already expired.
+ */
+export function liveBlocked(gate: Gate, at: number): ReadonlySet<string> {
+  const blocked = new Set<string>()
+  const until = gate.blockedUntil
+  if (until === undefined) return blocked
+  for (const [id, expiry] of until) {
+    if (!isFiniteNumber(expiry) || expiry <= at) {
+      until.delete(id)
+      continue
+    }
+    blocked.add(id)
+  }
+  return blocked
+}
+
+/** FNV-1a 32-bit hash of a text, used only for stable backoff jitter. */
+function hashText(text: string): number {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash >>> 0
+}
+
+/**
+ * Deterministic 0..15% of `window`, derived from the credential id and the
+ * failure count so the same failure always waits the same time.
+ */
+function backoffJitter(
+  observedID: string,
+  count: number,
+  window: number,
+): number {
+  const spread = Math.floor(window * 0.15)
+  if (spread <= 0) return 0
+  return hashText(`${observedID}:${count}`) % (spread + 1)
+}
+
+/**
+ * One exclusion window for the observed credential: the plain `base` while the
+ * backoff patch is off, otherwise the base doubled per consecutive failure
+ * (1x, 2x, 4x at most), capped at {@link BACKOFF_CAP_MS} and widened by a
+ * deterministic jitter of at most 15%. The counter is only advanced on this
+ * path, so a rejected rotation still leaves the gate unchanged.
+ */
+export function exclusionWindow(
+  gate: Gate,
+  observedID: string,
+  base: number,
+): number {
+  if (!backoffEnabled()) return base
+  if (gate.failureCounts === undefined) {
+    gate.failureCounts = new Map<string, number>()
+  }
+  const counts = gate.failureCounts
+  const count = (counts.get(observedID) ?? 0) + 1
+  counts.set(observedID, count)
+  const factor = Math.min(2 ** (count - 1), 4)
+  const window = Math.min(base * factor, BACKOFF_CAP_MS)
+  return window + backoffJitter(observedID, count, window)
+}
+
+/**
  * True while recorded exclusions belong to the same consecutive chain.
  * Gates without chain metadata keep the legacy exclusion semantics.
  */
@@ -622,7 +757,9 @@ function chainHistoryLive(
  * Forget the current consecutive chain's traversal so the next quota failure
  * starts a fresh round. Only the successfully verified profile's own fixed
  * exclusion is cleared; every other unexpired exclusion stays in force.
- * Cooldown, epoch and the last activated id stay intact.
+ * Cooldown, epoch and the last activated id stay intact, and so do the hard
+ * blocks in `blockedUntil` and the consecutive failure counters in
+ * `failureCounts`: neither belongs to one chain.
  */
 export function resetChain(gate: Gate): void {
   if (gate.lastActivatedID !== undefined) {
@@ -1058,6 +1195,9 @@ async function rotateCore(
       const excluded = new Set<string>()
       for (const id of liveExclusions(gate, at).keys()) excluded.add(id)
       excluded.add(observedID)
+      // Hard-blocked credentials stay out of selection on every path, whether
+      // or not a chain is live.
+      for (const id of liveBlocked(gate, at)) excluded.add(id)
       const trail = stable
         ? readObservedTrail(gate, observedID, at)
         : undefined
@@ -1183,13 +1323,17 @@ async function rotateCore(
     // no earlier return can have left a stale exclusion or reserved cooldown.
     const chainUntil = activationAt + CHAIN_TTL_MS
     // Never clear unexpired exclusions when a new chain or traversal starts;
-    // only windows that already closed are pruned.
+    // only windows that already closed are pruned. With the patches off the
+    // window is exactly `EXCLUSION_MS`; with them on it follows
+    // `rotationExclusionBaseMS()` plus the optional backoff multiplier.
     pruneExclusions(gate, activationAt)
+    // An open window is never extended: the earliest expiry of the same
+    // credential wins, so a repeated failure cannot postpone its return.
+    const expiry =
+      activationAt +
+      exclusionWindow(gate, observedID, rotationExclusionBaseMS())
     const existing = gate.excludedUntil.get(observedID)
-    gate.excludedUntil.set(
-      observedID,
-      Math.min(existing ?? Infinity, activationAt + EXCLUSION_MS),
-    )
+    gate.excludedUntil.set(observedID, Math.min(existing ?? Infinity, expiry))
     gate.cooldownUntil = activationAt + SWITCH_COOLDOWN_MS
     gate.chainExpiresAt = chainUntil
     gate.lastActivatedID = undefined

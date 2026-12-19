@@ -13,7 +13,7 @@
  * assistant.
  */
 import { createHash } from 'node:crypto'
-import { patchesEnabled } from './flags.ts'
+import { recoveryTimeoutMS } from './flags.ts'
 import { DEFAULT_LANGUAGE, languageOrDefault } from './preferences.ts'
 import type { Language, Localized } from './preferences.ts'
 
@@ -40,42 +40,19 @@ export function isRecoveryText(value: unknown): boolean {
   return value === RECOVERY_TEXT || value === RECOVERY_TEXT_RU
 }
 
-/** Opt-in override of the recovery deadline: positive integer milliseconds. */
-const RECOVERY_TIMEOUT_ENV = 'OPENAI_OAUTH_RECOVERY_TIMEOUT_MS'
-
-/** Desktop deadline, used unless the opt-in override asks for more. */
-const DEFAULT_RECOVERY_TIMEOUT_MS = 5_000
-
-/** Upper bound of the opt-in override; anything above it is clamped. */
-const MAX_RECOVERY_TIMEOUT_MS = 30_000
-
-function readRecoveryTimeoutMS(): number {
-  if (!patchesEnabled()) return DEFAULT_RECOVERY_TIMEOUT_MS
-  try {
-    const runtime = Reflect.get(globalThis, 'process') as
-      | { env?: Record<string, string | undefined> }
-      | undefined
-    const raw = runtime?.env?.[RECOVERY_TIMEOUT_ENV]
-    if (typeof raw !== 'string') return DEFAULT_RECOVERY_TIMEOUT_MS
-    const trimmed = raw.trim()
-    if (trimmed.length === 0) return DEFAULT_RECOVERY_TIMEOUT_MS
-    const value = Number(trimmed)
-    if (!Number.isInteger(value) || value <= 0) {
-      return DEFAULT_RECOVERY_TIMEOUT_MS
-    }
-    return Math.min(value, MAX_RECOVERY_TIMEOUT_MS)
-  } catch {
-    return DEFAULT_RECOVERY_TIMEOUT_MS
-  }
-}
-
 /**
  * How long a continuation candidate stays valid after the observed failure:
  * the Desktop 5000 ms by default, or a bounded opt-in deadline of at most
- * 30000 ms through `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` once the master switch
+ * 30000 ms through `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` (file key
+ * `recoveryTimeoutMS` when the variable is absent) once the master switch
  * `OPENAI_OAUTH_PATCHES` is set explicitly.
+ *
+ * This snapshot exists only for callers that need the value once, and stays
+ * for tests that import it; the deadline itself is computed through
+ * `recoveryTimeoutMS()`, which reads the environment and the config file on
+ * every call.
  */
-export const RECOVERY_TIMEOUT_MS = readRecoveryTimeoutMS()
+export const RECOVERY_TIMEOUT_MS = recoveryTimeoutMS()
 
 export const GOAL_SETTLE_MS = 500
 

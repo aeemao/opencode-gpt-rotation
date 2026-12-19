@@ -769,14 +769,30 @@ async function loadAdapterForDashboard() {
   return await import(url.href);
 }
 
+const ADAPTER_ENV_KEYS = [
+  "OPENAI_OAUTH_PATCHES",
+  "OPENAI_OAUTH_DASHBOARD",
+] as const;
+
+// Every root `paths.ts` resolves the plugin data directory from. The adapter
+// under test reads `rotation-flags.json` from that directory, so pointing all
+// of them at a throwaway folder both hides this machine's file (which enables
+// `authGuard` / `win32Storage`) and keeps `guard.json`, `usage.json` and
+// `rotation.log` inside the temp tree.
+const DATA_DIR_ENV_KEYS = ["LOCALAPPDATA", "HOME", "XDG_STATE_HOME"] as const;
+
 async function withAdapterEnv<T>(
   values: Readonly<Record<string, string | undefined>>,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const keys = ["OPENAI_OAUTH_PATCHES", "OPENAI_OAUTH_DASHBOARD"] as const;
+  const keys = [...ADAPTER_ENV_KEYS, ...DATA_DIR_ENV_KEYS];
   const saved = keys.map((key) => [key, process.env[key]] as const);
+  const dataRoot = await mkdtemp(
+    join(tmpdir(), "opencode-gpt-rotation-adapter-"),
+  );
   try {
     for (const key of keys) delete process.env[key];
+    for (const key of DATA_DIR_ENV_KEYS) process.env[key] = dataRoot;
     for (const [key, value] of Object.entries(values)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -787,6 +803,7 @@ async function withAdapterEnv<T>(
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    await rm(dataRoot, { recursive: true, force: true });
   }
 }
 
