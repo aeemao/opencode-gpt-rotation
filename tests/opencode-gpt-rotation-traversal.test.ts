@@ -391,7 +391,7 @@ describe("activateNext rejected selections", () => {
         gate,
         () => AT,
       ),
-      { outcome: "stale" },
+      { outcome: "stale", why: "expected-epoch" },
     );
 
     const fresh = makeGate();
@@ -402,7 +402,7 @@ describe("activateNext rejected selections", () => {
         fresh,
         () => AT,
       ),
-      { outcome: "stale" },
+      { outcome: "stale", why: "expected-entry" },
     );
     assert.deepEqual(activated, []);
     assert.equal(gate.excludedUntil.size, 0);
@@ -438,7 +438,7 @@ describe("activateNext rejected selections", () => {
 
     assert.deepEqual(
       await activateNext(selection, port, gate, () => AT),
-      { outcome: "stale" },
+      { outcome: "stale", why: "target-missing" },
     );
     assert.deepEqual(activated, []);
     assert.equal(gate.busy, false);
@@ -509,7 +509,7 @@ describe("activateNext authority", () => {
         gate,
         () => AT,
       ),
-      { outcome: "stale" },
+      { outcome: "stale", why: "owner-unauthorized" },
     );
     assert.deepEqual(activated, []);
     assert.equal(gate.epoch, 0);
@@ -534,7 +534,7 @@ describe("activateNext authority", () => {
         gate,
         () => AT,
       ),
-      { outcome: "stale" },
+      { outcome: "stale", why: "owner-unauthorized" },
     );
     assert.deepEqual(activated, []);
     assert.equal(gate.busy, false);

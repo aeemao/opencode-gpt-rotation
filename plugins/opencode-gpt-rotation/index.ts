@@ -1246,6 +1246,19 @@ export default Plugin.define({
       }
     }
 
+    // TEMPORARY diagnostics: name the check behind a stale quota suppression so
+    // it can be attributed from `rotation.log` alone. Only the check name is
+    // reported, never a credential id (Invariant 8).
+    const emitStaleDetail = (result: {
+      outcome: string
+      why?: string
+    }): void => {
+      if (result.outcome !== 'stale') return
+      const raw = typeof result.why === 'string' ? result.why : ''
+      const why = /^[a-z0-9-]{1,64}$/.test(raw) ? raw : 'unknown'
+      emit({ reason: 'stale-detail', detail: `dispatch-stale:${why}` })
+    }
+
     const observeInventory = (
       ids: readonly string[],
       active: string | null,
@@ -3984,6 +3997,7 @@ export default Plugin.define({
               observeFinishAuto(auto.attempt, false)
             }
             updateObservation(observation, 'suppressed')
+            emitStaleDetail(result)
             emit({ reason: 'quota', result })
             return result
           }
@@ -3995,6 +4009,7 @@ export default Plugin.define({
         if (!automaticTraversalAllowed(control) && !grantAllows) {
           const result = { outcome: 'stale' as const }
           updateObservation(observation, 'suppressed')
+          emitStaleDetail(result)
           emit({ reason: 'quota', result })
           if (grant !== undefined) releaseTraversal(grant)
           return result
@@ -4031,6 +4046,7 @@ export default Plugin.define({
           observeFinishAuto(auto.attempt, result.outcome === 'activated')
         }
         updateObservation(observation, rotationOutcomeDisposition(result.outcome))
+        emitStaleDetail(result)
         emit({ reason: 'quota', result })
         if (result.outcome === 'activated' && seedBase !== undefined) {
           removeInterruption(seedBase.sessionID, seedBase.assistantMessageID)
@@ -5635,6 +5651,7 @@ export default Plugin.define({
         const remaining = sessions.get(sessionID)
         if (remaining !== undefined) remaining.updatedAt = now
         updateObservation(observation, 'suppressed')
+        emitStaleDetail({ outcome: 'stale' })
         emit({ reason: 'quota', result: { outcome: 'stale' } })
         return
       }

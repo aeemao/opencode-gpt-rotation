@@ -187,7 +187,7 @@ const EXHAUSTION_CATEGORIES: ReadonlySet<string> = new Set(
 
 const MAX_LOG_BYTES = 256 * 1024
 // TEMPORARY diagnostics for stale grants; remove after root cause is known.
-const STALE_DETAIL: RegExp = /^[A-Za-z0-9=_,.()#?-]{1,512}$/
+const STALE_DETAIL: RegExp = /^[A-Za-z0-9=_,.()#?:-]{1,512}$/
 const MAX_PROFILE_ORDINAL = 1_000_000
 const LOG_FILE = 'rotation.log'
 const BACKUP_FILE = 'rotation.log.1'

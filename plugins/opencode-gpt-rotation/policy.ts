@@ -154,6 +154,8 @@ export type RotationResult = Readonly<{
   from?: number
   to?: number
   verified?: number
+  /** TEMPORARY diagnostics: names the check that reported `stale`. */
+  why?: string
 }>
 
 export type ManualSelection = Readonly<{
@@ -172,6 +174,8 @@ export type ManualResult = Readonly<{
     | 'failed'
   from?: number
   to?: number
+  /** TEMPORARY diagnostics: names the check that reported `stale`. */
+  why?: string
 }>
 
 export type ManualPort = Port & {
@@ -253,6 +257,19 @@ function isEligibleID(value: unknown): value is string {
   if (looksLikeEnvReference(value)) return false
   return true
 }
+
+/**
+ * TEMPORARY diagnostics: a `stale` verdict that names the check which produced
+ * it, so the suppression can be attributed from `rotation.log` alone.
+ */
+const stale = (
+  why: string,
+  extra?: { from?: number; to?: number },
+): { outcome: 'stale'; why: string; from?: number; to?: number } => ({
+  outcome: 'stale',
+  why,
+  ...(extra ?? {}),
+})
 
 /**
  * Validate a single inventory entry.
@@ -1121,15 +1138,15 @@ async function rotateCore(
   stable: boolean,
 ): Promise<RotationResult> {
   const observedID = text(failure.observedCredentialID)
-  if (!isEligibleID(observedID)) return { outcome: 'stale' }
+  if (!isEligibleID(observedID)) return stale('id')
 
   const startedAt = now()
-  if (!isFresh(failure, startedAt)) return { outcome: 'stale' }
-  if (!isFiniteNumber(failure.observedEpoch)) return { outcome: 'stale' }
-  if (failure.observedEpoch !== gate.epoch) return { outcome: 'stale' }
+  if (!isFresh(failure, startedAt)) return stale('fresh')
+  if (!isFiniteNumber(failure.observedEpoch)) return stale('epoch-missing')
+  if (failure.observedEpoch !== gate.epoch) return stale('epoch-moved')
 
   const stepID = failure.stepCredentialID
-  if (stepID !== undefined && stepID !== observedID) return { outcome: 'stale' }
+  if (stepID !== undefined && stepID !== observedID) return stale('step-id')
 
   if (gate.busy) return { outcome: 'busy' }
   gate.busy = true
@@ -1137,12 +1154,12 @@ async function rotateCore(
   try {
     const at = now()
     if (cooldownBlocks(gate, observedID, at)) return { outcome: 'cooldown' }
-    if (!isFresh(failure, at)) return { outcome: 'stale' }
-    if (gate.epoch !== failure.observedEpoch) return { outcome: 'stale' }
+    if (!isFresh(failure, at)) return stale('fresh-locked')
+    if (gate.epoch !== failure.observedEpoch) return stale('epoch-locked')
 
     const active = await readActiveFor(port, stable)
     if (active === undefined) return { outcome: 'unavailable' }
-    if (active !== observedID) return { outcome: 'stale' }
+    if (active !== observedID) return stale('active-moved')
 
     const connections = await readConnections(port)
     if (connections === undefined) return { outcome: 'unavailable' }
@@ -1218,8 +1235,8 @@ async function rotateCore(
     }
 
     const preliminaryAt = now()
-    if (!isFresh(failure, preliminaryAt)) return { outcome: 'stale' }
-    if (gate.epoch !== failure.observedEpoch) return { outcome: 'stale' }
+    if (!isFresh(failure, preliminaryAt)) return stale('fresh-preliminary')
+    if (gate.epoch !== failure.observedEpoch) return stale('epoch-preliminary')
     if (cooldownBlocks(gate, observedID, preliminaryAt)) {
       return { outcome: 'cooldown' }
     }
@@ -1227,20 +1244,22 @@ async function rotateCore(
     if (preliminary.nextAt === undefined) {
       if (!stable) return { outcome: 'unavailable', from }
       const recheckAt = now()
-      if (!isFresh(failure, recheckAt)) return { outcome: 'stale', from }
+      if (!isFresh(failure, recheckAt)) return stale('recheck-fresh', { from })
       if (gate.epoch !== failure.observedEpoch) {
-        return { outcome: 'stale', from }
+        return stale('recheck-epoch', { from })
       }
       if (cooldownBlocks(gate, observedID, recheckAt)) {
         return { outcome: 'cooldown', from }
       }
       const activeAgain = await readActiveFor(port, true)
       if (activeAgain === undefined) return { outcome: 'unavailable', from }
-      if (activeAgain !== observedID) return { outcome: 'stale', from }
+      if (activeAgain !== observedID) return stale('recheck-active', { from })
       const exhaustedAt = now()
-      if (!isFresh(failure, exhaustedAt)) return { outcome: 'stale', from }
+      if (!isFresh(failure, exhaustedAt)) {
+        return stale('exhausted-fresh', { from })
+      }
       if (gate.epoch !== failure.observedEpoch) {
-        return { outcome: 'stale', from }
+        return stale('exhausted-epoch', { from })
       }
       if (cooldownBlocks(gate, observedID, exhaustedAt)) {
         return { outcome: 'cooldown', from }
@@ -1271,10 +1290,10 @@ async function rotateCore(
 
     const recheckedAt = now()
     if (!isFresh(failure, recheckedAt)) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('final-fresh', { from, to: preliminaryTo })
     }
     if (gate.epoch !== failure.observedEpoch) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('final-epoch', { from, to: preliminaryTo })
     }
     if (cooldownBlocks(gate, observedID, recheckedAt)) {
       return { outcome: 'cooldown', from, to: preliminaryTo }
@@ -1285,7 +1304,7 @@ async function rotateCore(
       return { outcome: 'unavailable', from, to: preliminaryTo }
     }
     if (confirmed !== observedID) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('confirm-active', { from, to: preliminaryTo })
     }
 
     // Recompute against a fresh clock instant after the last await so the
@@ -1295,17 +1314,17 @@ async function rotateCore(
     // await occurs between this recomputation and the commit below.
     const activationAt = now()
     if (!isFresh(failure, activationAt)) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('activation-fresh', { from, to: preliminaryTo })
     }
     if (gate.epoch !== failure.observedEpoch) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('activation-epoch', { from, to: preliminaryTo })
     }
     if (cooldownBlocks(gate, observedID, activationAt)) {
       return { outcome: 'cooldown', from, to: preliminaryTo }
     }
     const final = selectAt(activationAt)
     if (preliminary.chained && !final.chained) {
-      return { outcome: 'stale', from, to: preliminaryTo }
+      return stale('chain-dropped', { from, to: preliminaryTo })
     }
     if (final.nextAt === undefined) return { outcome: 'unavailable', from }
     const nextEntry = entries[final.nextAt]
@@ -1357,13 +1376,13 @@ async function rotateCore(
     }
     if (gate.epoch !== committedEpoch) {
       if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
-      return { outcome: 'stale', from, to }
+      return stale('post-activate-epoch', { from, to })
     }
 
     const after = await readActive(port)
     if (gate.epoch !== committedEpoch) {
       if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
-      return { outcome: 'stale', from, to }
+      return stale('post-read-epoch', { from, to })
     }
     if (after === undefined) {
       if (trail !== undefined) noteFailedActivation(gate, trail, next.id)
@@ -1528,7 +1547,7 @@ async function activateManualCore(
   gate: Gate,
   now: () => number,
 ): Promise<NextResult> {
-  if (!isRecord(selection)) return { outcome: 'stale' }
+  if (!isRecord(selection)) return stale('selection')
   const record = selection as unknown as Readonly<Record<string, unknown>>
   const expectedActiveNumber = record.expectedActiveNumber
   const expectedEpoch = record.expectedEpoch
@@ -1540,7 +1559,7 @@ async function activateManualCore(
     !Number.isSafeInteger(expectedEpoch) ||
     expectedEpoch < 0
   ) {
-    return { outcome: 'stale' }
+    return stale('selection-expected')
   }
   const manual = 'targetNumber' in record
   let targetNumber = 0
@@ -1551,7 +1570,7 @@ async function activateManualCore(
       !Number.isSafeInteger(value) ||
       value <= 0
     ) {
-      return { outcome: 'stale' }
+      return stale('selection-target')
     }
     targetNumber = value
   }
@@ -1559,8 +1578,8 @@ async function activateManualCore(
   gate.busy = true
 
   try {
-    if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
-    if (gate.historicalCheck !== undefined) return { outcome: 'stale' }
+    if (gate.epoch !== expectedEpoch) return stale('expected-epoch')
+    if (gate.historicalCheck !== undefined) return stale('historical')
 
     const connections = await readConnections(port)
     if (connections === undefined) return { outcome: 'unavailable' }
@@ -1573,7 +1592,7 @@ async function activateManualCore(
     if (byNumber === undefined) return { outcome: 'unavailable' }
 
     const expectedEntry = byNumber.get(expectedActiveNumber)
-    if (expectedEntry === undefined) return { outcome: 'stale' }
+    if (expectedEntry === undefined) return stale('expected-entry')
     const expectedActiveID = expectedEntry.profile.id
 
     let targetEntry: InventoryEntry | undefined
@@ -1587,7 +1606,7 @@ async function activateManualCore(
       ? await readActive(port)
       : await readActiveFor(port, true)
     if (active === undefined) return { outcome: 'unavailable' }
-    if (active !== expectedActiveID) return { outcome: 'stale' }
+    if (active !== expectedActiveID) return stale('active-moved')
 
     if (manual) {
       if (targetEntry === undefined) return { outcome: 'unavailable' }
@@ -1598,7 +1617,7 @@ async function activateManualCore(
       if (!portSelectable(port, targetEntry.profile.id)) {
         return { outcome: 'unavailable' }
       }
-      if (!portIsCurrent(port)) return { outcome: 'stale' }
+      if (!portIsCurrent(port)) return stale('owner-moved')
     } else {
       const chosen = nextNumberedEntry(
         byNumber,
@@ -1621,12 +1640,12 @@ async function activateManualCore(
     const activeAgain = manual
       ? await readActive(port)
       : await readActiveFor(port, true)
-    if (!portIsCurrent(port)) return { outcome: 'stale' }
-    if (gate.epoch !== expectedEpoch) return { outcome: 'stale' }
-    if (gate.historicalCheck !== undefined) return { outcome: 'stale' }
+    if (!portIsCurrent(port)) return stale('owner-moved-final')
+    if (gate.epoch !== expectedEpoch) return stale('expected-epoch-final')
+    if (gate.historicalCheck !== undefined) return stale('historical-final')
     if (activeAgain === undefined) return { outcome: 'unavailable' }
-    if (activeAgain !== expectedActiveID) return { outcome: 'stale' }
-    if (!portAuthorized(port)) return { outcome: 'stale' }
+    if (activeAgain !== expectedActiveID) return stale('active-moved-final')
+    if (!portAuthorized(port)) return stale('owner-unauthorized')
 
     invalidate(gate)
     const committedEpoch = gate.epoch
@@ -1637,12 +1656,12 @@ async function activateManualCore(
       return { outcome: 'failed', from, to }
     }
     if (gate.epoch !== committedEpoch) {
-      return { outcome: 'stale', from, to }
+      return stale('post-activate-epoch', { from, to })
     }
 
     const after = await readActive(port)
     if (gate.epoch !== committedEpoch) {
-      return { outcome: 'stale', from, to }
+      return stale('post-read-epoch', { from, to })
     }
     if (after === undefined || after !== targetID) {
       return { outcome: 'failed', from, to }
@@ -1673,7 +1692,7 @@ export async function activateManual(
   gate: Gate,
 ): Promise<ManualResult> {
   if (!isRecord(selection) || !('targetNumber' in selection)) {
-    return { outcome: 'stale' }
+    return stale('selection-invalid')
   }
   const result = await activateManualCore(selection, port, gate, Date.now)
   return result.outcome === 'no-candidate'
@@ -1692,7 +1711,7 @@ export async function activateNext(
   now: () => number = Date.now,
 ): Promise<NextResult> {
   if (isRecord(selection) && 'targetNumber' in selection) {
-    return { outcome: 'stale' }
+    return stale('target-missing')
   }
   return activateManualCore(selection, port, gate, now)
 }
