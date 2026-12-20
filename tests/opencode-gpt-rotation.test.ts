@@ -9879,6 +9879,17 @@ describe("narrowed fallback rotation", () => {
       (event) => (event as { reason?: string }).reason === "fallback",
     );
 
+  // `stepStarted` carries no credential id, so the ambiguity fixtures add one
+  // to the step payload the plugin reads.
+  const stepStartedOn = (
+    sessionID: string,
+    assistantMessageID: string,
+    credentialID: string,
+  ) => {
+    const event = stepStarted(sessionID, assistantMessageID);
+    return { ...event, data: { ...event.data, credentialID } };
+  };
+
   test(
     "rotates a sharing-limit rejection when the fallback layer is enabled",
     { timeout: 3000 },
@@ -9997,6 +10008,71 @@ describe("narrowed fallback rotation", () => {
           }
         },
       );
+    },
+  );
+
+  test(
+    "rotates a sharing-limit rejection from an ambiguous session whose requests drained",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // A second non-terminal step marks the session ambiguous.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          // Ending the bound step drains the request, so the ambiguous failure
+          // still has an attributable credential and no live request.
+          host.stream.push(stepEnded("s1", "m1"));
+          await settle(10);
+          failStepWith(host, "s1", "m2", "provider.error", SHARING_MESSAGE);
+          await waitFor(() => host.activated.length > 0, "activation");
+          assert.deepEqual(host.activated, ["b"]);
+          await settle(15);
+          assert.equal(
+            fallbackReports(reports).length >= 1,
+            true,
+            `expected a fallback report, got ${JSON.stringify(reports)}`,
+          );
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps an ambiguous failure with a live request from rotating",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          // No `stepEnded`: the bound request is still non-terminal here.
+          failStepWith(host, "s1", "m2", "provider.error", SHARING_MESSAGE);
+          await settle(80);
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
     },
   );
 });

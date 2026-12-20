@@ -696,6 +696,10 @@ type Report =
       category: 'quota' | 'account' | 'mixed'
     }
   | {
+      reason: 'stale-detail'
+      detail: string
+    }
+  | {
       reason:
         | 'retired'
         | 'quarantine'
@@ -4131,15 +4135,19 @@ export default Plugin.define({
       errorType: string,
       seedBase: RecoverySeedBase | undefined,
       failureAt: number,
+      observedID?: string,
     ): Promise<void> => {
       if (!fallbackRotationEnabled() || seedBase === undefined) return
       if (disabled || gate.busy) return
       // The revoked-auth guard owns `provider.auth`; this path never takes it.
       if (errorType.length === 0 || errorType === 'provider.auth') return
       try {
-        const active = await port.active()
-        if (disabled || gate.busy) return
-        const currentID = asProfile(active)?.id
+        let currentID = observedID
+        if (currentID === undefined || currentID.length === 0) {
+          const active = await port.active()
+          if (disabled || gate.busy) return
+          currentID = asProfile(active)?.id
+        }
         if (currentID === undefined || currentID.length === 0) return
         emit({ reason: 'fallback' })
         await dispatchQuota(
@@ -5238,12 +5246,72 @@ export default Plugin.define({
         return
       }
 
+      const observedGoal = goals.get(sessionID)
+      const seedBase: RecoverySeedBase = {
+        sessionID,
+        assistantMessageID,
+        agent: step.agent,
+        model: {
+          providerID: step.providerID,
+          id: step.modelID,
+          ...(step.variant !== undefined ? { variant: step.variant } : {}),
+        },
+        ...(observedGoal !== undefined
+          ? { goalExpectedID: observedGoal.id }
+          : {}),
+        goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
+        activityMark: activity.get(sessionID) ?? 0,
+      }
+      const suppressedDetail = (
+        prefix: string,
+        currentID: string | undefined,
+      ): string => {
+        // TEMPORARY diagnostics: prove the conditions of the suppressed quota
+        // recovery. Only the presence of a credential is reported, never the
+        // id itself (Invariant 8).
+        const known =
+          currentID === undefined || currentID.length === 0 ? 'none' : 'yes'
+        return (
+          prefix +
+          [
+            `requests=${session.requests.filter((item) => !item.terminal).length}`,
+            `steps=${[...session.steps.values()].filter((item) => !item.terminal).length}`,
+            `known=${known}`,
+          ].join(',')
+        )
+      }
+
       if (session.ambiguous) {
         releaseRequestGrant(preRequest ?? step.request)
         session.updatedAt = now
         step.consumed = true
         if (!duplicateEvent) {
           observeStepTerminal(sessionID, session, step, true, data.tokens, now)
+        }
+        if (fallbackRotationEnabled()) {
+          const ambiguousID =
+            acceptedOAuthID(step.request?.observedCredentialID) ??
+            acceptedOAuthID(step.credentialID)
+          // TEMPORARY diagnostics
+          emit({
+            reason: 'stale-detail',
+            detail: suppressedDetail('ambiguous:', ambiguousID),
+          })
+          if (
+            ambiguousID !== undefined &&
+            !session.requests.some((item) => !item.terminal) &&
+            [...session.steps.values()].filter((item) => !item.terminal)
+              .length === 1 &&
+            step.providerID === OPENAI &&
+            seedBase !== undefined
+          ) {
+            void dispatchFallbackRotation(
+              rawErrorType ?? '',
+              seedBase,
+              now,
+              ambiguousID,
+            )
+          }
         }
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
@@ -5408,6 +5476,94 @@ export default Plugin.define({
         grant === undefined &&
         suppression === undefined
       ) {
+        // TEMPORARY diagnostics for stale grants; remove after root cause is known
+        const staleChecks: string[] = []
+        const staleID = (value: unknown): string => {
+          if (typeof value !== 'string' || value.length === 0) return '?'
+          const safe = value.replace(/[^A-Za-z0-9._-]/g, '')
+          return safe.length > 0 ? safe.slice(0, 24) : '?'
+        }
+        if (request === undefined || requestGrant === undefined) {
+          staleChecks.push('no-grant')
+        } else {
+          if (request.credentialState !== 'ready') staleChecks.push('not-ready')
+          if (request.terminal) staleChecks.push('terminal')
+          if (requestGrant.owner !== observerToken) staleChecks.push('owner')
+          if (requestGrant.sessionID !== request.sessionID) {
+            staleChecks.push('session')
+          }
+          if (requestGrant.activeRequestID !== request.id) {
+            staleChecks.push('active-id')
+          }
+          if (
+            typeof request.observedCredentialID !== 'string' ||
+            request.observedCredentialID.length === 0 ||
+            requestGrant.currentID !== request.observedCredentialID
+          ) {
+            staleChecks.push('observed-id')
+          }
+          if (disabled) staleChecks.push('live-disabled')
+          if (sharedRotationControl().traversal !== requestGrant) {
+            staleChecks.push('live-traversal')
+          }
+          if (requestGrant.generation !== sharedRotationControl().generation) {
+            staleChecks.push('live-generation')
+          }
+          if (!(requestGrant.deadline > Date.now())) {
+            staleChecks.push('live-deadline')
+          }
+          if (gate.epoch !== requestGrant.expectedEpoch) {
+            staleChecks.push('live-epoch')
+          }
+          const staleExpectedStep = requestGrant.expectedStepID
+          if (
+            staleExpectedStep !== undefined &&
+            assistantMessageID !== undefined &&
+            assistantMessageID.length > 0 &&
+            staleExpectedStep !== assistantMessageID
+          ) {
+            staleChecks.push(
+              `step-id(expected=${staleID(staleExpectedStep)},got=${staleID(assistantMessageID)})`,
+            )
+          }
+          const staleVariant = requestGrant.binding.model.variant
+          if (
+            staleVariant !== undefined &&
+            failureVariant !== undefined &&
+            failureVariant !== staleVariant
+          ) {
+            staleChecks.push(
+              `variant(expected=${staleID(staleVariant)},got=${staleID(failureVariant)})`,
+            )
+          }
+        }
+        emit({
+          reason: 'stale-detail',
+          detail: staleChecks.length === 0 ? 'none' : staleChecks.join(','),
+        })
+        if (fallbackRotationEnabled()) {
+          const staleCurrentID =
+            acceptedOAuthID(request?.observedCredentialID) ??
+            acceptedOAuthID(step.credentialID)
+          // TEMPORARY diagnostics
+          emit({
+            reason: 'stale-detail',
+            detail: suppressedDetail('stale-recovery:', staleCurrentID),
+          })
+          if (
+            staleCurrentID !== undefined &&
+            !session.requests.some((item) => !item.terminal) &&
+            step.providerID === OPENAI &&
+            seedBase !== undefined
+          ) {
+            void dispatchFallbackRotation(
+              rawErrorType ?? '',
+              seedBase,
+              now,
+              staleCurrentID,
+            )
+          }
+        }
         releaseTraversal(requestGrant)
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
@@ -5416,23 +5572,6 @@ export default Plugin.define({
         emit({ reason: 'quota', result: { outcome: 'stale' } })
         return
       }
-      const observedGoal = goals.get(sessionID)
-      const seedBase: RecoverySeedBase = {
-        sessionID,
-        assistantMessageID,
-        agent: step.agent,
-        model: {
-          providerID: step.providerID,
-          id: step.modelID,
-          ...(step.variant !== undefined ? { variant: step.variant } : {}),
-        },
-        ...(observedGoal !== undefined
-          ? { goalExpectedID: observedGoal.id }
-          : {}),
-        goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
-        activityMark: activity.get(sessionID) ?? 0,
-      }
-
       let confirmationClaim: TerminalConfirmationClaim | undefined
       if (
         classification.decision === 'confirm-account' &&
