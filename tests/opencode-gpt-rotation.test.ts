@@ -10075,4 +10075,80 @@ describe("narrowed fallback rotation", () => {
       });
     },
   );
+
+  test(
+    "rotates a sharing-limit rejection on an untracked session while the gate is quarantined",
+    { timeout: 30000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+          fakeClock: true,
+        });
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          // No clock advance: every completed step stays inside the same 120s
+          // window, so the tombstone bound is genuinely exceeded.
+          for (let i = 0; i < 257; i += 1) {
+            await host.modelRequest("s-dense", "primary");
+            host.stream.push(stepStarted("s-dense", `m${i}`));
+            await settle(0);
+            host.stream.push(stepEnded("s-dense", `m${i}`));
+            await settle(0);
+          }
+          // An unresolvable session: no tracked step, only the global
+          // quarantine window holds the failure.
+          failStepWith(host, "s-unknown", "m1", "provider.error", SHARING_MESSAGE);
+          await waitFor(() => host.activated.length > 0, "activation");
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(
+            fallbackReports(reports).length >= 1,
+            true,
+            `expected a fallback report, got ${JSON.stringify(reports)}`,
+          );
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps an untracked non-marker failure suppressed while the gate is quarantined",
+    { timeout: 30000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a", {
+          fakeClock: true,
+        });
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          for (let i = 0; i < 257; i += 1) {
+            await host.modelRequest("s-dense", "primary");
+            host.stream.push(stepStarted("s-dense", `m${i}`));
+            await settle(0);
+            host.stream.push(stepEnded("s-dense", `m${i}`));
+            await settle(0);
+          }
+          failStepWith(
+            host,
+            "s-unknown",
+            "m1",
+            "provider.error",
+            "some random server error",
+          );
+          await settle(80);
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
 });

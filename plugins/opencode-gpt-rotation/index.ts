@@ -5211,10 +5211,108 @@ export default Plugin.define({
 
       pruneSessions(now)
       pruneRetired(now)
+      const suppressedDetail = (
+        target: SessionRecord | undefined,
+        prefix: string,
+        currentID: string | undefined,
+      ): string => {
+        // TEMPORARY diagnostics: prove the conditions of the suppressed quota
+        // recovery. Only the presence of a credential is reported, never the
+        // id itself (Invariant 8).
+        const known =
+          currentID === undefined || currentID.length === 0 ? 'none' : 'yes'
+        const requests =
+          target === undefined
+            ? 0
+            : target.requests.filter((item) => !item.terminal).length
+        const steps =
+          target === undefined
+            ? 0
+            : [...target.steps.values()].filter((item) => !item.terminal)
+                .length
+        return (
+          prefix +
+          [`requests=${requests}`, `steps=${steps}`, `known=${known}`].join(',')
+        )
+      }
+      const seedBaseFor = (seedStep: StepRecord): RecoverySeedBase => {
+        const seedGoal = goals.get(sessionID)
+        return {
+          sessionID,
+          assistantMessageID,
+          agent: seedStep.agent,
+          model: {
+            providerID: seedStep.providerID,
+            id: seedStep.modelID,
+            ...(seedStep.variant !== undefined
+              ? { variant: seedStep.variant }
+              : {}),
+          },
+          ...(seedGoal !== undefined ? { goalExpectedID: seedGoal.id } : {}),
+          goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
+          activityMark: activity.get(sessionID) ?? 0,
+        }
+      }
+      // Quarantined gate or retirement: the failure can still belong to one
+      // uniquely attributed step, so the opt-in fallback layer recovers it the
+      // way the ambiguous path does. Without the flag nothing changes.
+      const recoverQuarantinedQuota = (): void => {
+        if (!fallbackRotationEnabled()) return
+        const quarantined = sessions.get(sessionID)
+        const quarantinedStep = quarantined?.steps.get(assistantMessageID)
+        const currentID =
+          acceptedOAuthID(quarantinedStep?.request?.observedCredentialID) ??
+          acceptedOAuthID(quarantinedStep?.credentialID)
+        // TEMPORARY diagnostics
+        emit({
+          reason: 'stale-detail',
+          detail: suppressedDetail(quarantined, 'quarantine:', currentID),
+        })
+        // Both quarantine exits usually run without a tracked session: the
+        // failure reached the gate through the global window, so there is no
+        // step to attribute it against. The opt-in fallback layer still
+        // recovers an explicit account-rejection marker here, because it is
+        // attributable to the currently active credential; every other guard
+        // stays with `dispatchFallbackRotation`. The seed is degraded on
+        // purpose: no agent or model is known without the session record.
+        if (quarantined === undefined) {
+          if (
+            fallbackRejectionSignal(data.error) &&
+            (preRequest === undefined || preRequest.terminal)
+          ) {
+            const degradedSeed: RecoverySeedBase = {
+              sessionID,
+              assistantMessageID,
+              agent: '',
+              model: { providerID: OPENAI, id: '' },
+              activityMark: activity.get(sessionID) ?? 0,
+            }
+            void dispatchFallbackRotation(fallbackErrorType, degradedSeed, now)
+          }
+          return
+        }
+        if (
+          currentID !== undefined &&
+          quarantined !== undefined &&
+          quarantinedStep !== undefined &&
+          !quarantined.requests.some((item) => !item.terminal) &&
+          [...quarantined.steps.values()].filter((item) => !item.terminal)
+            .length === 1 &&
+          quarantinedStep.providerID === OPENAI
+        ) {
+          void dispatchFallbackRotation(
+            rawErrorType ?? '',
+            seedBaseFor(quarantinedStep),
+            now,
+            currentID,
+          )
+        }
+      }
       if (now < globalQuarantineUntil) {
         releaseRequestGrant(preRequest)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: 'quarantine' })
+        recoverQuarantinedQuota()
         return
       }
       const retirement = retired.get(sessionID)
@@ -5229,6 +5327,7 @@ export default Plugin.define({
           releaseRequestGrant(preRequest)
           updateObservation(observation, 'suppressed')
           if (reportFailure) emit({ reason: 'quarantine' })
+          recoverQuarantinedQuota()
           return
         }
       }
@@ -5246,40 +5345,7 @@ export default Plugin.define({
         return
       }
 
-      const observedGoal = goals.get(sessionID)
-      const seedBase: RecoverySeedBase = {
-        sessionID,
-        assistantMessageID,
-        agent: step.agent,
-        model: {
-          providerID: step.providerID,
-          id: step.modelID,
-          ...(step.variant !== undefined ? { variant: step.variant } : {}),
-        },
-        ...(observedGoal !== undefined
-          ? { goalExpectedID: observedGoal.id }
-          : {}),
-        goalOtherMark: goalOtherEvents.get(sessionID) ?? 0,
-        activityMark: activity.get(sessionID) ?? 0,
-      }
-      const suppressedDetail = (
-        prefix: string,
-        currentID: string | undefined,
-      ): string => {
-        // TEMPORARY diagnostics: prove the conditions of the suppressed quota
-        // recovery. Only the presence of a credential is reported, never the
-        // id itself (Invariant 8).
-        const known =
-          currentID === undefined || currentID.length === 0 ? 'none' : 'yes'
-        return (
-          prefix +
-          [
-            `requests=${session.requests.filter((item) => !item.terminal).length}`,
-            `steps=${[...session.steps.values()].filter((item) => !item.terminal).length}`,
-            `known=${known}`,
-          ].join(',')
-        )
-      }
+      const seedBase: RecoverySeedBase = seedBaseFor(step)
 
       if (session.ambiguous) {
         releaseRequestGrant(preRequest ?? step.request)
@@ -5295,7 +5361,7 @@ export default Plugin.define({
           // TEMPORARY diagnostics
           emit({
             reason: 'stale-detail',
-            detail: suppressedDetail('ambiguous:', ambiguousID),
+            detail: suppressedDetail(session, 'ambiguous:', ambiguousID),
           })
           if (
             ambiguousID !== undefined &&
@@ -5548,7 +5614,7 @@ export default Plugin.define({
           // TEMPORARY diagnostics
           emit({
             reason: 'stale-detail',
-            detail: suppressedDetail('stale-recovery:', staleCurrentID),
+            detail: suppressedDetail(session, 'stale-recovery:', staleCurrentID),
           })
           if (
             staleCurrentID !== undefined &&
