@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readlink,
   rm,
-  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -32,10 +32,54 @@ const ZERO_TOKENS = {
   cacheWrite: 0,
 };
 
+/** Win32 keeps private storage strictly opt-in; POSIX needs no flag at all. */
+const STORAGE_FLAGS = {
+  OPENAI_OAUTH_PATCHES: "1",
+  OPENAI_OAUTH_WIN32_STORAGE: "1",
+} as const;
+
+/**
+ * Enable the opt-in private storage for a test that performs real writes and
+ * restore the previous environment in `finally`. A no-op on POSIX, where the
+ * observer persists without any flag.
+ */
+async function withStorageFlags<T>(run: () => Promise<T>): Promise<T> {
+  if (process.platform !== "win32") return run();
+  const previous = new Map<string, string | undefined>();
+  for (const [name, value] of Object.entries(STORAGE_FLAGS)) {
+    previous.set(name, process.env[name]);
+    process.env[name] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+/**
+ * Assert the portable storage invariant of a published file: owner-only on
+ * POSIX, and on win32 — where modes are not a POSIX concept — a regular,
+ * single-link file that is not a link.
+ */
+async function assertPrivateFile(file: string, label: string): Promise<void> {
+  const info = await lstat(file);
+  if (process.platform === "win32") {
+    assert.equal(info.isFile(), true, `${label} must be a regular file`);
+    assert.equal(info.isSymbolicLink(), false, `${label} must not be a link`);
+    assert.equal(info.nlink, 1, `${label} must have a single link`);
+    return;
+  }
+  assert.equal(info.mode & 0o777, 0o600, `${label} must be owner-only`);
+}
+
 async function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "opencode-gpt-rotation-usage-"));
   try {
-    return await fn(dir);
+    return await withStorageFlags(() => fn(dir));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -512,8 +556,7 @@ test("renders English and Russian dashboards from the same private snapshot", as
       }
     }
     for (const name of ["usage.html", "usage.ru.html"]) {
-      const info = await stat(join(dir, name));
-      assert.equal(info.mode & 0o777, 0o600, `${name} must be owner-only`);
+      await assertPrivateFile(join(dir, name), name);
     }
   });
 });
@@ -561,11 +604,19 @@ test("writes private state and dashboard files", async () => {
     usage.terminal("s", "m1", ALPHA, false, { input: 1 });
     await usage.flush();
     for (const name of ["usage.json", "usage.html", "usage.ru.html"]) {
-      const info = await stat(join(dir, name));
-      assert.equal(info.mode & 0o777, 0o600, `${name} must be owner-only`);
+      await assertPrivateFile(join(dir, name), name);
     }
-    const dirInfo = await stat(dir);
-    assert.equal(dirInfo.mode & 0o077, 0, "state directory must be private");
+    const dirInfo = await lstat(dir);
+    if (process.platform === "win32") {
+      assert.equal(dirInfo.isDirectory(), true, "state directory is a directory");
+      assert.equal(
+        dirInfo.isSymbolicLink(),
+        false,
+        "state directory must not be a link",
+      );
+    } else {
+      assert.equal(dirInfo.mode & 0o077, 0, "state directory must be private");
+    }
   });
 });
 
@@ -721,14 +772,21 @@ test("reloads a cached legacy observer without preferences methods", async () =>
     const previousGlobal = Reflect.get(globalThis, usageKey);
     const previousHome = process.env.HOME;
     const previousXdg = process.env.XDG_STATE_HOME;
+    const previousLocalAppData = process.env.LOCALAPPDATA;
 
     try {
       const home = join(dir, "home");
       const stateHome = join(dir, "state");
+      // Win32 resolves the plugin directory under `LOCALAPPDATA`, POSIX under
+      // `XDG_STATE_HOME` or `$HOME/.local/state`; point both at the temp dir so
+      // the observer never touches another location.
+      const localAppData = join(dir, "localappdata");
       await mkdir(home, { recursive: true });
       await mkdir(stateHome, { recursive: true });
+      await mkdir(localAppData, { recursive: true });
       process.env.HOME = home;
       process.env.XDG_STATE_HOME = stateHome;
+      process.env.LOCALAPPDATA = localAppData;
 
       const legacy = {
         inventory: () => {},
@@ -758,6 +816,11 @@ test("reloads a cached legacy observer without preferences methods", async () =>
 
       const preferencesDir = dataDirectory();
       assert.ok(preferencesDir.length > 0);
+      const expectedRoot = process.platform === "win32" ? localAppData : stateHome;
+      assert.ok(
+        preferencesDir.startsWith(expectedRoot),
+        `${preferencesDir} must live under the host's private root ${expectedRoot}`,
+      );
       await mkdir(preferencesDir, { recursive: true, mode: 0o700 });
       await writeFile(join(preferencesDir, "preferences.json"), "{invalid", {
         mode: 0o600,
@@ -778,6 +841,11 @@ test("reloads a cached legacy observer without preferences methods", async () =>
         delete process.env.XDG_STATE_HOME;
       } else {
         process.env.XDG_STATE_HOME = previousXdg;
+      }
+      if (previousLocalAppData === undefined) {
+        delete process.env.LOCALAPPDATA;
+      } else {
+        process.env.LOCALAPPDATA = previousLocalAppData;
       }
     }
   });

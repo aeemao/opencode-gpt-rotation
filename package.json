@@ -1,0 +1,19 @@
+{
+  "name": "opencode-gpt-rotation",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode plugin opencode-gpt-rotation: local typecheck and isolated test entry points.",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node tools/test-isolated.mjs"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.6",
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

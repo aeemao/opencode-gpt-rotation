@@ -27,11 +27,16 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import {
   existsSync,
+  linkSync,
+  lstatSync,
   mkdtempSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -63,7 +68,16 @@ const POLICY_PENDING =
 /* opt-in flags                                                        */
 /* ------------------------------------------------------------------ */
 
-const FLAG_KEYS = ["OPENAI_OAUTH_PATCHES", "OPENAI_OAUTH_DASHBOARD"] as const;
+// `OPENAI_OAUTH_WIN32_STORAGE` is in the set so neither direction leaks: a
+// machine that exports it cannot make an off-case green, and the fixtures that
+// need a real launcher can turn it on explicitly. On win32 `paths.ts`
+// `privateStorageSupported()` refuses to write a private directory without it,
+// while every POSIX platform ignores it entirely.
+const FLAG_KEYS = [
+  "OPENAI_OAUTH_PATCHES",
+  "OPENAI_OAUTH_DASHBOARD",
+  "OPENAI_OAUTH_WIN32_STORAGE",
+] as const;
 
 /** Set the dashboard variables for one test and restore them afterwards. */
 async function withFlags(
@@ -275,7 +289,6 @@ function readLauncher(directory: string): {
   html: string;
   origin: string;
   launchToken: string;
-  mode: number;
 } {
   const file = join(directory, LAUNCHER);
   assert.equal(
@@ -293,8 +306,62 @@ function readLauncher(directory: string): {
     html,
     origin: `http://127.0.0.1:${match[1]}`,
     launchToken: match[2],
-    mode: statSync(file).mode & 0o777,
   };
+}
+
+/**
+ * The same "private storage" guarantee on both platforms, expressed with the
+ * primitives each one actually has.
+ *
+ * On POSIX the mode is the guarantee: the launcher is exactly `0o600` and its
+ * directory exactly `0o700`, and a looser or different mode is a failure. Win32
+ * has no POSIX mode and no uid — every file reports `0o666` — so there the
+ * guarantee is the identity of the path itself: the launcher must be a regular
+ * file with exactly one link that is not a link or junction, and its directory
+ * must be a real directory that is not a link or junction. Both branches assert
+ * and both can fail; neither is a skip and neither accepts a different object.
+ */
+function assertPrivateLauncher(directory: string, label: string): void {
+  const file = join(directory, LAUNCHER);
+  if (process.platform === "win32") {
+    const stats = lstatSync(file);
+    assert.equal(
+      stats.isSymbolicLink(),
+      false,
+      `${label}: the launcher must not be a link or a junction`,
+    );
+    assert.equal(
+      stats.isFile(),
+      true,
+      `${label}: the launcher must be a regular file`,
+    );
+    assert.equal(
+      stats.nlink,
+      1,
+      `${label}: the launcher must have exactly one link`,
+    );
+    return;
+  }
+  assert.equal(statSync(file).mode & 0o777, 0o600, label);
+}
+
+/** Directory half of `assertPrivateLauncher`. */
+function assertPrivateDirectory(directory: string, label: string): void {
+  if (process.platform === "win32") {
+    const stats = lstatSync(directory);
+    assert.equal(
+      stats.isSymbolicLink(),
+      false,
+      `${label}: the directory must not be a link or a junction`,
+    );
+    assert.equal(
+      stats.isDirectory(),
+      true,
+      `${label}: the directory must be a real directory`,
+    );
+    return;
+  }
+  assert.equal(statSync(directory).mode & 0o777, 0o700, label);
 }
 
 type RawResponse = Readonly<{
@@ -404,8 +471,24 @@ function jsonBody(value: unknown): string {
 
 type Flow = Readonly<{ directory: string; origin: string; calls: Calls }>;
 
-/** Both switches on, the only state in which the surface may exist. */
+/**
+ * The private-storage opt-in of `paths.ts`, which only win32 consults. On a
+ * POSIX platform the key is explicitly deleted instead, so those fixtures keep
+ * proving that a machine flag cannot substitute for the platform.
+ */
+const PRIVATE_STORAGE: Readonly<Record<string, string | undefined>> =
+  process.platform === "win32"
+    ? { OPENAI_OAUTH_WIN32_STORAGE: "1" }
+    : { OPENAI_OAUTH_WIN32_STORAGE: undefined };
+
+/**
+ * Both switches on, the only state in which the surface may exist, plus the
+ * win32 storage opt-in: these fixtures need a launcher written to disk, and
+ * without it `startDashboard` refuses with `Dashboard private storage
+ * unsupported` before it reaches any of the behaviour under test.
+ */
 const OPT_IN = {
+  ...PRIVATE_STORAGE,
   OPENAI_OAUTH_PATCHES: "1",
   OPENAI_OAUTH_DASHBOARD: "1",
 } as const;
@@ -456,13 +539,134 @@ describe("private launcher", () => {
           [LAUNCHER],
           "only the launcher may be written",
         );
-        const { mode } = readLauncher(directory);
-        assert.equal(mode, 0o600, "the launcher must stay owner-only");
-        assert.equal(
-          statSync(directory).mode & 0o777,
-          0o700,
-          "the directory must stay owner-only",
+        assertPrivateLauncher(directory, "the launcher must stay owner-only");
+        assertPrivateDirectory(directory, "the directory must stay owner-only");
+      });
+    },
+  );
+
+  test(
+    "refuses a linked or junctioned directory in place of the private one",
+    { skip: CONTROL_PENDING },
+    async () => {
+      // The win32 equivalent of the POSIX "unsafe permissions" refusal: win32
+      // reports `0o666` for everything and cannot pass `O_NOFOLLOW`, so the
+      // private directory is only safe if the path itself is a real directory
+      // and not a link, junction or other reparse point. One refusal, two
+      // primitives: a junction on win32 and a plain symlink elsewhere.
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const root = mkdtempSync(join(tmpdir(), "gpt-rotation-control-link-"));
+        const outside = join(root, "outside");
+        const linked = join(root, "control");
+        mkdirSync(outside);
+        symlinkSync(
+          outside,
+          linked,
+          process.platform === "win32" ? "junction" : "dir",
         );
+        const controller = new AbortController();
+        try {
+          await assert.rejects(
+            () => startDashboard(fakeHost(newCalls()), linked, controller.signal),
+            /Unsafe dashboard directory/,
+            "a private directory reached through a link must be refused",
+          );
+          assert.deepEqual(
+            readdirSync(outside),
+            [],
+            "nothing may be written through the link",
+          );
+        } finally {
+          controller.abort();
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
+  test(
+    "refuses a second hard link to the launcher and never writes through it",
+    { skip: CONTROL_PENDING },
+    async () => {
+      // An extra hard link is the leaking path on both platforms: POSIX rejects
+      // it by `nlink !== 1` and by mode, win32 by `nlink !== 1` alone. Either
+      // way the surface must stop instead of rewriting the shared target.
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const root = mkdtempSync(join(tmpdir(), "gpt-rotation-control-link-"));
+        const directory = join(root, "control");
+        const shared = join(root, "shared-launcher");
+        const planted = "<!doctype html><title>shared</title>";
+        mkdirSync(directory);
+        writeFileSync(shared, planted);
+        linkSync(shared, join(directory, LAUNCHER));
+        const controller = new AbortController();
+        try {
+          await assert.rejects(
+            () => startDashboard(fakeHost(newCalls()), directory, controller.signal),
+            /Dashboard launcher unavailable/,
+            "a multiply linked launcher must stop the surface",
+          );
+          assert.equal(
+            readFileSync(shared, "utf8"),
+            planted,
+            "the second link's target must not be overwritten",
+          );
+          assert.equal(
+            readFileSync(join(directory, LAUNCHER), "utf8"),
+            planted,
+            "the launcher name must keep the planted bytes, not adopt a capability",
+          );
+          assert.equal(
+            existsSync(join(directory, ".dashboard-launch.html.lock")),
+            false,
+            "a refused start must leave no lock behind",
+          );
+        } finally {
+          controller.abort();
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
+  test(
+    "refuses a second hard link to the launcher lock",
+    { skip: CONTROL_PENDING },
+    async () => {
+      // The lock is the one file whose safety is checked by its own rule, so it
+      // gets its own extra-link case: a shared lock must not be written either.
+      await withFlags(OPT_IN, async () => {
+        const startDashboard = await loadStartDashboard();
+        const root = mkdtempSync(join(tmpdir(), "gpt-rotation-control-link-"));
+        const directory = join(root, "control");
+        const shared = join(root, "shared-lock");
+        const planted = `${process.pid}\n${"a".repeat(32)}\n`;
+        mkdirSync(directory);
+        writeFileSync(shared, planted);
+        linkSync(shared, join(directory, ".dashboard-launch.html.lock"));
+        const controller = new AbortController();
+        try {
+          await assert.rejects(
+            () => startDashboard(fakeHost(newCalls()), directory, controller.signal),
+            /Dashboard launcher unavailable/,
+            "a multiply linked launcher lock must stop the surface",
+          );
+          assert.equal(
+            readFileSync(shared, "utf8"),
+            planted,
+            "the shared lock target must not be rewritten",
+          );
+          assert.equal(
+            existsSync(join(directory, LAUNCHER)),
+            false,
+            "no launcher may be written while the lock is unsafe",
+          );
+        } finally {
+          controller.abort();
+          rmSync(root, { recursive: true, force: true });
+        }
       });
     },
   );
@@ -643,9 +847,8 @@ describe("dashboard control lifecycle", () => {
             false,
             "the dead process token must not survive on disk",
           );
-          assert.equal(
-            statSync(file).mode & 0o777,
-            0o600,
+          assertPrivateLauncher(
+            directory,
             "the neutralized launcher must stay owner-only",
           );
         } finally {
@@ -837,7 +1040,7 @@ describe("dashboard control persistence and renewal", () => {
           "the shell must be served before the idle window",
         );
         const first = readLauncher(directory);
-        assert.equal(first.mode, 0o600, "the launcher must stay owner-only");
+        assertPrivateLauncher(directory, "the launcher must stay owner-only");
 
         clock.advance(IDLE_WINDOW_MS + 1);
 
@@ -858,7 +1061,7 @@ describe("dashboard control persistence and renewal", () => {
           "idleness must not rewrite the reusable capability",
         );
         assert.equal(after.html, first.html, "the launcher file must be unchanged");
-        assert.equal(after.mode, 0o600, "the launcher must stay owner-only");
+        assertPrivateLauncher(directory, "the launcher must stay owner-only");
 
         const reopened = await attemptBootstrap(origin, first.launchToken);
         assert.equal(
@@ -1521,9 +1724,8 @@ describe("dashboard control transport", () => {
             newerLauncher.origin,
             "the newer origin must survive the older close",
           );
-          assert.equal(
-            surviving.mode,
-            0o600,
+          assertPrivateLauncher(
+            directory,
             "the surviving launcher must stay owner-only",
           );
 

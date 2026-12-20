@@ -16,6 +16,8 @@ import { execFile } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { win32PrivateStorageEnabled } from './flags.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
+import { assertWindowsPath } from './storage-safety.ts'
+import { isStaleDetail } from './stale-reasons.ts'
 import type { FailureCause, FailureSource } from './failure.ts'
 import type { RotationResult } from './policy.ts'
 
@@ -186,8 +188,6 @@ const EXHAUSTION_CATEGORIES: ReadonlySet<string> = new Set(
 )
 
 const MAX_LOG_BYTES = 256 * 1024
-// TEMPORARY diagnostics for stale grants; remove after root cause is known.
-const STALE_DETAIL: RegExp = /^[A-Za-z0-9=_,.()#?:-]{1,512}$/
 const MAX_PROFILE_ORDINAL = 1_000_000
 const LOG_FILE = 'rotation.log'
 const BACKUP_FILE = 'rotation.log.1'
@@ -375,7 +375,7 @@ function snapshotEvidence(event: unknown, at: number): EvidenceSnapshot {
   // TEMPORARY diagnostics for stale grants; remove after root cause is known.
   if (reason === 'stale-detail') {
     const detail = (event as { detail?: unknown }).detail
-    if (typeof detail !== 'string' || !STALE_DETAIL.test(detail)) {
+    if (!isStaleDetail(detail)) {
       throw new TypeError('Invalid stale detail')
     }
     return { line: `${stamp} quota stale detail=${detail}` }
@@ -432,7 +432,8 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   if (win32PrivateStorage()) {
-    if (!stats.isFile() || !(stats.nlink >= 1)) {
+    // A second hard link would let the append escape into an unrelated file.
+    if (!stats.isFile() || stats.nlink !== 1) {
       throw new Error('Unsafe log file')
     }
     return
@@ -476,7 +477,11 @@ async function openLogDirectory(directory: string): Promise<FileHandle> {
     // Win32 cannot fchmod a directory descriptor (EPERM); modes are a POSIX
     // concept there, so only the flag-gated win32 path skips it.
     if (created && !win32PrivateStorage()) await handle.chmod(DIRECTORY_MODE)
-    assertSafeDirectory(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeDirectory(stats)
+    // Win32 has no `O_NOFOLLOW`, so the descriptor may have resolved through a
+    // junction instead of the real data directory.
+    await assertWindowsPath(directory, 'directory', stats)
     return handle
   } catch (error) {
     if (handle !== undefined) {
@@ -513,7 +518,9 @@ async function validateBackup(file: string): Promise<void> {
   }
 
   try {
-    assertSafeFile(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeFile(stats)
+    await assertWindowsPath(file, 'file', stats)
   } finally {
     try {
       await handle.close()
@@ -533,6 +540,9 @@ async function closeLogHandle(handle: FileHandle | undefined): Promise<void> {
 }
 
 async function rotateLog(logPath: string, backupPath: string): Promise<void> {
+  // Neither side may be a link: on win32 `rename` replaces the link while an
+  // earlier descriptor still points at the real file.
+  await assertWindowsPath(logPath, 'file')
   await validateBackup(backupPath)
   await rename(logPath, backupPath)
 }
@@ -560,6 +570,7 @@ async function appendLogLine(directory: string, line: string): Promise<void> {
 
     let stats = await fileHandle.stat()
     assertSafeFile(stats)
+    await assertWindowsPath(logPath, 'file', stats)
 
     if (stats.size + payload.length > MAX_LOG_BYTES) {
       try {
@@ -572,6 +583,7 @@ async function appendLogLine(directory: string, line: string): Promise<void> {
       await fileHandle.chmod(FILE_MODE)
       stats = await fileHandle.stat()
       assertSafeFile(stats)
+      await assertWindowsPath(logPath, 'file', stats)
       if (stats.size + payload.length > MAX_LOG_BYTES) {
         throw new Error('Log rotation failed')
       }

@@ -38,6 +38,12 @@ const FLAG = "OPENAI_OAUTH_DASHBOARD";
 // is `patchesEnabled() && <dashboard flag>`, so a dashboard-only case below
 // would be disabled for the wrong reason unless both are set explicitly.
 const MASTER = "OPENAI_OAUTH_PATCHES";
+// `paths.ts` `privateStorageSupported()` reports win32 as unsupported unless
+// this opt-in is present, and a started surface writes a launcher to disk. The
+// key is set only where the platform actually consults it and restored after
+// every case; on a POSIX platform it stays absent, as it is by default.
+const STORAGE = "OPENAI_OAUTH_WIN32_STORAGE";
+const STORAGE_VALUE = process.platform === "win32" ? "1" : undefined;
 
 const liveView = {
   data: {
@@ -59,18 +65,28 @@ const host: DashboardHost = {
   switch: async () => ({ outcome: "stale" as const, recovery: "not-requested" as const }),
 };
 
-let saved: { master: string | undefined; dashboard: string | undefined };
+let saved: {
+  master: string | undefined;
+  dashboard: string | undefined;
+  storage: string | undefined;
+};
 
 beforeEach(() => {
-  saved = { master: process.env[MASTER], dashboard: process.env[FLAG] };
+  saved = {
+    master: process.env[MASTER],
+    dashboard: process.env[FLAG],
+    storage: process.env[STORAGE],
+  };
   delete process.env[MASTER];
   delete process.env[FLAG];
+  delete process.env[STORAGE];
 });
 
 afterEach(() => {
   for (const [key, value] of [
     [MASTER, saved.master],
     [FLAG, saved.dashboard],
+    [STORAGE, saved.storage],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -78,10 +94,15 @@ afterEach(() => {
 });
 
 /** Set both gates explicitly; an omitted key stays unset, never `"undefined"`. */
-function setFlags(values: { master?: string; dashboard?: string }): void {
+function setFlags(values: {
+  master?: string;
+  dashboard?: string;
+  storage?: string;
+}): void {
   for (const [key, value] of [
     [MASTER, values.master],
     [FLAG, values.dashboard],
+    [STORAGE, values.storage],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -155,8 +176,10 @@ describe("opt-in gate", () => {
 
 describe("argument validation before listen", () => {
   // Both gates are on in every case here, so each refusal comes from the
-  // argument check and not from the opt-in gate.
-  const enabled = () => setFlags({ master: "1", dashboard: "1" });
+  // argument check and not from the opt-in gate. The win32 storage opt-in is
+  // part of "on": a started surface writes its launcher to disk.
+  const enabled = () =>
+    setFlags({ master: "1", dashboard: "1", storage: STORAGE_VALUE });
 
   test("rejects a host without view", async () => {
     await withDir(async (dir) => {

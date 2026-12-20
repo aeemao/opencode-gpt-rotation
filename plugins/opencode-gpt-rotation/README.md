@@ -16,9 +16,11 @@ OpenCode V2 plugin that switches the active OpenAI OAuth profile when a request 
 Target directory: `~/.config/opencode/plugins/opencode-gpt-rotation`.
 
 ```bash
-mkdir -p ~/.config/opencode/plugins
-cp -R opencode-gpt-rotation ~/.config/opencode/plugins/opencode-gpt-rotation
+mkdir -p ~/.config/opencode/plugins/opencode-gpt-rotation
+cp opencode-gpt-rotation/*.ts ~/.config/opencode/plugins/opencode-gpt-rotation/
 ```
+
+The plugin is exactly the flat set of `.ts` files in that directory; `README.md` and `AGENTS.md` are documentation and are not loaded. Copy **all** of them — a subset does not load. Both leaf modules of this build are part of that set: `storage-safety.ts`, required by `reporting.ts`, `usage.ts` and `dashboard-control.ts`, and `stale-reasons.ts`, required by `index.ts` and `reporting.ts`, so an install that copies only the files an older build had fails at load with a missing module.
 
 No entry in `opencode.json` is needed; everything under `plugins/` is loaded automatically. Restart OpenCode or run `/reload` afterwards.
 
@@ -32,7 +34,7 @@ Expect an `opencode-gpt-rotation` entry with status `active`.
 
 ### Upgrading in place
 
-Copy the new files over the existing directory and reload. An upgrade is a no-op by default: every patch added in this build is off until `OPENAI_OAUTH_PATCHES` is set, so an existing configuration keeps behaving as before. If you do enable the patches on Windows, add `OPENAI_OAUTH_WIN32_STORAGE=1`, otherwise `guard.json`, `usage.json`, `error-history.json` and the dashboard stay in memory or disabled — see [Optional local patches](#optional-local-patches-off-by-default).
+Copy every `.ts` file over the existing directory again — including the ones this build adds, `storage-safety.ts` and `stale-reasons.ts` — and reload; copying only the files that changed by hand risks leaving out a module the others import. An upgrade is a no-op by default: every patch added in this build is off until `OPENAI_OAUTH_PATCHES` is set, so an existing configuration keeps behaving as before. If you do enable the patches on Windows, add `OPENAI_OAUTH_WIN32_STORAGE=1`, otherwise `guard.json`, `usage.json`, `error-history.json` and the dashboard stay in memory or disabled — see [Optional local patches](#optional-local-patches-off-by-default).
 
 ### Do not run it beside `openai-oauth-rotation`
 
@@ -49,14 +51,14 @@ The `OpenCodeRotation` data directory is shared by both versions and is not dele
 
 - **Exact triggers.** Rotation starts only on provider `openai`: an exact error type `provider.chatgpt-limit` or `provider.chatgpt-workspace-limit`, or an account failure corroborated as described below.
 - **Account corroboration.** `provider.auth` alone never rotates. It qualifies only with the same credential confirmed, by a nested `connection.status.status === 'needs_auth'` read from a fresh inventory, or by a strict JSON code in `response.body` at `code` or `error.code` equal to exactly `subscription_sharing_invalid_user` or `chatpass_v2_invalid_authorization_context`. Near matches — trimmed, cased, prefixed or truncated codes — do not qualify.
-- **Always stop.** HTTP `403`, country/region blocks, network failures, timeouts, generic `429` or rate-limit codes and unknown payload shapes are logged and never rotate, even when another signal on the same failure would qualify.
+- **Always stop.** HTTP `403`, country/region blocks, network failures, timeouts, generic `429` or rate-limit codes and unknown payload shapes are logged and never rotate, even when another signal on the same failure would qualify. The opt-in fallback below does not override this list: it is reachable only from a plain provider error or a 5xx, never from a denial.
 - **Attribution required.** The error must belong to a specific tracked request and session. Ambiguous, unmatched, duplicated or unattributed events suppress rotation rather than guess (fail closed).
 - **Fixed exclusion upstream.** A profile that hit quota is excluded for 30 minutes (`1_800_000` ms). The window is not configurable, is not extended by repeated failures inside it (the earliest expiry wins), and is not persisted across restarts. With `OPENAI_OAUTH_PATCHES` on, the base becomes `rotationExclusionBaseMS()` and `OPENAI_OAUTH_BACKOFF` can multiply it — see [Optional local patches](#optional-local-patches-off-by-default); the earliest-expiry rule still holds.
 - **Reset on verified success.** A verified successful activation of a profile clears that profile's exclusion and failure state.
 - **Deterministic order.** Numbered profiles `#N` from `usage.json` (where it is written) are visited first in ascending order, remaining profiles after them ordered by id. Traversal is circular, starts strictly after the current profile and skips excluded profiles.
 - **Continuation.** After a verified switch the interrupted work is resumed in the same session: `/goal resume` when the failure paused a goal, otherwise one recovery message inside the same session, admitted only within the opt-in `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` window of the failure. Default `5000` ms; the value is capped at `30000` ms, so a larger setting is clamped.
 - **No unsolicited prompt.** The plugin never prompts, opens a dialog or asks for confirmation. A manual Switch in the dashboard switches profile only; it starts no prompt. Switch and resume continues work in exactly two cases: a unique fresh interruption whose Goal is paused for failure, or a deterministic chat — a root session with no fork at the interrupted assistant message.
-- **Persistence is automatic and separate.** On supported systems `rotation.log`, `error-history.json`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable, nothing is written and rotation is unaffected.
+- **Persistence is automatic and separate.** On the supported POSIX hosts `rotation.log`, `error-history.json`, `usage.json` and `usage.html` are written without any option; there is no toggle and `OPENAI_OAUTH_PATCHES` does not affect them. Where the required POSIX protections are unavailable and the Windows opt-in storage is off, nothing is written and rotation is unaffected.
 - **Deliberately absent by default:** host-credential pooling, persisted revocation guard, fallback rotation from an unattributable failure, automatic return to another credential method, long exclusions, exponential backoff, optional branch pools, guards and fallbacks, and re-enabling automatic traversal from a manual request. The opt-in patch layer can enable the pool, the guard, long exclusions and backoff — see [Optional local patches](#optional-local-patches-off-by-default); with `OPENAI_OAUTH_PATCHES` unset none of them exists.
 
 ## Options
@@ -66,7 +68,7 @@ All options are optional environment variables. The continuation and classificat
 | Variable | Type | Default | Effect |
 |---|---|---|---|
 | `OPENAI_OAUTH_PATCHES` | legacy flag | off | Master switch for the local patches. Parsed as a legacy flag: the value is trimmed and lower-cased, and the patches are off only when it is unset, empty, `0` or `false`. ` 1 `, `TRUE` and any other value enable them. |
-| `OPENAI_OAUTH_DASHBOARD` | exact raw `1` | off | Starts the private loopback dashboard. Enabled only when its raw value is exactly `1` **and** `OPENAI_OAUTH_PATCHES` is exactly `1`; `true`, padded or quoted values and every other value leave it off and nothing listens. |
+| `OPENAI_OAUTH_DASHBOARD` | exact raw `1`, or `dashboard: true` in the JSON file | off | Starts the private loopback dashboard. While the variable is present its raw value must be exactly `1` — `true`, a padded or quoted value, an empty string and every other value leave it off and hide the file. When the variable is absent, the JSON key `dashboard: true` enables it. Either way the master switch must be on too: `OPENAI_OAUTH_PATCHES` exactly `1` while that variable is present, the JSON key `patches: true` when it is absent. |
 | `OPENAI_OAUTH_RECOVERY_TIMEOUT_MS` | positive integer, milliseconds | `5000`, opt-in | Window after a quota failure in which the continuation message is admitted. Capped at `30000`; larger values are clamped. Empty, non-numeric or non-positive falls back to the default. |
 | `OPENAI_OAUTH_SYNTHETIC_USER` | boolean-ish | off | Treats synthetic `<background-result …>` messages as user input, so they close the current turn. Only meaningful with `OPENAI_OAUTH_PATCHES` enabled. |
 
@@ -79,7 +81,7 @@ export OPENAI_OAUTH_RECOVERY_TIMEOUT_MS=10000
 export OPENAI_OAUTH_SYNTHETIC_USER=1
 ```
 
-`OPENAI_OAUTH_PATCHES` is parsed as a legacy flag (trimmed, lower-cased; off only when unset, empty, `0` or `false`), while `OPENAI_OAUTH_DASHBOARD` is compared raw and untrimmed and additionally requires `OPENAI_OAUTH_PATCHES` to be exactly `1`. Both are read when the plugin starts, so export them **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted dashboard value is treated as off. The continuation and classification options are read per call.
+`OPENAI_OAUTH_PATCHES` is parsed as a legacy flag (trimmed, lower-cased; off only when unset, empty, `0` or `false`), while `OPENAI_OAUTH_DASHBOARD` is compared raw and untrimmed. The dashboard gate notes one further detail: it reads the master switch raw as well — exact `1` while `OPENAI_OAUTH_PATCHES` is present — and, only when that variable is absent, accepts the JSON key `patches: true`. Both are read when the plugin starts, so export them **before** the OpenCode server starts; setting them inside a running session does not start the listener, and a padded or quoted dashboard value is treated as off. The continuation and classification options are read per call.
 
 ## Optional local patches (off by default)
 
@@ -92,12 +94,14 @@ With `OPENAI_OAUTH_PATCHES` unset the plugin behaves exactly like upstream. The 
 | `OPENAI_OAUTH_POOL_SCOPE_RECOVERY` | off | When a pool activation produces `provider.auth` together with an `api.responses.write` scope failure, the interrupted turn is retried once after 2 s instead of being dropped. It never counts as a quota failure. |
 | `OPENAI_OAUTH_PREFER_TOKEN_SHARING` | off | On an idle inventory, moves off the pool back to a token-sharing profile. |
 | `OPENAI_OAUTH_ROTATION_EXCLUSION_MS` | numeric; `1_800_000` upstream, `18_000_000` with patches on | Base exclusion window in milliseconds. `0` disables exclusions; empty, negative or non-numeric keeps the default. |
-| `OPENAI_OAUTH_ANTIABUSE` / `OPENAI_OAUTH_AUTH_GUARD` | off | A credential whose sign-in is revoked is blocked instead of retried. The block is persisted in `guard.json` where private storage is supported and is cleared on `credential.updated`. |
+| `OPENAI_OAUTH_ANTIABUSE` / `OPENAI_OAUTH_AUTH_GUARD` | off | A credential whose sign-in is revoked is blocked instead of retried. The block is persisted in `guard.json` where private storage is supported and is cleared on `credential.updated`. The file holds ids only and is bounded at 64 KiB; reads and writes run through one in-process queue, so concurrent calls cannot interleave. |
 | `OPENAI_OAUTH_BACKOFF` | off | Exclusion windows grow 1x / 2x / 4x per consecutive failure, capped at 24 h, plus 0-15% deterministic jitter. Counters reset on a successful step. |
 | `OPENAI_OAUTH_WIN32_STORAGE` | off | Opt-in private storage on Windows, where upstream disables it. |
-| `OPENAI_OAUTH_FALLBACK_ROTATION` | off | Off by default, requires the master switch `OPENAI_OAUTH_PATCHES=1`; with both on, a step failure whose error text or code contains the account quota-rejection marker `subscription_sharing_usage_limit_exceeded` (the ChatGPT shared-subscription limit) and which is attributable to the currently active credential is a confirmed account rejection, so the plugin rotates to the next profile and logs reason `fallback`. Every other non-quota failure still stops exactly like upstream — `api_error`, `rate_limit_exceeded`, `usage_limit_reached`, `provider.rate-limit` and auth errors do not rotate (upstream tests assert this) — and the marker list lives in `FALLBACK_REJECTION_MARKERS` so it can be extended. |
+| `OPENAI_OAUTH_FALLBACK_ROTATION` | off | Off by default and inert without the master switch `OPENAI_OAUTH_PATCHES=1`. With both on, a step failure that the classifier stops as a plain `provider-error` — `provider.error`, `provider.internal` or a 5xx — and whose error text or code carries the account quota-rejection marker `subscription_sharing_usage_limit_exceeded` as a whole token (the ChatGPT shared-subscription limit) counts as a confirmed account rejection and rotates to the next profile, logging reason `fallback` — but only on one live, uniquely attributed request whose own observed credential id, epoch and time are still fresh, inside `SNAPSHOT_TTL_MS` (120 s) of the failure. It cancels no denial: `403`, a country/region block, `transport`, a timeout and a generic `429` or rate-limit code stay stopped, and only a fresh, confirmed record qualifies — a stale, duplicated, unattributed or quarantined event never switches, and the credential is never inferred from `port.active()`, the active profile or the current epoch: a missing id, time or epoch fails closed. The retry is best-effort and carries no uptime guarantee — the interrupted turn can still be lost, and whether it resumes is decided by the ordinary continuation rules. Every other non-quota failure still stops exactly like upstream — `api_error`, `rate_limit_exceeded`, `usage_limit_reached`, `provider.rate-limit` and auth errors do not rotate (upstream tests assert this) — and the marker list lives in `FALLBACK_REJECTION_MARKERS` so it can be extended. |
 
-On Windows, `guard.json`, `usage.json`, `error-history.json` and the dashboard need `OPENAI_OAUTH_WIN32_STORAGE=1`. Without it they stay in memory only or stay disabled: the guard blocks for the current process, and the usage counters and error history are not written.
+On Windows, `guard.json`, `usage.json`, `error-history.json`, `preferences.json`, the launch file and therefore the dashboard need `OPENAI_OAUTH_WIN32_STORAGE=1`. Without it they stay in memory only or stay disabled: the guard blocks for the current process and nothing about it survives a restart, while the usage counters, error history and preferences are not written. See [Data and reporting](#data-and-reporting) for what that opt-in does and does not verify.
+
+`guard.json` stays best-effort even with that opt-in, and an in-memory block is not a stored one. Reads and writes run through one queue inside the process, so calls cannot interleave there; two OpenCode processes sharing the directory are last-writer-wins, so a block stored by one is not guaranteed to be seen by the other. The file is bounded at 64 KiB. A corrupt file — invalid JSON, a wrong `version` or a wrong shape — is ignored on read and replaced by the next change. An oversized file (over 64 KiB) or an unsafe one (a symbolic link or a junction as `lstat` reports it, a file with a second hard link, or a wrong owner or mode on POSIX) is refused on read **and** on write: nothing is overwritten, the file stays until it is removed by hand, and the block lives in memory for the current process only.
 
 Example — a full local setup:
 
@@ -115,10 +119,11 @@ export OPENAI_OAUTH_BACKOFF=1
 export OPENAI_OAUTH_ROTATION_EXCLUSION_MS=18000000
 ```
 
-Leave any line out to keep that patch inert. All values are read from the process environment when the process starts, so a plugin reload alone does not pick up a changed variable; the `rotation-flags.json` file described below is re-read on every plugin reload, and a present variable still wins over it. `OPENAI_OAUTH_DASHBOARD` still needs its raw `1` and `OPENAI_OAUTH_PATCHES` at exactly `1` before the listener starts.
+Leave any line out to keep that patch inert. All values are read from the process environment when the process starts, so a plugin reload alone does not pick up a changed variable; the `rotation-flags.json` file described below is re-read on every plugin reload, and a present variable still wins over it. The dashboard gate keeps its own rule: `OPENAI_OAUTH_DASHBOARD` must be raw `1` while it is present (or `dashboard: true` in the file when it is absent), and the master switch must be on as exact `1` (or `patches: true` in the file when `OPENAI_OAUTH_PATCHES` is absent) before the listener starts.
 
 - **Environment is read at process start.** The `OPENAI_OAUTH_*` variables are read from the process environment when the server starts, so changing one needs a restart of the OpenCode app; a plugin reload alone does not pick it up.
 - **JSON config is re-read on every reload.** `rotation-flags.json` is re-read on each plugin reload, so prefer the file for live tuning: edit it, run `/reload`, done. An absent, unreadable or malformed file behaves exactly as if it were absent.
+- **The file stays small and plain.** It is read only while it is a plain single-link regular file of at most 64 KiB inside a plain directory: a symbolic link or a junction — what `lstat` reports as a link, while other reparse points are not specifically detected — an extra hard link or an oversized file keeps the built-in defaults instead of being followed or read. The probe happens once per synchronous pass, so the flag reads of one turn share it, and the parsed values are reused until the file's modification time or size changes.
 - **Environment wins over the file.** A value present in the environment takes precedence over the same key in the file, which in turn overrides the built-in default. Boolean keys accept `true` / `false` or the strings `"1"`, `"0"`, `"true"`, `"false"`; a key of the wrong type or an unknown key is ignored silently.
 - **File location and keys.** `%LOCALAPPDATA%\OpenCodeRotation\rotation-flags.json` on Windows, `~/Library/Logs/OpenCodeRotation/rotation-flags.json` on macOS, `$XDG_STATE_HOME/OpenCodeRotation/rotation-flags.json` (default `~/.local/state`) elsewhere. Keys: `patches`, `codexPool`, `codexPoolIds`, `excludeIds`, `fallbackRotation`, `poolScopeRecovery`, `preferTokenSharing`, `syntheticUser`, `antiAbuse`, `authGuard`, `backoff`, `win32Storage`, `dashboard` (boolean or string), `rotationExclusionMS`, `recoveryTimeoutMS` (number).
 - **Pool ids or labels.** `OPENAI_OAUTH_CODEX_POOL_IDS` accepts credential ids or labels. Ids are regenerated when a credential is re-created by a fresh sign-in, so labels are the more stable choice for a long-lived pool; both are matched case-insensitively, and an entry that matches nothing is simply ignored.
@@ -127,7 +132,7 @@ Leave any line out to keep that patch inert. All values are read from the proces
 
 ## Dashboard
 
-The dashboard is opt-in: it exists only when `OPENAI_OAUTH_DASHBOARD` and `OPENAI_OAUTH_PATCHES` are both present as exactly `1` (raw, untrimmed), with both read before startup. Otherwise nothing listens and the pages below are not produced.
+The dashboard is opt-in: it exists only when both its own flag and the master switch are on before startup. Each one is either the raw environment value exactly `1` (untrimmed; an empty string counts as present and off, and hides the file) or, when that variable is absent, the JSON boolean `true` in `rotation-flags.json` — `dashboard` for the dashboard, `patches` for the master switch. Otherwise nothing listens and the pages below are not produced.
 
 - **Loopback only.** The listener binds IPv4 `127.0.0.1`; it is not reachable from another host or interface.
 - **Authenticated.** Every request carries an internal capability; unauthenticated requests are rejected. The page shows no tokens, credentials or raw credential ids — only runtime-derived connection labels, kept in memory and never persisted.
@@ -154,8 +159,11 @@ The dashboard's writes are two authenticated `POST` requests. Both use the same 
 
 Autonomous rotation on a qualifying failure is governed by the `automaticTraversal` preference, which defaults to `true`. The setting applies without a restart and changes nothing else: triggers, attribution, the fixed 30-minute exclusion and `OPENAI_OAUTH_PATCHES` behave as described under [Behaviour](#behaviour).
 
-- **Storage.** `preferences.json` holds exactly `{"language":"en"|"ru","automaticTraversal":true|false}`, defaulting to `en` and `true` when absent. It is private, like the other state files.
-- **Fail closed.** A missing, malformed, oversized or unsafely permissioned `preferences.json` suppresses autonomous switching and leaves the preference controls unavailable. Read-only views keep working; the file must be repaired or removed.
+- **Storage.** `preferences.json` holds exactly `{"language":"en"|"ru","automaticTraversal":true|false}` — both keys, nothing else, at most 128 bytes. It is private, like the other state files, and on Windows needs `OPENAI_OAUTH_WIN32_STORAGE=1`.
+- **Absent is not invalid.** A `preferences.json` that does not exist is the normal first-run state, not an error: the plugin uses `en` and `true`, autonomous switching stays allowed, the preference controls work, and the file is created by the first save. Nothing is written by a read.
+- **`{}` is invalid, not "reset".** A file that exists but does not carry the exact valid pair — `{}`, `{"language":"en"}` without the toggle, an extra key, `{not valid json`, more than 128 bytes, a symbolic link or a file with the wrong permissions — fails closed: both preferences read as unknown, autonomous switching is suppressed and the preference controls stay unavailable. Read-only views keep working. The plugin never rewrites such a file, and a dashboard save cannot repair it, because the save is refused for the same reason the read is — it stays broken until you repair or remove it by hand.
+- **Repairing it by hand.** Write back exactly the documented pair — for example the default `{"language":"en","automaticTraversal":true}` plus a trailing newline, the same bytes the plugin writes itself — or restore the previous copy from a backup. Keep it a plain single-link file of at most 128 bytes with owner-only permissions where the platform has them. Deleting it is equally valid, because an absent file means the defaults. Do not "reset" it with `{}`: that is the invalid state, not the empty one.
+- **No reload for reads, one reload for the gate.** Every preference read re-opens the file (the observer's `getPreferences` re-reads it instead of caching), so a repaired file is visible to the dashboard and to the preference controls on the next request without a restart. The copy the rotation gate consults is kept in memory in `index.ts`: a dashboard save replaces it immediately, it is refreshed at plugin start and on a dashboard preference read, and a hand-edited file alone does not reach it until one of those happens — so after a hand repair run `/reload`, or restart the server, to be sure autonomous switching is back on.
 - **On (default).** A qualifying quota failure or a confirmed `provider.auth` account failure switches profiles automatically.
 - **Off.** The failure is still logged, but no profile switches on its own. A unique resumable interruption is retained, and manual Switch and Switch and resume stay available: manual switching is never gated by this preference.
 - **Bounded traversal.** With the preference off, `POST /next` with `resume: false` activates the next circular eligible connected OAuth profile, skipping the active profile and anything unavailable, excluded or not selectable. It may report `Profile activated. Quota not verified.` and sends no test prompt.
@@ -165,9 +173,11 @@ Autonomous rotation on a qualifying failure is governed by the `automaticTravers
 
 ## Data and reporting
 
-Local reporting is automatic, not configurable, and is **off on Windows** and on any host where the required POSIX protections are unavailable — owner-only permissions, no-follow opens and atomic temp-plus-rename writes. Where those protections cannot be guaranteed, nothing is written: `rotation.log`, `error-history.json`, `usage.json` and `usage.html` do not exist. Rotation, exclusions, continuation and quota detection run independently of this and are unaffected. No variable enables or disables reporting, and `OPENAI_OAUTH_PATCHES` does not affect it.
+Local reporting is automatic and not configurable. It is on for the supported POSIX hosts — owner-only permissions, no-follow opens and atomic temp-plus-rename writes — and on Windows only through the opt-in `OPENAI_OAUTH_WIN32_STORAGE=1` patch. Where neither applies, nothing is written: `rotation.log`, `error-history.json`, `usage.json` and `usage.html` do not exist. Rotation, exclusions, continuation and quota detection run independently of this and are unaffected; on a POSIX host no variable enables or disables reporting.
 
-On supported systems, `OpenCodeRotation` lives in the platform state/log location; the root guide describes how it is resolved.
+On Windows the opt-in storage is checked for path substitution rather than for permissions. Node cannot pass `O_NOFOLLOW` there, so `storage-safety.ts` re-checks the final data directory and each file with `lstat` behind every open: a symbolic link or a directory junction is refused as `lstat` reports it (other reparse points are not specifically detected), a file must be a single-link regular file (a second hard link is refused), and a descriptor that is already open must report the same `dev`/`ino` identity as the path. A refusal is handled like a missing safe location — the write is skipped and rotation continues. This is **not** an owner or ACL check: Windows exposes no POSIX owner uid and reports mode `0o666`, so nothing here proves that the directory belongs to the current account or that another local account cannot read it. Treat a Windows store as private by convention, not by verification, and make it private before enabling the opt-in: restrict the access control list of `OpenCodeRotation` to your own account and the trusted system services that need it. The plugin never reads or changes an ACL itself, and this guide gives no command for it.
+
+On the supported POSIX hosts, `OpenCodeRotation` lives in the platform state/log location; the root guide describes how it is resolved.
 
 | File | Contents |
 |---|---|
@@ -186,7 +196,7 @@ No tokens, email addresses or raw credential ids are written to these files. Pro
 - Only the `openai` provider is handled.
 - Token-sharing account limits are not exposed by the API, so the plugin reacts to the error, not to remaining quota.
 - When every profile is excluded, automatic rotation stops and waits for an exclusion to expire. A manual switch is available only through the opt-in dashboard.
-- On Windows and where the required POSIX protections are unavailable, no report or statistics files are produced, so `#N` numbering and usage history are unavailable there; rotation itself still works.
+- Without `OPENAI_OAUTH_WIN32_STORAGE=1` on Windows, and where the required POSIX protections are unavailable, no report or statistics files are produced, so `#N` numbering and usage history are unavailable there; rotation itself still works.
 - Statistics are derived from OpenCode events, an estimate rather than OpenAI billing data; some requests land in `unattributed`.
 - Only `language` and `automaticTraversal` are runtime preferences. The recovery window, the exclusion and the environment flags are not dashboard controls.
 - Because `model.request` carries no user message id or text, a recovered turn can only be linked to the single next primary request in the same session, agent and model; lineage tracking for a goal-resumed request followed across a manual bounded traversal is not tracked, while `/goal resume` itself is unchanged and not removed.
@@ -196,7 +206,7 @@ No tokens, email addresses or raw credential ids are written to these files. Pro
 
 ## Diagnostics
 
-Reporting exists only on supported systems; on Windows or without the required POSIX protections there is no log to read and switching must be observed from the session itself.
+Reporting exists only on the supported POSIX hosts and on Windows with `OPENAI_OAUTH_WIN32_STORAGE=1`; elsewhere there is no log to read and switching must be observed from the session itself.
 
 ```bash
 tail -n 20 <OpenCodeRotation>/rotation.log
@@ -216,10 +226,28 @@ Common reasons for seeing no switch:
 - The error was not `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit` (for example a plain `429` or a timeout).
 - Another rotation was already in progress; concurrent switches are suppressed.
 - `automaticTraversal` is off in `preferences.json`, so the failure was logged without an automatic switch; use Next or a manual switch.
-- `preferences.json` is unreadable, malformed or oversized, which also suppresses autonomous switching.
+- `preferences.json` is unreadable, malformed, oversized or an empty `{}` object, which also suppresses autonomous switching; see [Automatic traversal](#automatic-traversal) for the safe repair.
 - The old `openai-oauth-rotation` plugin is still installed. Remove it and run `/reload`.
 
 Plugin load errors are reported in the OpenCode log; see the root guide for its location.
+
+## Testing
+
+The repository root holds the pinned toolchain and the test runner; the plugin directory itself is the flat `.ts` set documented above.
+
+```bash
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+```
+
+`npm test` runs `node tools/test-isolated.mjs`, which gives every run a temporary profile root and strips every `OPENAI_OAUTH_*` variable, then discovers every `tests/opencode-gpt-rotation*.test.ts`. To run a single file, pass it from the repository root:
+
+```bash
+node tools/test-isolated.mjs tests/opencode-gpt-rotation-storage-safety.test.ts
+```
+
+A bare file name is accepted; a path outside `tests/` or a name that is not a rotation test is refused. Edit the sources in the plugin directory, never the installed copy under the OpenCode config directory.
 
 ## Removal
 

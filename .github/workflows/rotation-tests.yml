@@ -1,0 +1,53 @@
+name: rotation-tests
+
+# Type-checks and runs the isolated rotation test suite on both supported
+# runners. No repository secrets are used and nothing beyond a checkout plus
+# Node.js and the pinned dev dependencies is needed, so the job also runs on
+# pull requests from forks.
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rotation-tests:
+    name: rotation-tests (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+        # 22.x; the pinned dev dependencies require Node.js 22.15 or newer.
+        node:
+          - "22.24.0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Type-check
+        timeout-minutes: 15
+        run: npm run typecheck
+
+      - name: Run isolated rotation tests
+        timeout-minutes: 20
+        run: node tools/test-isolated.mjs

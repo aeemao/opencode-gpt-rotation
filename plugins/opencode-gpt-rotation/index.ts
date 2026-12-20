@@ -40,6 +40,7 @@ import {
   type RecoveryEvidence,
   type RecoveryReason,
 } from './reporting.ts'
+import { isStaleReason } from './stale-reasons.ts'
 import { localUsage } from './usage.ts'
 import {
   GOAL_SETTLE_MS,
@@ -120,6 +121,8 @@ const CODEX_POOL_SETTLE_MS = 2000
 const POOL_SCOPE_AUTH_TYPE = 'provider.auth'
 /** The only scope marker that justifies a pool-scope recovery. */
 const POOL_SCOPE_SCOPE_MARKER = 'api.responses.write'
+/** The only structured pool code that may promote a generic rate limit. */
+const POOL_ALL_ACCOUNTS_RATE_LIMITED = 'all_accounts_rate_limited'
 
 const EVENT_DEDUP_KEY = Symbol.for('openai-oauth-rotation.event-dedup.v1')
 const DASHBOARD_STATE_KEY = Symbol.for('openai-oauth-rotation.dashboard.v1')
@@ -227,15 +230,51 @@ const FALLBACK_REJECTION_MARKERS = [
   'subscription_sharing_usage_limit_exceeded',
 ] as const
 
+/** A marker only counts as a whole token, never as part of a longer code. */
+const MARKER_TOKEN_CHAR = /[a-z0-9_]/
+
+function carriesExactMarker(haystack: string, marker: string): boolean {
+  let from = 0
+  for (;;) {
+    const at = haystack.indexOf(marker, from)
+    if (at < 0) return false
+    const before = at > 0 ? haystack[at - 1] : ''
+    const after = haystack.slice(at + marker.length, at + marker.length + 1)
+    if (!MARKER_TOKEN_CHAR.test(before) && !MARKER_TOKEN_CHAR.test(after)) {
+      return true
+    }
+    from = at + 1
+  }
+}
+
 /**
- * True only when the failure text carries an explicit account-quota
- * rejection. `errorText` already folds `message`, `detail` and `code`, so a
- * record `code` field is covered as well.
+ * The one positive predicate shared by both fallback paths.
+ *
+ * It accepts only the shape the classifier itself confirmed as a plain
+ * `provider-error` stop — `provider.error` / `provider.internal` or a 5xx —
+ * and only when the sanitized text carries a marker as a whole token.
+ * `errorText` folds `message`, `detail` and `code`, so a record `code` counts,
+ * but only exactly.
+ *
+ * Every denial the classifier owns maps to another stop cause: `403` is
+ * `forbidden`, country/region is `region-restricted`, network is `transport`,
+ * a timeout is `timeout`, a generic `429` or rate-limit code is `rate-limit`,
+ * an arbitrary code or an unknown shape is `unknown`, a malformed one is
+ * `invalid-error`, and an auth failure is `confirm-account` or `eligible`.
+ * None of them can be overridden by rejection text, and an eligible quota
+ * keeps its own independent path instead of being duplicated here.
  */
-function fallbackRejectionSignal(error: unknown): boolean {
+function fallbackRejectionSignal(
+  classification: Classification,
+  error: unknown,
+): boolean {
+  if (classification.decision !== 'stop') return false
+  if (classification.cause !== 'provider-error') return false
   const haystack = errorText(error).toLowerCase()
   if (haystack.length === 0) return false
-  return FALLBACK_REJECTION_MARKERS.some((marker) => haystack.includes(marker))
+  return FALLBACK_REJECTION_MARKERS.some((marker) =>
+    carriesExactMarker(haystack, marker),
+  )
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -1247,15 +1286,16 @@ export default Plugin.define({
     }
 
     // TEMPORARY diagnostics: name the check behind a stale quota suppression so
-    // it can be attributed from `rotation.log` alone. Only the check name is
-    // reported, never a credential id (Invariant 8).
+    // it can be attributed from `rotation.log` alone. Only a fixed allowlisted
+    // code is reported, never a credential id or a raw reason string
+    // (Invariant 8).
     const emitStaleDetail = (result: {
       outcome: string
       why?: string
     }): void => {
       if (result.outcome !== 'stale') return
-      const raw = typeof result.why === 'string' ? result.why : ''
-      const why = /^[a-z0-9-]{1,64}$/.test(raw) ? raw : 'unknown'
+      const raw: unknown = result.why
+      const why = isStaleReason(raw) ? raw : 'unknown'
       emit({ reason: 'stale-detail', detail: `dispatch-stale:${why}` })
     }
 
@@ -2073,11 +2113,12 @@ export default Plugin.define({
         }
       }
       const timeValid = !timeConflict && idleAt !== undefined
-      const idle = timeValid
-        ? busy === undefined
-          ? true
-          : idleAt >= busy
-        : false
+      const idle =
+        timeValid && idleAt !== undefined
+          ? busy === undefined
+            ? true
+            : idleAt >= busy
+          : false
       return { session, idle, timeValid }
     }
 
@@ -2922,7 +2963,9 @@ export default Plugin.define({
         return false
       }
       const now = Date.now()
-      const deadline = deadlineOverride ?? now + recoveryTimeoutMS()
+      // The default window starts at the failure, exactly like upstream, not
+      // at the moment the schedule runs: a late replay must not widen it.
+      const deadline = deadlineOverride ?? failureAt + recoveryTimeoutMS()
       if (!(deadline > now)) {
         reportRecovery('expired')
         return false
@@ -4146,33 +4189,48 @@ export default Plugin.define({
      * the failure carries no explicit quota signal, so the same request is
      * retried on the next profile. Opt-in, master-switch gated, best-effort and
      * never throws.
+     *
+     * The attribution is never repaired here. A missing credential id, time or
+     * epoch fails closed instead of being replaced by `port.active()`,
+     * `Date.now()` or `gate.epoch`: a late failure must not borrow whichever
+     * profile is active now, or the current epoch, as evidence of its author.
      */
     const dispatchFallbackRotation = async (
       errorType: string,
       seedBase: RecoverySeedBase | undefined,
+      observation: {
+        credentialID: string
+        observedAt: number
+        observedEpoch: number
+      },
       failureAt: number,
-      observedID?: string,
     ): Promise<void> => {
       if (!fallbackRotationEnabled() || seedBase === undefined) return
       if (disabled || gate.busy) return
       // The revoked-auth guard owns `provider.auth`; this path never takes it.
       if (errorType.length === 0 || errorType === 'provider.auth') return
+      const credentialID = acceptedOAuthID(observation.credentialID)
+      if (credentialID === undefined) return
+      if (
+        !Number.isFinite(observation.observedAt) ||
+        !Number.isFinite(observation.observedEpoch)
+      ) {
+        return
+      }
+      // The failure keeps its original epoch and time, so a snapshot taken
+      // before a switch stops qualifying instead of being refreshed here.
+      if (observation.observedEpoch !== gate.epoch) return
+      if (observation.observedAt > failureAt) return
+      if (failureAt - observation.observedAt > SNAPSHOT_TTL_MS) return
       try {
-        let currentID = observedID
-        if (currentID === undefined || currentID.length === 0) {
-          const active = await port.active()
-          if (disabled || gate.busy) return
-          currentID = asProfile(active)?.id
-        }
-        if (currentID === undefined || currentID.length === 0) return
         emit({ reason: 'fallback' })
         await dispatchQuota(
           {
             providerID: OPENAI,
             type: errorType,
-            observedCredentialID: currentID,
-            observedEpoch: gate.epoch,
-            observedAt: failureAt,
+            observedCredentialID: credentialID,
+            observedEpoch: observation.observedEpoch,
+            observedAt: observation.observedAt,
           },
           'quota',
           seedBase,
@@ -5091,6 +5149,49 @@ export default Plugin.define({
       return true
     }
 
+    /**
+     * Structured confirmation of a pool-wide `all_accounts_rate_limited`.
+     *
+     * Only the parsed `response.body` JSON may confirm it: `code`, or a nested
+     * `error.code`, must equal the pool marker exactly, and a body without a
+     * code, with disagreeing codes, with a non-string code, with an array of
+     * codes or that does not parse fails closed. A bare `429`, a message or any
+     * other free text never confirms a pool exhaustion.
+     */
+    const poolRateLimitConfirmed = (error: unknown): boolean => {
+      if (!isRecord(error)) return false
+      // A plain 429 is the generic denial itself: no promotion on that status.
+      if (error.status === 429) return false
+      const response = error.response
+      if (!isRecord(response)) return false
+      const body = response.body
+      if (typeof body !== 'string') return false
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+        return false
+      }
+      if (!isRecord(parsed)) return false
+      const codes: string[] = []
+      let malformed = false
+      const collect = (container: Record<string, unknown>): void => {
+        if (!Object.prototype.hasOwnProperty.call(container, 'code')) return
+        const value = container.code
+        if (typeof value === 'string') codes.push(value)
+        else malformed = true
+        if (Array.isArray(container.codes)) malformed = true
+      }
+      collect(parsed)
+      if (Object.prototype.hasOwnProperty.call(parsed, 'error')) {
+        const nested = parsed.error
+        if (Array.isArray(nested)) malformed = true
+        else if (isRecord(nested)) collect(nested)
+      }
+      if (malformed || codes.length === 0) return false
+      return codes.every((code) => code === POOL_ALL_ACCOUNTS_RATE_LIMITED)
+    }
+
     const handleStepFailed = (
       data: unknown,
       failureAtOverride?: number,
@@ -5106,9 +5207,16 @@ export default Plugin.define({
         replay?.classification ?? classifyFailure(data.error)
       // A pool-wide `all_accounts_rate_limited` reaches the host as a plain
       // `provider.rate-limit` on the synthetic pool profile, which the failure
-      // classifier stops. Only an explicit member list plus the pool flag turns
-      // it into an eligible rotation; anywhere else it still stops.
-      if (classification.decision === 'stop') {
+      // classifier stops. Only that generic rate-limit stop — never a `403`,
+      // a country/region block, a transport, timeout or a 5xx deny — plus an
+      // explicit member list and the pool flag turns it into an eligible
+      // rotation; anywhere else it still stops. The pool code is the only
+      // promotion, and it counts only when the parsed `response.body` names it
+      // exactly: a bare `429` without that structured confirmation stops.
+      if (
+        classification.decision === 'stop' &&
+        classification.cause === 'rate-limit'
+      ) {
         const poolObservedID = observationCredentialID(
           data,
           text(data.sessionID),
@@ -5118,7 +5226,10 @@ export default Plugin.define({
           isRecord(data.error) && typeof data.error.type === 'string'
             ? data.error.type
             : ''
-        if (poolRateLimitEligible(poolErrorType, poolObservedID ?? '')) {
+        if (
+          poolRateLimitEligible(poolErrorType, poolObservedID ?? '') &&
+          poolRateLimitConfirmed(data.error)
+        ) {
           classification = { decision: 'eligible', cause: 'quota' }
         }
       }
@@ -5269,66 +5380,15 @@ export default Plugin.define({
           activityMark: activity.get(sessionID) ?? 0,
         }
       }
-      // Quarantined gate or retirement: the failure can still belong to one
-      // uniquely attributed step, so the opt-in fallback layer recovers it the
-      // way the ambiguous path does. Without the flag nothing changes.
-      const recoverQuarantinedQuota = (): void => {
-        if (!fallbackRotationEnabled()) return
-        const quarantined = sessions.get(sessionID)
-        const quarantinedStep = quarantined?.steps.get(assistantMessageID)
-        const currentID =
-          acceptedOAuthID(quarantinedStep?.request?.observedCredentialID) ??
-          acceptedOAuthID(quarantinedStep?.credentialID)
-        // TEMPORARY diagnostics
-        emit({
-          reason: 'stale-detail',
-          detail: suppressedDetail(quarantined, 'quarantine:', currentID),
-        })
-        // Both quarantine exits usually run without a tracked session: the
-        // failure reached the gate through the global window, so there is no
-        // step to attribute it against. The opt-in fallback layer still
-        // recovers an explicit account-rejection marker here, because it is
-        // attributable to the currently active credential; every other guard
-        // stays with `dispatchFallbackRotation`. The seed is degraded on
-        // purpose: no agent or model is known without the session record.
-        if (quarantined === undefined) {
-          if (
-            fallbackRejectionSignal(data.error) &&
-            (preRequest === undefined || preRequest.terminal)
-          ) {
-            const degradedSeed: RecoverySeedBase = {
-              sessionID,
-              assistantMessageID,
-              agent: '',
-              model: { providerID: OPENAI, id: '' },
-              activityMark: activity.get(sessionID) ?? 0,
-            }
-            void dispatchFallbackRotation(fallbackErrorType, degradedSeed, now)
-          }
-          return
-        }
-        if (
-          currentID !== undefined &&
-          quarantined !== undefined &&
-          quarantinedStep !== undefined &&
-          !quarantined.requests.some((item) => !item.terminal) &&
-          [...quarantined.steps.values()].filter((item) => !item.terminal)
-            .length === 1 &&
-          quarantinedStep.providerID === OPENAI
-        ) {
-          void dispatchFallbackRotation(
-            rawErrorType ?? '',
-            seedBaseFor(quarantinedStep),
-            now,
-            currentID,
-          )
-        }
-      }
+      // A quarantined gate or a retired step means the failure can no longer be
+      // attributed to a live, uniquely bound request. The opt-in fallback layer
+      // must not re-switch here and never synthesises a seed: a stale event may
+      // belong to another profile, so the only safe disposition is a
+      // suppression with the upstream release and reporting below.
       if (now < globalQuarantineUntil) {
         releaseRequestGrant(preRequest)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: 'quarantine' })
-        recoverQuarantinedQuota()
         return
       }
       const retirement = retired.get(sessionID)
@@ -5343,7 +5403,6 @@ export default Plugin.define({
           releaseRequestGrant(preRequest)
           updateObservation(observation, 'suppressed')
           if (reportFailure) emit({ reason: 'quarantine' })
-          recoverQuarantinedQuota()
           return
         }
       }
@@ -5371,27 +5430,79 @@ export default Plugin.define({
           observeStepTerminal(sessionID, session, step, true, data.tokens, now)
         }
         if (fallbackRotationEnabled()) {
+          const fallbackRequest = step.request
+          // The credential is taken from the original records only. A step
+          // that names its own credential must agree with the request it was
+          // bound to: both sides accepted and exactly equal, otherwise the
+          // pair is refused instead of one side being preferred. A missing or
+          // rejected observed id fails closed the same way.
+          const fallbackObservedID = acceptedOAuthID(
+            fallbackRequest?.observedCredentialID,
+          )
+          const fallbackStepID =
+            step.credentialID === undefined
+              ? undefined
+              : acceptedOAuthID(step.credentialID)
           const ambiguousID =
-            acceptedOAuthID(step.request?.observedCredentialID) ??
-            acceptedOAuthID(step.credentialID)
+            fallbackRequest === undefined
+              ? fallbackStepID
+              : step.credentialID === undefined
+                ? fallbackObservedID
+                : fallbackObservedID !== undefined &&
+                    fallbackObservedID === fallbackStepID
+                  ? fallbackObservedID
+                  : undefined
           // TEMPORARY diagnostics
           emit({
             reason: 'stale-detail',
             detail: suppressedDetail(session, 'ambiguous:', ambiguousID),
           })
+          // Every fallback runs on evidence taken from the original records. A
+          // bound request, when present, must still be live and ready and agree
+          // with the step on session, agent, provider, model and ids; the step
+          // must be the only live one, with no other live request and no
+          // duplicate delivery. A foreign epoch, a terminal step or a request
+          // that disagrees all fail closed instead of guessing.
+          const requestAttributable =
+            fallbackRequest === undefined ||
+            (fallbackRequest.credentialState === 'ready' &&
+              !fallbackRequest.terminal &&
+              fallbackRequest.sessionID === sessionID &&
+              fallbackRequest.agent === step.agent &&
+              fallbackRequest.providerID === step.providerID &&
+              fallbackRequest.modelID === step.modelID &&
+              fallbackRequest.stepID === assistantMessageID &&
+              fallbackRequest.observedEpoch === step.observedEpoch &&
+              acceptedOAuthID(fallbackRequest.observedCredentialID) ===
+                ambiguousID)
           if (
+            seedBase !== undefined &&
             ambiguousID !== undefined &&
+            !duplicateEvent &&
+            fallbackRejectionSignal(classification, data.error) &&
+            requestAttributable &&
+            !step.terminal &&
+            step.providerID === OPENAI &&
+            step.observedEpoch === gate.epoch &&
             !session.requests.some((item) => !item.terminal) &&
             [...session.steps.values()].filter((item) => !item.terminal)
-              .length === 1 &&
-            step.providerID === OPENAI &&
-            seedBase !== undefined
+              .length === 1
           ) {
             void dispatchFallbackRotation(
               rawErrorType ?? '',
               seedBase,
+              {
+                credentialID: ambiguousID,
+                observedAt:
+                  fallbackRequest !== undefined
+                    ? fallbackRequest.observedAt
+                    : step.observedAt,
+                observedEpoch:
+                  fallbackRequest !== undefined
+                    ? fallbackRequest.observedEpoch
+                    : step.observedEpoch,
+              },
               now,
-              ambiguousID,
             )
           }
         }
@@ -5558,13 +5669,11 @@ export default Plugin.define({
         grant === undefined &&
         suppression === undefined
       ) {
-        // TEMPORARY diagnostics for stale grants; remove after root cause is known
+        // TEMPORARY diagnostics for stale grants; remove after root cause is known.
+        // Only fixed codes are collected: a step id or a variant string is a raw
+        // identifier and must never be reported, so a mismatch is named by its
+        // code alone (Invariant 8).
         const staleChecks: string[] = []
-        const staleID = (value: unknown): string => {
-          if (typeof value !== 'string' || value.length === 0) return '?'
-          const safe = value.replace(/[^A-Za-z0-9._-]/g, '')
-          return safe.length > 0 ? safe.slice(0, 24) : '?'
-        }
         if (request === undefined || requestGrant === undefined) {
           staleChecks.push('no-grant')
         } else {
@@ -5604,9 +5713,7 @@ export default Plugin.define({
             assistantMessageID.length > 0 &&
             staleExpectedStep !== assistantMessageID
           ) {
-            staleChecks.push(
-              `step-id(expected=${staleID(staleExpectedStep)},got=${staleID(assistantMessageID)})`,
-            )
+            staleChecks.push('step-id')
           }
           const staleVariant = requestGrant.binding.model.variant
           if (
@@ -5614,38 +5721,17 @@ export default Plugin.define({
             failureVariant !== undefined &&
             failureVariant !== staleVariant
           ) {
-            staleChecks.push(
-              `variant(expected=${staleID(staleVariant)},got=${staleID(failureVariant)})`,
-            )
+            staleChecks.push('variant')
           }
         }
         emit({
           reason: 'stale-detail',
           detail: staleChecks.length === 0 ? 'none' : staleChecks.join(','),
         })
-        if (fallbackRotationEnabled()) {
-          const staleCurrentID =
-            acceptedOAuthID(request?.observedCredentialID) ??
-            acceptedOAuthID(step.credentialID)
-          // TEMPORARY diagnostics
-          emit({
-            reason: 'stale-detail',
-            detail: suppressedDetail(session, 'stale-recovery:', staleCurrentID),
-          })
-          if (
-            staleCurrentID !== undefined &&
-            !session.requests.some((item) => !item.terminal) &&
-            step.providerID === OPENAI &&
-            seedBase !== undefined
-          ) {
-            void dispatchFallbackRotation(
-              rawErrorType ?? '',
-              seedBase,
-              now,
-              staleCurrentID,
-            )
-          }
-        }
+        // A stale grant means the request lost its traversal binding before the
+        // failure landed. The fallback layer never retries the switch here: the
+        // grant, the epoch or the target moved, so the event can no longer be
+        // attributed to the profile it claims, and re-dispatching would guess.
         releaseTraversal(requestGrant)
         detachStep(sessionID, session, assistantMessageID, now)
         const remaining = sessions.get(sessionID)
@@ -5696,11 +5782,20 @@ export default Plugin.define({
         }
         confirmationClaim = Object.freeze(claim)
       }
-      // `detachStep` retires the request below, so the stop-path fallback gate
-      // can no longer read `request.terminal`: the live state, sampled here
-      // while the failure is still attached to the step, is what proves the
-      // failure belongs to the currently active request.
+      // `detachStep` retires the request and deletes the step below, so the
+      // stop-path fallback gate samples the live shape here, while the failure
+      // is still attached: the request's terminal state, the step's liveness,
+      // that this step is the only live one and that no other request is live.
       const requestWasTerminal = request?.terminal === true
+      const stepWasLive = !step.terminal
+      const stepIsOnlyLiveStep =
+        stepWasLive &&
+        ![...session.steps.values()].some(
+          (item) => item !== step && !item.terminal,
+        )
+      const noOtherLiveRequest = !session.requests.some(
+        (item) => item !== request && !item.terminal,
+      )
       detachStep(sessionID, session, assistantMessageID, now)
       const remaining = sessions.get(sessionID)
       if (remaining !== undefined) {
@@ -5716,18 +5811,41 @@ export default Plugin.define({
       if (!reportable) {
         // A `stop` classification alone never rotates: only an explicit
         // account-rejection signal unlocks the opt-in fallback, and only on a
-        // read-only, uniquely attributed request for this step. The request is
-        // already retired by `detachStep` above, so its live terminal state is
-        // the `requestWasTerminal` sample, not the stale record.
+        // live, uniquely attributed request for a single live step with the
+        // original epoch, time and ids. The request is already retired by
+        // `detachStep` above, so its live terminal state is the
+        // `requestWasTerminal` sample, not the stale record.
+        const fallbackObservedID =
+          request === undefined
+            ? undefined
+            : acceptedOAuthID(request.observedCredentialID)
+        const fallbackStepID =
+          step.credentialID === undefined
+            ? undefined
+            : acceptedOAuthID(step.credentialID)
+        // An accepted id is mandatory, and a step naming its own credential
+        // must match the observed one exactly; a rejected or disagreeing pair
+        // fails closed instead of one side being preferred.
+        const fallbackCredentialID =
+          fallbackObservedID === undefined
+            ? undefined
+            : step.credentialID === undefined ||
+                fallbackObservedID === fallbackStepID
+              ? fallbackObservedID
+              : undefined
         if (
           fallbackRotationEnabled() &&
-          fallbackRejectionSignal(data.error) &&
+          fallbackRejectionSignal(classification, data.error) &&
+          fallbackCredentialID !== undefined &&
           !duplicateEvent &&
+          stepWasLive &&
+          stepIsOnlyLiveStep &&
+          noOtherLiveRequest &&
           request !== undefined &&
           !requestWasTerminal &&
           request.credentialState === 'ready' &&
-          typeof request.observedCredentialID === 'string' &&
-          request.observedCredentialID.length > 0 &&
+          typeof request.observedAt === 'number' &&
+          Number.isFinite(request.observedAt) &&
           step.providerID === OPENAI &&
           request.sessionID === sessionID &&
           request.agent === step.agent &&
@@ -5736,7 +5854,16 @@ export default Plugin.define({
           request.stepID === assistantMessageID &&
           sameCurrentEpoch(step, request)
         ) {
-          void dispatchFallbackRotation(fallbackErrorType, seedBase, now)
+          void dispatchFallbackRotation(
+            fallbackErrorType,
+            seedBase,
+            {
+              credentialID: fallbackCredentialID,
+              observedAt: request.observedAt,
+              observedEpoch: request.observedEpoch,
+            },
+            now,
+          )
         }
         releaseRequestGrant(request)
         return
@@ -5744,8 +5871,6 @@ export default Plugin.define({
       if (recoverPoolScopeFailure(rawErrorType ?? '', data.error, seedBase, now))
         return
       if (suppression !== undefined) {
-        if (suppression === 'unmatched-no-request') {
-        }
         releaseRequestGrant(request)
         updateObservation(observation, 'suppressed')
         if (reportFailure) emit({ reason: suppression })
@@ -5799,13 +5924,9 @@ export default Plugin.define({
       } else if (grant !== undefined) {
         releaseTraversal(grant)
       }
-      if (
-        fallbackRotationEnabled() &&
-        failure !== undefined &&
-        fallbackRejectionSignal(data.error)
-      ) {
-        void dispatchFallbackRotation(fallbackErrorType, seedBase, now)
-      }
+      // No second dispatch after an `eligible` or `confirm-account` failure:
+      // those paths already own the rotation attempt, and a fallback on top of
+      // them would switch twice for one event.
     }
 
     const handleStepEnded = (data: unknown): void => {

@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,6 +25,37 @@ import {
 const FIXED_AT = 1_700_000_000_000;
 const LOG_LIMIT = 256 * 1024;
 
+/** The OS the tests actually run on; only it decides whether a write happens. */
+const HOST = process.platform;
+
+/**
+ * Win32 keeps private state only when the master patch switch and the win32
+ * storage flag are both exactly `1`. Every write in this file therefore runs
+ * with them set and restores the previous values afterwards, so no flag leaks
+ * into a neighbouring test. POSIX needs no flag and its environment is left
+ * untouched.
+ */
+const STORAGE_FLAGS: ReadonlyArray<readonly [string, string]> = [
+  ["OPENAI_OAUTH_PATCHES", "1"],
+  ["OPENAI_OAUTH_WIN32_STORAGE", "1"],
+];
+
+async function withStorageFlags<T>(run: () => Promise<T>): Promise<T> {
+  if (HOST !== "win32") return run();
+  const saved = STORAGE_FLAGS.map(
+    ([name]) => [name, process.env[name]] as const,
+  );
+  for (const [name, value] of STORAGE_FLAGS) process.env[name] = value;
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 const activatedEvent = (from = 1, to = 2) => ({
   reason: "quota",
   result: { outcome: "activated", from, to, verified: to },
@@ -32,7 +64,7 @@ const activatedEvent = (from = 1, to = 2) => ({
 async function withTempDir<T>(run: (root: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "opencode-gpt-rotation-report-"));
   try {
-    return await run(root);
+    return await withStorageFlags(() => run(root));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -44,6 +76,30 @@ async function readLog(directory: string): Promise<string> {
 
 function modeOf(value: number): number {
   return value & 0o777;
+}
+
+/**
+ * POSIX keeps the owner-only mode requirement. Win32 reports `0o666` for every
+ * file and directory, so the equivalent private-storage invariant there is a
+ * plain entry that is not a link and carries exactly one hard link.
+ */
+function assertPrivateFile(info: Stats, message: string): void {
+  assert.equal(info.isSymbolicLink(), false, message);
+  assert.equal(info.isFile(), true, message);
+  assert.equal(info.nlink, 1, message);
+  if (HOST !== "win32") assert.equal(modeOf(info.mode), 0o600, message);
+}
+
+function assertPrivateDirectory(info: Stats, message: string): void {
+  assert.equal(info.isSymbolicLink(), false, message);
+  assert.equal(info.isDirectory(), true, message);
+  if (HOST !== "win32") assert.equal(modeOf(info.mode), 0o700, message);
+}
+
+/** Owner-mask check kept for POSIX; win32 exposes no POSIX mode at all. */
+function assertPosixMode(info: Stats, expected: number, message: string): void {
+  if (HOST === "win32") return;
+  assert.equal(modeOf(info.mode), expected, message);
 }
 
 describe("formatEvidence", () => {
@@ -147,7 +203,7 @@ describe("createReporter logging", () => {
       const directory = join(root, "state");
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async () => undefined,
       });
@@ -156,10 +212,10 @@ describe("createReporter logging", () => {
       assert.ok(pending instanceof Promise);
       await pending;
 
-      const directoryStat = await stat(directory);
-      const logStat = await stat(join(directory, "rotation.log"));
-      assert.equal(modeOf(directoryStat.mode), 0o700);
-      assert.equal(modeOf(logStat.mode), 0o600);
+      const directoryStat = await lstat(directory);
+      const logStat = await lstat(join(directory, "rotation.log"));
+      assertPrivateDirectory(directoryStat, "private log directory");
+      assertPrivateFile(logStat, "private log file");
 
       const content = await readLog(directory);
       assert.ok(content.includes("quota"));
@@ -172,7 +228,7 @@ describe("createReporter logging", () => {
       const directory = join(root, "state");
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async () => undefined,
       });
@@ -202,7 +258,7 @@ describe("createReporter logging", () => {
       const directory = join(root, "state");
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async () => undefined,
       });
@@ -239,7 +295,7 @@ describe("createReporter logging", () => {
 
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async () => undefined,
       });
@@ -248,15 +304,15 @@ describe("createReporter logging", () => {
       const backupPath = `${logPath}.1`;
       const backup = await readFile(backupPath, "utf8");
       const current = await readLog(directory);
-      const backupStat = await stat(backupPath);
-      const logStat = await stat(logPath);
+      const backupStat = await lstat(backupPath);
+      const logStat = await lstat(logPath);
 
       assert.equal(backup.length, LOG_LIMIT);
       assert.equal(backup, "O".repeat(LOG_LIMIT));
       assert.ok(current.includes("unmatched"));
       assert.ok(current.length < LOG_LIMIT);
-      assert.equal(modeOf(backupStat.mode), 0o600);
-      assert.equal(modeOf(logStat.mode), 0o600);
+      assertPrivateFile(backupStat, "private backup file");
+      assertPrivateFile(logStat, "private rotated log");
     });
   });
 
@@ -274,7 +330,7 @@ describe("createReporter logging", () => {
       const calls: Array<{ file: string; args: readonly string[] }> = [];
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async (file: string, args: readonly string[]) => {
           calls.push({ file, args });
@@ -287,12 +343,16 @@ describe("createReporter logging", () => {
       const targetAfter = await stat(target);
       assert.equal(targetAfter.ino, targetBefore.ino);
       assert.equal(targetAfter.nlink, 2);
-      assert.equal(modeOf(targetAfter.mode), 0o600);
+      assertPosixMode(targetAfter, 0o600, "target keeps its owner-only mode");
       const logStat = await lstat(logPath);
       assert.equal(logStat.isFile(), true);
       assert.equal(logStat.ino, targetBefore.ino);
       assert.equal(logStat.nlink, 2);
-      assert.deepEqual(calls, []);
+      // A Darwin host notifies on any activation, independent of the log outcome.
+      assert.deepEqual(
+        calls.map((call) => call.file),
+        HOST === "darwin" ? ["/usr/bin/osascript"] : [],
+      );
     });
   });
 
@@ -314,7 +374,7 @@ describe("createReporter logging", () => {
       const calls: Array<{ file: string; args: readonly string[] }> = [];
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async (file: string, args: readonly string[]) => {
           calls.push({ file, args });
@@ -328,7 +388,7 @@ describe("createReporter logging", () => {
       assert.equal(backupStat.isFile(), true);
       assert.equal(backupStat.ino, targetBefore.ino);
       assert.equal(backupStat.nlink, 2);
-      assert.equal(modeOf(backupStat.mode), 0o600);
+      assertPosixMode(backupStat, 0o600, "backup target keeps its mode");
       const logStat = await lstat(logPath);
       assert.equal(logStat.isFile(), true);
       assert.equal(logStat.nlink, 1);
@@ -344,7 +404,7 @@ describe("createReporter logging", () => {
       const directory = join(root, "state");
       const reporter = createReporter({
         directory,
-        platform: "linux",
+        platform: HOST,
         now: () => FIXED_AT,
         execute: async () => undefined,
       });
@@ -509,36 +569,79 @@ describe("createReporter notifications", () => {
       await symlink(target, join(directory, "rotation.log"));
 
       const calls: Array<{ file: string; args: readonly string[] }> = [];
-      const reporter = createReporter({
+      const record = async (file: string, args: readonly string[]) => {
+        calls.push({ file, args });
+      };
+
+      // Darwin decides the notification and the disk decides whether a write is
+      // attempted. Off win32 one Darwin reporter does both, exactly as before;
+      // a win32 host needs one reporter per role because its storage gate
+      // follows the simulated OS instead of the disk.
+      const darwin = createReporter({
         directory,
         platform: "darwin",
         now: () => FIXED_AT,
-        execute: async (file: string, args: readonly string[]) => {
-          calls.push({ file, args });
-        },
+        execute: record,
       });
-
-      await reporter(activatedEvent()).catch(() => undefined);
+      const writer =
+        HOST === "win32"
+          ? createReporter({
+              directory,
+              platform: HOST,
+              now: () => FIXED_AT,
+              execute: async () => undefined,
+            })
+          : darwin;
+      await writer(activatedEvent()).catch(() => undefined);
 
       assert.equal(await readFile(target, "utf8"), "ORIGINAL");
-      assert.equal(calls.length, 1);
-      assert.equal(calls[0]?.file, "/usr/bin/osascript");
       const linkStat = await lstat(join(directory, "rotation.log"));
       assert.equal(linkStat.isSymbolicLink(), true);
+
+      if (writer !== darwin) {
+        // The win32 disk reporter never notifies, so the notification that must
+        // survive the refused write is confirmed on a Darwin reporter.
+        await darwin(activatedEvent()).catch(() => undefined);
+      }
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.file, "/usr/bin/osascript");
     });
   });
 
   test("does not notify for recovery evidence on Darwin", async () => {
     await withTempDir(async (root) => {
+      const directory = join(root, "state");
       const calls: Array<{ file: string; args: readonly string[] }> = [];
-      const reporter = createReporter({
-        directory: join(root, "state"),
+      const record = async (file: string, args: readonly string[]) => {
+        calls.push({ file, args });
+      };
+
+      const darwin = createReporter({
+        directory,
         platform: "darwin",
         now: () => FIXED_AT,
-        execute: async (file: string, args: readonly string[]) => {
-          calls.push({ file, args });
-        },
+        execute: record,
       });
+      // Off win32 the Darwin reporter is also the real writer, so the log below
+      // still comes from the reporter that could have notified; a win32 host
+      // writes through its own reporter and keeps Darwin only for notifications.
+      const writer =
+        HOST === "win32"
+          ? createReporter({
+              directory,
+              platform: HOST,
+              now: () => FIXED_AT,
+              execute: async () => undefined,
+            })
+          : darwin;
+
+      const report = async (code: string) => {
+        await writer({ reason: "recovery", code } as never);
+        if (writer !== darwin) {
+          await darwin({ reason: "recovery", code } as never);
+        }
+      };
 
       for (const code of [
         "goal-returned",
@@ -549,12 +652,12 @@ describe("createReporter notifications", () => {
         "expired",
         "goal-error",
       ]) {
-        await reporter({ reason: "recovery", code } as never);
+        await report(code);
       }
-      await reporter({ reason: "recovery", code: "unknown" } as never);
+      await report("unknown");
 
       assert.deepEqual(calls, []);
-      const content = await readLog(join(root, "state"));
+      const content = await readLog(directory);
       const lines = content.split("\n").filter((line) => line.length > 0);
       assert.equal(lines.length, 7);
       assert.equal(content.includes("notification"), false);
@@ -565,21 +668,45 @@ describe("createReporter notifications", () => {
 
   test("keeps logging when the notification executor fails", async () => {
     await withTempDir(async (root) => {
-      const directory = join(root, "state");
-      const reporter = createReporter({
-        directory,
+      const expected =
+        "2023-11-14T22:13:20.000Z quota activated from=#1 to=#2 verified=#2";
+      const attempted: string[] = [];
+      const failing = async (file: string) => {
+        attempted.push(file);
+        throw new Error("osascript unavailable");
+      };
+
+      const notified = join(root, "notified");
+      // Darwin is the only platform that notifies, so the failing executor is
+      // observed through a Darwin reporter. Off win32 that reporter also
+      // performs the real write, so it confirms both the log line and the
+      // attempted notification; a win32 host adds its own disk reporter because
+      // its storage gate follows the simulated OS instead of the disk.
+      const darwin = createReporter({
+        directory: notified,
         platform: "darwin",
         now: () => FIXED_AT,
-        execute: async () => {
-          throw new Error("osascript unavailable");
-        },
+        execute: failing,
       });
 
-      await reporter(activatedEvent()).catch(() => undefined);
+      if (HOST !== "win32") {
+        await assert.doesNotReject(darwin(activatedEvent()));
+        assert.equal(await readLog(notified), `${expected}\n`);
+        assert.deepEqual(attempted, ["/usr/bin/osascript"]);
+        return;
+      }
 
-      const content = await readLog(directory);
-      assert.ok(content.includes("quota"));
-      assert.ok(content.includes("activated"));
+      const writer = createReporter({
+        directory: join(root, "state"),
+        platform: HOST,
+        now: () => FIXED_AT,
+        execute: failing,
+      });
+      await assert.doesNotReject(writer(activatedEvent()));
+      assert.equal(await readLog(join(root, "state")), `${expected}\n`);
+
+      await assert.doesNotReject(darwin(activatedEvent()));
+      assert.deepEqual(attempted, ["/usr/bin/osascript"]);
     });
   });
 });

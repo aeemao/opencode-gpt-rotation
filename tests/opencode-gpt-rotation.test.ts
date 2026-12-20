@@ -36,6 +36,7 @@ import {
   syntheticUserEnabled,
 } from "../plugins/opencode-gpt-rotation/flags.ts";
 import { dataDirectory } from "../plugins/opencode-gpt-rotation/paths.ts";
+import { classifyFailure } from "../plugins/opencode-gpt-rotation/failure.ts";
 
 // The adapter (index.ts) imports the OpenCode 2 plugin SDK, which is not
 // installed in this offline workspace. Stub only that specifier so the
@@ -9920,6 +9921,167 @@ describe("narrowed fallback rotation", () => {
     },
   );
 
+  // The marker text is not proof on its own: the same `SHARING_MESSAGE` rides
+  // on every refusal below and the primary classifier still denies each one.
+  // The shapes are the exact ones from `failure.ts` and
+  // `tests/opencode-gpt-rotation-failure.test.ts`: a bare 403, a country/region
+  // denial, a generic 429, a transport failure, a timeout and an unconfirmed
+  // `provider.auth`. The narrowed fallback must stay inert for all of them: no
+  // activation and no `fallback` report.
+  const REFUSALS: ReadonlyArray<{
+    name: string;
+    error: Record<string, unknown>;
+    decision: "stop" | "confirm-account";
+    cause: string;
+  }> = [
+    {
+      name: "a 403 denial",
+      error: {
+        providerID: "openai",
+        type: "provider.error",
+        message: SHARING_MESSAGE,
+        status: 403,
+        response: { status: 403 },
+      },
+      decision: "stop",
+      cause: "forbidden",
+    },
+    {
+      name: "a country/region denial",
+      error: {
+        providerID: "openai",
+        type: "provider.region-restricted",
+        message: SHARING_MESSAGE,
+      },
+      decision: "stop",
+      cause: "region-restricted",
+    },
+    {
+      name: "a generic 429",
+      error: {
+        providerID: "openai",
+        type: "provider.error",
+        message: SHARING_MESSAGE,
+        status: 429,
+      },
+      decision: "stop",
+      cause: "rate-limit",
+    },
+    {
+      name: "a network/transport failure",
+      error: {
+        providerID: "openai",
+        type: "provider.transport",
+        message: SHARING_MESSAGE,
+      },
+      decision: "stop",
+      cause: "transport",
+    },
+    {
+      name: "a timeout",
+      error: {
+        providerID: "openai",
+        type: "provider.timeout",
+        message: SHARING_MESSAGE,
+      },
+      decision: "stop",
+      cause: "timeout",
+    },
+    {
+      name: "an unconfirmed provider.auth failure",
+      error: {
+        providerID: "openai",
+        type: "provider.auth",
+        message: SHARING_MESSAGE,
+      },
+      decision: "confirm-account",
+      cause: "auth-unconfirmed",
+    },
+  ];
+
+  type StepFailureEvent = ReturnType<typeof stepFailed>;
+
+  // `failStepWith` fixes the error shape, so these cases replace the whole
+  // `error` record to carry a status, a response or another type.
+  const failStepWithError = (
+    host: Awaited<ReturnType<typeof setupAdapter>>,
+    sessionID: string,
+    assistantMessageID: string,
+    error: Record<string, unknown>,
+  ) => {
+    const event = stepFailed(sessionID, assistantMessageID, String(error.type));
+    event.data.error = error as unknown as StepFailureEvent["data"]["error"];
+    host.stream.push(event);
+  };
+
+  for (const refusal of REFUSALS) {
+    test(
+      `does not switch on ${refusal.name} despite the sharing marker text`,
+      { timeout: 3000 },
+      async () => {
+        // The primary classification is the premise of the negative case: the
+        // refusal is recognised before the fallback layer ever sees it.
+        const classified = classifyFailure(refusal.error);
+        assert.equal(classified.decision, refusal.decision);
+        assert.equal(classified.cause, refusal.cause);
+        await withEnv(PATCHED_ENV, async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            failStepWithError(host, "s1", "m1", refusal.error);
+            await settle(80);
+            assert.deepEqual(host.activated, []);
+            assert.deepEqual(fallbackReports(reports), []);
+          } finally {
+            await teardown(host);
+          }
+        });
+      },
+    );
+  }
+
+  test(
+    "does not switch when the step credential disagrees with the observed request",
+    { timeout: 3000 },
+    async () => {
+      const error = {
+        providerID: "openai",
+        type: "provider.error",
+        message: SHARING_MESSAGE,
+      };
+      assert.deepEqual(classifyFailure(error), {
+        decision: "stop",
+        cause: "provider-error",
+      });
+      await withEnv(PATCHED_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          // `model.request` observes the active credential `a`, then the step
+          // announces `b`: the two records disagree on the author of the turn.
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStartedOn("s1", "m1", "b"));
+          await settle(10);
+          failStepWithError(host, "s1", "m1", error);
+          await settle(80);
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
   test(
     "does not rotate an unrelated provider.error with the fallback layer enabled",
     { timeout: 3000 },
@@ -9969,6 +10131,51 @@ describe("narrowed fallback rotation", () => {
           await settle(80);
           assert.deepEqual(host.activated, []);
           assert.deepEqual(fallbackReports(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  // The synthetic `codex-pool` profile is the one place where a pool-wide
+  // `all_accounts_rate_limited` reaches the host as a plain `provider.rate-limit`.
+  // That promotion needs an exact structured code in the parsed `response.body`;
+  // a bare generic 429 carries no confirmation, so the host gave none, the
+  // failure stops and nothing is activated. Members `a` and `b` collapse into the
+  // synthetic row, which leaves `c` as the only candidate behind it.
+  const POOL_ENV = {
+    OPENAI_OAUTH_PATCHES: "1",
+    OPENAI_OAUTH_CODEX_POOL: "1",
+    OPENAI_OAUTH_CODEX_POOL_IDS: "a,b",
+    OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+    OPENAI_OAUTH_WIN32_STORAGE: "1",
+    OPENAI_OAUTH_EXCLUDE_IDS: "",
+  };
+
+  test(
+    "does not promote a generic 429 on the synthetic pool profile to a quota switch",
+    { timeout: 3000 },
+    async () => {
+      const generic429 = {
+        providerID: "openai",
+        type: "provider.rate-limit",
+        message: "AI.Error: 429 Too Many Requests",
+      };
+      // The premise: the generic rate limit is a denial before any promotion.
+      assert.deepEqual(classifyFailure(generic429), {
+        decision: "stop",
+        cause: "rate-limit",
+      });
+      await withEnv(POOL_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        try {
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          failStepWith(host, "s1", "m1", generic429.type, generic429.message);
+          await settle(80);
+          assert.deepEqual(host.activated, []);
         } finally {
           await teardown(host);
         }
@@ -10077,7 +10284,7 @@ describe("narrowed fallback rotation", () => {
   );
 
   test(
-    "rotates a sharing-limit rejection on an untracked session while the gate is quarantined",
+    "keeps a stale old-profile sharing-limit rejection suppressed while the gate is quarantined",
     { timeout: 30000 },
     async () => {
       await withEnv(PATCHED_ENV, async () => {
@@ -10090,7 +10297,8 @@ describe("narrowed fallback rotation", () => {
             reports.push(event);
           });
           // No clock advance: every completed step stays inside the same 120s
-          // window, so the tombstone bound is genuinely exceeded.
+          // window, so the tombstone bound is genuinely exceeded and the gate
+          // enters its global quarantine.
           for (let i = 0; i < 257; i += 1) {
             await host.modelRequest("s-dense", "primary");
             host.stream.push(stepStarted("s-dense", `m${i}`));
@@ -10098,16 +10306,68 @@ describe("narrowed fallback rotation", () => {
             host.stream.push(stepEnded("s-dense", `m${i}`));
             await settle(0);
           }
-          // An unresolvable session: no tracked step, only the global
-          // quarantine window holds the failure.
+          // The fake host moves the active profile to `b` on its own:
+          // `setActive` only rewrites the host state, so nothing reaches
+          // `ctx.credential.activate` and `host.activated` stays empty. From
+          // here every inventory read reports `b` as the active profile.
+          host.setActive("b");
+          await settle(10);
+          assert.deepEqual(host.activated, []);
+          assert.equal(host.activeID, "b");
+          // A later event of the old profile: the session is untracked and the
+          // quarantined gate cannot attribute the failure to a live request, so
+          // the sharing marker must not switch anything — the profile the host
+          // activated stays active and no fallback is attempted, even though
+          // `c` is still eligible.
           failStepWith(host, "s-unknown", "m1", "provider.error", SHARING_MESSAGE);
+          await settle(80);
+          // A stop-classified `provider.error` is not a reportable failure, so
+          // the suppression itself emits nothing: the absence of a switch is
+          // the whole observable contract here.
+          assert.deepEqual(host.activated, []);
+          assert.deepEqual(fallbackReports(reports), []);
+          assert.equal(host.activeID, "b");
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "ignores a repeat of the original rejection event after a successful fallback switch",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(PATCHED_ENV, async () => {
+        // `c` stays eligible after `a` -> `b`, so a second attempt would have a
+        // target and its absence cannot be explained by an exhausted inventory.
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          const rejection = stepFailed("s1", "m1", "provider.error");
+          rejection.data.error.message = SHARING_MESSAGE;
+          host.stream.push(rejection);
           await waitFor(() => host.activated.length > 0, "activation");
-          assert.deepEqual(host.activated, ["b"]);
-          assert.equal(
-            fallbackReports(reports).length >= 1,
-            true,
-            `expected a fallback report, got ${JSON.stringify(reports)}`,
+          await waitFor(
+            () => fallbackReports(reports).length >= 1,
+            "fallback report",
           );
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(host.activeID, "b");
+          const fallbackCount = fallbackReports(reports).length;
+          // The very same event is delivered once more after the rotation
+          // finished: no second activation and no second fallback attempt.
+          host.stream.push(rejection);
+          await settle(80);
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(fallbackReports(reports).length, fallbackCount);
+          assert.equal(host.activeID, "b");
         } finally {
           await teardown(host);
         }

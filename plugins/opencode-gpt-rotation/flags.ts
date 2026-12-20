@@ -19,10 +19,23 @@
  * `rotation-flags.json` inside the platform data directory, so a plugin reload
  * can retune the plugin without restarting the host. Precedence is: a present
  * environment variable first, then the file value, then the built-in default.
+ *
+ * The file is read once per synchronous pass through a bounded, no-follow
+ * probe: only a plain single-link regular file below 64 KiB inside a plain
+ * directory is accepted, and a symbolic link, a junction or an extra hard link
+ * keeps the defaults instead of being followed.
  */
 
-import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type Stats,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
 import { dataDirectory } from './paths.ts'
 
 /** Master switch for all local patches; off unless set explicitly. */
@@ -94,14 +107,156 @@ const CONFIG_KEYS: ReadonlySet<string> = new Set([
 /** A value the file is allowed to deliver after normalisation. */
 type ConfigValue = boolean | number | string
 
-/** Last parsed file, kept while its modification time is unchanged. */
+/** Upper bound of the config file; a larger file is not a flag file. */
+const CONFIG_MAX_BYTES = 64 * 1024
+
+/** Last parsed file, kept while its modification time and size are unchanged. */
 let configCache:
   | {
       path: string
       mtimeMs: number
+      size: number
       values: Readonly<Record<string, ConfigValue>>
     }
   | undefined
+
+/**
+ * File view of the current synchronous pass. One turn reads several flags and
+ * every read costs a path check plus an open, so the first read of a pass is
+ * shared by the rest of it. The pass ends at the next microtask: the next turn
+ * probes the file again, so a changed modification time is still picked up and
+ * no result — least of all a negative one — outlives the pass.
+ */
+let passCache:
+  | { path: string; values: Readonly<Record<string, ConfigValue>> }
+  | undefined
+
+/** True while the end of the current pass is already scheduled. */
+let passEnding = false
+
+/** Share the file probe of one synchronous pass across its flag reads. */
+function holdPass(): void {
+  if (passEnding) return
+  passEnding = true
+  queueMicrotask(() => {
+    passEnding = false
+    passCache = undefined
+  })
+}
+
+/**
+ * Combine base open flags with optional protection bits.
+ *
+ * `O_NOFOLLOW` and `O_NONBLOCK` do not exist on win32, so a straightforward
+ * bitwise OR turns the mask into `NaN` and every `open` fails. Bits are applied
+ * only when the platform actually provides them; otherwise the plain base flags
+ * are used.
+ */
+function withOptionalFlags(
+  base: number,
+  optional: readonly unknown[],
+): number {
+  let flags = base
+  for (const constant of optional) {
+    if (
+      typeof constant !== 'number' ||
+      !Number.isFinite(constant) ||
+      constant <= 0
+    ) {
+      return base
+    }
+    flags |= constant
+  }
+  return flags
+}
+
+/**
+ * `O_NOFOLLOW` closes the window between the path check and the descriptor, and
+ * `O_NONBLOCK` makes the open of a substituted non-regular file fail instead of
+ * waiting for a writer.
+ */
+const CONFIG_READ_FLAGS = withOptionalFlags(fsConstants.O_RDONLY, [
+  fsConstants.O_NOFOLLOW,
+  fsConstants.O_NONBLOCK,
+])
+
+/**
+ * `lstat` one path without following it. `undefined` means "no usable path":
+ * absent, or a symbolic link, a directory junction, a wrong kind of entry or a
+ * file with an extra hard link. All of them are refused before any descriptor
+ * is opened, so a substituted path is never followed.
+ */
+function lstatPlain(
+  path: string,
+  kind: 'directory' | 'file',
+): Stats | undefined {
+  let stats: Stats
+  try {
+    stats = lstatSync(path)
+  } catch {
+    return undefined
+  }
+  if (stats.isSymbolicLink()) return undefined
+  if (kind === 'directory') return stats.isDirectory() ? stats : undefined
+  if (!stats.isFile() || stats.nlink !== 1) return undefined
+  return stats
+}
+
+/**
+ * Bounded read of the config file: the private directory and the file are
+ * `lstat`ed first, the descriptor is opened without following a link, its
+ * `dev`/`ino` must match the `lstat` view, only a regular single-link file
+ * below `CONFIG_MAX_BYTES` is read, and the descriptor is always closed.
+ * `undefined` means "no usable file" and keeps the built-in defaults.
+ */
+function readConfigSource(
+  path: string,
+): { mtimeMs: number; size: number; text: string } | undefined {
+  try {
+    if (lstatPlain(dirname(path), 'directory') === undefined) return undefined
+    const listed = lstatPlain(path, 'file')
+    if (listed === undefined) return undefined
+    if (listed.size > CONFIG_MAX_BYTES) return undefined
+    let descriptor: number | undefined
+    try {
+      descriptor = openSync(path, CONFIG_READ_FLAGS)
+      const stats = fstatSync(descriptor)
+      if (!stats.isFile() || stats.nlink !== 1) return undefined
+      if (stats.size > CONFIG_MAX_BYTES) return undefined
+      if (stats.dev !== listed.dev || stats.ino !== listed.ino) return undefined
+      const buffer = Buffer.alloc(stats.size)
+      let offset = 0
+      while (offset < buffer.length) {
+        const read = readSync(
+          descriptor,
+          buffer,
+          offset,
+          buffer.length - offset,
+          offset,
+        )
+        if (read === 0) break
+        offset += read
+      }
+      // A file that shrank or grew under the descriptor is not a flag file.
+      if (offset !== buffer.length) return undefined
+      return {
+        mtimeMs: stats.mtimeMs,
+        size: buffer.length,
+        text: buffer.toString('utf8'),
+      }
+    } finally {
+      if (descriptor !== undefined) {
+        try {
+          closeSync(descriptor)
+        } catch {
+          // Best-effort close of a descriptor this module opened.
+        }
+      }
+    }
+  } catch {
+    return undefined
+  }
+}
 
 /** Config path for this process, or `undefined` when no safe root exists. */
 function configPath(): string | undefined {
@@ -149,29 +304,51 @@ function stripBom(text: string): string {
 }
 
 /**
- * Parsed config file, re-read only when the file changed. A missing,
- * unreadable or corrupt file is indistinguishable from an absent one.
+ * Parsed config file, re-read when the file changed. A missing, unreadable,
+ * unsafe, oversized or corrupt file is indistinguishable from an absent one.
  */
 function configValues(): Readonly<Record<string, ConfigValue>> {
   try {
     const path = configPath()
     if (path === undefined) {
       configCache = undefined
+      passCache = undefined
       return {}
     }
-    const stats = statSync(path)
-    if (
+    holdPass()
+    if (passCache !== undefined && passCache.path === path) {
+      return passCache.values
+    }
+    const source = readConfigSource(path)
+    let values: Readonly<Record<string, ConfigValue>> = {}
+    if (source === undefined) {
+      configCache = undefined
+    } else if (
       configCache !== undefined &&
       configCache.path === path &&
-      configCache.mtimeMs === stats.mtimeMs
+      configCache.mtimeMs === source.mtimeMs &&
+      configCache.size === source.size
     ) {
-      return configCache.values
+      values = configCache.values
+    } else {
+      try {
+        values = normaliseConfig(JSON.parse(stripBom(source.text)))
+        configCache = {
+          path,
+          mtimeMs: source.mtimeMs,
+          size: source.size,
+          values,
+        }
+      } catch {
+        configCache = undefined
+        values = {}
+      }
     }
-    const values = normaliseConfig(JSON.parse(stripBom(readFileSync(path, 'utf8'))))
-    configCache = { path, mtimeMs: stats.mtimeMs, values }
+    passCache = { path, values }
     return values
   } catch {
     configCache = undefined
+    passCache = undefined
     return {}
   }
 }

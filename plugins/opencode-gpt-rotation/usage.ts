@@ -27,6 +27,7 @@ import {
 } from './dashboard-history.ts'
 import { win32PrivateStorageEnabled } from './flags.ts'
 import { dataDirectory, privateStorageSupported } from './paths.ts'
+import { assertWindowsPath } from './storage-safety.ts'
 import {
   applyPreferencePatch,
   DEFAULT_PREFERENCES,
@@ -595,7 +596,8 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   if (win32PrivateStorage()) {
-    if (!stats.isFile() || !(stats.nlink >= 1)) {
+    // A second hard link would let the write escape into an unrelated file.
+    if (!stats.isFile() || stats.nlink !== 1) {
       throw new UnsafeStateError('Unsafe usage file')
     }
     return
@@ -656,7 +658,11 @@ async function ensureDirectory(directory: string): Promise<void> {
     // Win32 cannot fchmod a directory descriptor (EPERM); modes are a POSIX
     // concept there, so only the flag-gated win32 path skips it.
     if (created && !win32PrivateStorage()) await handle.chmod(DIRECTORY_MODE)
-    assertSafeDirectory(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeDirectory(stats)
+    // Win32 has no `O_NOFOLLOW`, so the descriptor may have resolved through a
+    // junction instead of the real data directory.
+    await assertWindowsPath(directory, 'directory', stats)
   } catch (error) {
     if (error instanceof UnsafeStateError) throw error
     throw new UnsafeStateError('Unsafe usage directory')
@@ -669,7 +675,9 @@ async function assertDirectorySafe(directory: string): Promise<void> {
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
-    assertSafeDirectory(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeDirectory(stats)
+    await assertWindowsPath(directory, 'directory', stats)
   } catch (error) {
     if (error instanceof UnsafeStateError) throw error
     throw new UnsafeStateError('Unsafe usage directory')
@@ -692,6 +700,7 @@ async function validateExistingFile(
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    await assertWindowsPath(file, 'file', stats)
     if (maxBytes !== undefined && stats.size > maxBytes) {
       throw new UnsafeStateError('Usage state too large')
     }
@@ -715,6 +724,7 @@ async function loadStateFile(file: string): Promise<State | undefined> {
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    await assertWindowsPath(file, 'file', stats)
     if (stats.size > MAX_STATE_BYTES) {
       throw new UnsafeStateError('Usage state too large')
     }
@@ -752,6 +762,7 @@ async function loadHistoryFile(
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    await assertWindowsPath(file, 'file', stats)
     if (stats.size > MAX_HISTORY_BYTES) {
       throw new UnsafeStateError('History state too large')
     }
@@ -796,7 +807,11 @@ async function writeAtomic(
     handle = await open(temp, TEMP_FLAGS, FILE_MODE)
     tempExists = true
     await handle.chmod(FILE_MODE)
-    assertSafeFile(await handle.stat())
+    // The temporary file is created exclusively, so it cannot be a link; the
+    // identity check still ties the descriptor to the name before writing.
+    const tempStats = await handle.stat()
+    assertSafeFile(tempStats)
+    await assertWindowsPath(temp, 'file', tempStats)
     await handle.writeFile(payload)
     await handle.sync()
     await handle.close()
@@ -833,6 +848,7 @@ async function loadPreferencesFile(
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    await assertWindowsPath(file, 'file', stats)
     if (stats.size > MAX_PREFERENCES_BYTES) {
       throw new UnsafeStateError('Preferences state too large')
     }

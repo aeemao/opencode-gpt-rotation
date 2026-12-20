@@ -53,12 +53,39 @@ const entry = (over: Partial<ErrorEntry> = {}): ErrorEntry => ({
   ...over,
 });
 
+/** Win32 keeps private storage strictly opt-in; POSIX needs no flag at all. */
+const STORAGE_FLAGS = {
+  OPENAI_OAUTH_PATCHES: "1",
+  OPENAI_OAUTH_WIN32_STORAGE: "1",
+} as const;
+
+/**
+ * Enable the opt-in private storage for a test that performs real writes and
+ * restore the previous environment in `finally`. A no-op on POSIX.
+ */
+async function withStorageFlags<T>(run: () => Promise<T>): Promise<T> {
+  if (process.platform !== "win32") return run();
+  const previous = new Map<string, string | undefined>();
+  for (const [name, value] of Object.entries(STORAGE_FLAGS)) {
+    previous.set(name, process.env[name]);
+    process.env[name] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 async function withUsage<T>(
   fn: (usage: UsageObserver, dir: string) => Promise<T>,
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "opencode-gpt-rotation-events-"));
   try {
-    return await fn(createUsage(dir, () => NOW), dir);
+    return await withStorageFlags(() => fn(createUsage(dir, () => NOW), dir));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -40,6 +40,7 @@ import {
   type PreferencePatch,
   type Preferences,
 } from './preferences.ts'
+import { assertWindowsPath } from './storage-safety.ts'
 import type { DashboardData } from './usage.ts'
 
 export type LiveProfile = {
@@ -306,7 +307,9 @@ function assertSafeDirectory(stats: Stats): void {
 
 function assertSafeFile(stats: Stats): void {
   if (win32PrivateStorage()) {
-    if (!stats.isFile() || !(stats.nlink >= 1)) {
+    // A second hard link to a private file is a leak on win32 too: only a
+    // single-link regular file may carry the launcher.
+    if (!stats.isFile() || stats.nlink !== 1) {
       throw new UnsafeDashboardError('Unsafe dashboard file')
     }
     return
@@ -324,6 +327,15 @@ function assertSafeFile(stats: Stats): void {
 }
 
 function assertSafeLockFile(stats: Stats): void {
+  if (win32PrivateStorage()) {
+    // Win32 reports no uid and `0o666` for every file, so the launcher lock is
+    // held to the only invariants left there: a regular file with exactly one
+    // link, never a link or a junction target.
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new UnsafeDashboardError('Unsafe dashboard launcher lock')
+    }
+    return
+  }
   const uid = expectedUid()
   if (
     !stats.isFile() ||
@@ -380,7 +392,11 @@ async function ensureDirectory(directory: string): Promise<void> {
     // Win32 cannot fchmod a directory descriptor (EPERM); modes are a POSIX
     // concept there, so only the flag-gated win32 path skips it.
     if (created && !win32PrivateStorage()) await handle.chmod(DIRECTORY_MODE)
-    assertSafeDirectory(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeDirectory(stats)
+    // Win32 cannot pass `O_NOFOLLOW`, so the descriptor may have resolved
+    // through a junction instead of the private directory itself.
+    await assertWindowsPath(directory, 'directory', stats)
   } catch (error) {
     if (error instanceof UnsafeDashboardError) throw error
     throw new UnsafeDashboardError('Unsafe dashboard directory')
@@ -393,7 +409,9 @@ async function assertDirectorySafe(directory: string): Promise<void> {
   let handle: FileHandle | undefined
   try {
     handle = await open(directory, DIRECTORY_FLAGS)
-    assertSafeDirectory(await handle.stat())
+    const stats = await handle.stat()
+    assertSafeDirectory(stats)
+    await assertWindowsPath(directory, 'directory', stats)
   } catch (error) {
     if (error instanceof UnsafeDashboardError) throw error
     throw new UnsafeDashboardError('Unsafe dashboard directory')
@@ -413,6 +431,14 @@ async function validateExistingLauncher(file: string): Promise<boolean> {
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    try {
+      await assertWindowsPath(file, 'file', stats)
+    } catch (error) {
+      // The launcher disappeared between `open` and `lstat`: treat it as absent
+      // so the caller keeps its existing "no launcher yet" branch.
+      if (isErrno(error, 'ENOENT')) return false
+      throw error
+    }
     if (stats.size > MAX_LAUNCHER_BYTES) {
       throw new UnsafeDashboardError('Unsafe dashboard launcher')
     }
@@ -436,6 +462,12 @@ async function readLauncherContent(file: string): Promise<Buffer | undefined> {
     }
     const stats = await handle.stat()
     assertSafeFile(stats)
+    try {
+      await assertWindowsPath(file, 'file', stats)
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) return undefined
+      throw error
+    }
     if (stats.size > MAX_LAUNCHER_BYTES) {
       throw new UnsafeDashboardError('Unsafe dashboard launcher')
     }
@@ -545,6 +577,14 @@ async function readLauncherLock(
     }
     const stats = await handle.stat()
     assertSafeLockFile(stats)
+    try {
+      await assertWindowsPath(path, 'file', stats)
+    } catch (error) {
+      // A lock unlinked between `open` and `lstat` is simply absent again, so
+      // the caller retries or reclaims instead of failing the whole write.
+      if (isErrno(error, 'ENOENT')) return { state: 'missing' }
+      throw error
+    }
     const snapshot: LauncherLockSnapshot = {
       dev: stats.dev,
       ino: stats.ino,
@@ -650,7 +690,9 @@ async function reclaimLauncherLock(
     const reclaimHandle = reclaim
     try {
       await reclaimHandle.chmod(FILE_MODE)
-      assertSafeLockFile(await reclaimHandle.stat())
+      const reclaimStats = await reclaimHandle.stat()
+      assertSafeLockFile(reclaimStats)
+      await assertWindowsPath(reclaimPath, 'file', reclaimStats)
       await reclaimHandle.writeFile(
         launcherLockContent(
           randomBytes(LAUNCHER_LOCK_TOKEN_BYTES).toString('hex'),
@@ -708,7 +750,9 @@ async function acquireLauncherLock(
       const lockHandle = handle
       try {
         await lockHandle.chmod(FILE_MODE)
-        assertSafeLockFile(await lockHandle.stat())
+        const lockStats = await lockHandle.stat()
+        assertSafeLockFile(lockStats)
+        await assertWindowsPath(lockPath, 'file', lockStats)
         await lockHandle.writeFile(launcherLockContent(token))
       } catch (error) {
         try {
@@ -1275,8 +1319,9 @@ function normalizeReply(value: unknown): SwitchReply | undefined {
 
 export function normalizeNextReply(value: unknown): NextReply | undefined {
   if (!isExactObject(value, ['outcome', 'recovery'])) return undefined
-  const outcome = value.outcome
-  const recovery = value.recovery
+  const record = value as Record<string, unknown>
+  const outcome = record.outcome
+  const recovery = record.recovery
   if (typeof outcome !== 'string' || typeof recovery !== 'string') {
     return undefined
   }

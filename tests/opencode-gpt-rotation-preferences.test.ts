@@ -2,6 +2,7 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import {
   chmod,
+  lstat,
   mkdtemp,
   readFile,
   readlink,
@@ -10,6 +11,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,10 +25,52 @@ import { createUsage } from "../plugins/opencode-gpt-rotation/usage.ts";
 
 const ALPHA = "cred-preferences-alpha-111";
 
+/** The OS the tests actually run on; only it decides whether a write happens. */
+const HOST = process.platform;
+
+/**
+ * Win32 keeps private state only when the master patch switch and the win32
+ * storage flag are both exactly `1`. Every persistence test therefore runs with
+ * them set and restores the previous values afterwards, so no flag leaks into a
+ * neighbouring test. POSIX needs no flag and its environment is left untouched.
+ */
+const STORAGE_FLAGS: ReadonlyArray<readonly [string, string]> = [
+  ["OPENAI_OAUTH_PATCHES", "1"],
+  ["OPENAI_OAUTH_WIN32_STORAGE", "1"],
+];
+
+async function withStorageFlags<T>(run: () => Promise<T>): Promise<T> {
+  if (HOST !== "win32") return run();
+  const saved = STORAGE_FLAGS.map(
+    ([name]) => [name, process.env[name]] as const,
+  );
+  for (const [name, value] of STORAGE_FLAGS) process.env[name] = value;
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+/**
+ * POSIX keeps the owner-only mode requirement. Win32 reports `0o666` for every
+ * file, so the equivalent private-storage invariant there is a plain file that
+ * is not a link and carries exactly one hard link.
+ */
+function assertPrivateFile(info: Stats, message: string): void {
+  assert.equal(info.isSymbolicLink(), false, message);
+  assert.equal(info.isFile(), true, message);
+  assert.equal(info.nlink, 1, message);
+  if (HOST !== "win32") assert.equal(info.mode & 0o777, 0o600, message);
+}
+
 async function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "opencode-gpt-rotation-prefs-"));
   try {
-    return await fn(dir);
+    return await withStorageFlags(() => fn(dir));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -293,8 +337,8 @@ describe("usage preference persistence", () => {
         language: "ru",
         automaticTraversal: true,
       });
-      const info = await stat(join(dir, "preferences.json"));
-      assert.equal(info.mode & 0o777, 0o600);
+      const info = await lstat(join(dir, "preferences.json"));
+      assertPrivateFile(info, "private preferences file");
 
       const restarted = createUsage(dir, () => 2000);
       assert.deepEqual(await restarted.getPreferences(), {
@@ -384,6 +428,62 @@ describe("usage preference persistence", () => {
     });
   });
 
+  test("treats an empty object as invalid, refuses the update and keeps the file", async () => {
+    await withDir(async (dir) => {
+      const empty = "{}";
+      const file = join(dir, "preferences.json");
+      await writeFile(file, empty, { mode: 0o600 });
+      const usage = createUsage(dir, () => 1000);
+      // `{}` is present but not canonical: the read fails closed, which is what
+      // suppresses autonomous switching and the preference controls upstream.
+      assert.equal(await usage.getPreferences(), undefined);
+      assert.equal(
+        await usage.updatePreferences({ automaticTraversal: true }),
+        undefined,
+      );
+      assert.equal(await readFile(file, "utf8"), empty);
+      assertPrivateFile(await lstat(file), "private preferences file");
+      // A fresh observer sees the same thing: nothing was rewritten behind the read.
+      const restarted = createUsage(dir, () => 2000);
+      assert.equal(await restarted.getPreferences(), undefined);
+      assert.equal(await readFile(file, "utf8"), empty);
+    });
+  });
+
+  test("recovers from {} when the documented default is written back by hand", async () => {
+    await withDir(async (dir) => {
+      const file = join(dir, "preferences.json");
+      await writeFile(file, "{}", { mode: 0o600 });
+      const usage = createUsage(dir, () => 1000);
+      assert.equal(await usage.getPreferences(), undefined);
+
+      // The documented format, serialized the way the writer does it: the
+      // canonical default plus a trailing newline (usage.ts:1781).
+      const restored = `${JSON.stringify(DEFAULT_PREFERENCES)}\n`;
+      assert.equal(restored, '{"language":"en","automaticTraversal":true}\n');
+      assert.ok(Buffer.byteLength(restored) <= 128);
+      await writeFile(file, restored, { mode: 0o600 });
+
+      // No reload needed for the read path: the same observer re-opens the file
+      // on every call (usage.ts:1747-1751), so a hand repair is visible at once.
+      assert.deepEqual(await usage.getPreferences(), DEFAULT_PREFERENCES);
+      assert.equal(await readFile(file, "utf8"), restored);
+      assert.deepEqual(
+        await createUsage(dir, () => 2000).getPreferences(),
+        DEFAULT_PREFERENCES,
+      );
+      // The contract is live again: the next patch is accepted and persisted.
+      assert.deepEqual(
+        await usage.updatePreferences({ automaticTraversal: false }),
+        { language: "en", automaticTraversal: false },
+      );
+      assert.deepEqual(await createUsage(dir, () => 3000).getPreferences(), {
+        language: "en",
+        automaticTraversal: false,
+      });
+    });
+  });
+
   test("returns undefined for a preferences file larger than 128 bytes", async () => {
     await withDir(async (dir) => {
       const oversized = `${JSON.stringify({
@@ -432,20 +532,38 @@ describe("usage preference persistence", () => {
   test("returns undefined for a preferences file without private permissions", async () => {
     await withDir(async (dir) => {
       const content = `${JSON.stringify({ language: "ru", automaticTraversal: false })}\n`;
-      await writeFile(join(dir, "preferences.json"), content, {
-        mode: 0o644,
-      });
-      await chmod(join(dir, "preferences.json"), 0o644);
+      const file = join(dir, "preferences.json");
+
+      // Win32 keeps no POSIX owner mode, so the equivalent unsafe shape is a
+      // link: valid content behind it must be refused and left untouched
+      // instead of being read as absent and rewritten through the link.
+      if (HOST === "win32") {
+        await withDir(async (outside) => {
+          const victim = join(outside, "victim.json");
+          await writeFile(victim, content);
+          await symlink(victim, file);
+
+          const usage = createUsage(dir, () => 1000);
+          assert.equal(await usage.getPreferences(), undefined);
+          assert.equal(
+            await usage.updatePreferences({ language: "en" }),
+            undefined,
+          );
+          assert.equal(await readFile(victim, "utf8"), content);
+          assert.equal(await readlink(file), victim);
+        });
+        return;
+      }
+
+      await writeFile(file, content, { mode: 0o644 });
+      await chmod(file, 0o644);
       const usage = createUsage(dir, () => 1000);
       assert.equal(await usage.getPreferences(), undefined);
       assert.equal(
         await usage.updatePreferences({ language: "en" }),
         undefined,
       );
-      assert.equal(
-        await readFile(join(dir, "preferences.json"), "utf8"),
-        content,
-      );
+      assert.equal(await readFile(file, "utf8"), content);
     });
   });
 
