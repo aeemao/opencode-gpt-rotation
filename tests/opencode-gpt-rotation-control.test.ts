@@ -598,7 +598,7 @@ describe("private launcher", () => {
         const directory = join(root, "control");
         const shared = join(root, "shared-launcher");
         const planted = "<!doctype html><title>shared</title>";
-        mkdirSync(directory);
+        mkdirSync(directory, { mode: 0o700 });
         writeFileSync(shared, planted);
         linkSync(shared, join(directory, LAUNCHER));
         const controller = new AbortController();
@@ -643,7 +643,7 @@ describe("private launcher", () => {
         const directory = join(root, "control");
         const shared = join(root, "shared-lock");
         const planted = `${process.pid}\n${"a".repeat(32)}\n`;
-        mkdirSync(directory);
+        mkdirSync(directory, { mode: 0o700 });
         writeFileSync(shared, planted);
         linkSync(shared, join(directory, ".dashboard-launch.html.lock"));
         const controller = new AbortController();

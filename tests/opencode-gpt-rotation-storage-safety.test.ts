@@ -154,7 +154,24 @@ describe("private storage writes", () => {
         });
         await reporter({ reason: "quota", result: { outcome: "ignored" } });
 
-        const usage = createUsage(directory, () => FIXED_AT);
+        // The observer gates on the host platform; simulate win32 so this
+        // assertion exercises the flag-off branch on every host.
+        const platformDescriptor = Object.getOwnPropertyDescriptor(
+          process,
+          "platform",
+        );
+        let usage;
+        try {
+          Object.defineProperty(process, "platform", {
+            value: "win32",
+            configurable: true,
+          });
+          usage = createUsage(directory, () => FIXED_AT);
+        } finally {
+          if (platformDescriptor !== undefined) {
+            Object.defineProperty(process, "platform", platformDescriptor);
+          }
+        }
         usage.inventory([ALPHA], ALPHA);
         await usage.flush();
 

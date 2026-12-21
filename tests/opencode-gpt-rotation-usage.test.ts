@@ -816,7 +816,12 @@ test("reloads a cached legacy observer without preferences methods", async () =>
 
       const preferencesDir = dataDirectory();
       assert.ok(preferencesDir.length > 0);
-      const expectedRoot = process.platform === "win32" ? localAppData : stateHome;
+      const expectedRoot =
+        process.platform === "win32"
+          ? localAppData
+          : process.platform === "darwin"
+            ? join(home, "Library", "Logs")
+            : stateHome;
       assert.ok(
         preferencesDir.startsWith(expectedRoot),
         `${preferencesDir} must live under the host's private root ${expectedRoot}`,
