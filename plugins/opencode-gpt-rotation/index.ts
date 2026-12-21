@@ -61,6 +61,7 @@ import {
   dashboardEnabled,
   codexPoolEnabled,
   fallbackRotationEnabled,
+  patchesEnabled,
   poolScopeRecoveryEnabled,
   preferTokenSharingEnabled,
   recoveryTimeoutMS,
@@ -3654,8 +3655,44 @@ export default Plugin.define({
         session.updatedAt = observedAt
         return undefined
       }
+      const wasAmbiguous = session.ambiguous
       if (session.requests.some((request) => !request.terminal)) {
         session.ambiguous = true
+      }
+      // A repeated `model.request` for an assistant message that already owns a
+      // live step and a bound live request used to leave two live requests
+      // behind: the new one claimed no step and shadowed the exact attribution
+      // of the bound one for the whole session. While the session was already
+      // ambiguous before this request the bound request is superseded instead —
+      // it becomes terminal, the step is detached and the new request takes
+      // over that same step — so the live shape stays unique and a later
+      // failure is attributed to the step's own request. A session made
+      // ambiguous by this very request, an empty `assistantMessageID`, an
+      // unknown or consumed step and a disagreeing agent, provider or model
+      // keep the plain path.
+      let supersededStep: StepRecord | undefined
+      if (wasAmbiguous && assistantMessageID.length > 0) {
+        const target = session.steps.get(assistantMessageID)
+        const superseded = target?.request
+        if (
+          target !== undefined &&
+          !target.terminal &&
+          !target.consumed &&
+          target.agent === agent &&
+          target.providerID === OPENAI &&
+          target.modelID === modelID &&
+          target.observedEpoch === observedEpoch &&
+          superseded !== undefined &&
+          !superseded.terminal &&
+          session.requests.includes(superseded)
+        ) {
+          superseded.terminal = true
+          if (usage !== undefined) {
+            retainRequestEvidence(cohortFor(session), superseded)
+          }
+          target.request = undefined
+          supersededStep = target
+        }
       }
       const authorityControl = sharedRotationControl()
       const request: RequestRecord = {
@@ -3675,7 +3712,12 @@ export default Plugin.define({
       }
       nextRequestID += 1
       session.requests.push(request)
-      matchRequest(session, request)
+      if (supersededStep !== undefined) {
+        request.stepID = supersededStep.assistantMessageID
+        supersededStep.request = request
+      } else {
+        matchRequest(session, request)
+      }
       session.updatedAt = observedAt
       return request
     }
@@ -5153,17 +5195,33 @@ export default Plugin.define({
      * Structured confirmation of a pool-wide `all_accounts_rate_limited`.
      *
      * Only the parsed `response.body` JSON may confirm it: `code`, or a nested
-     * `error.code`, must equal the pool marker exactly, and a body without a
-     * code, with disagreeing codes, with a non-string code, with an array of
-     * codes or that does not parse fails closed. A bare `429`, a message or any
-     * other free text never confirms a pool exhaustion.
+     * `error.code`, must equal the pool marker exactly. The pool limit reaches
+     * the host as a `429`, so that status is allowed, but any other stated
+     * `status` or `response.status` — and two disagreeing ones — fails closed;
+     * a body with the exact code and no status at all stays accepted. A body
+     * without a code, with disagreeing codes, with a non-string code, with a
+     * `codes` array, with a malformed nested `error`, or that does not parse
+     * fails closed, and a message or any other free text never confirms a pool
+     * exhaustion.
      */
     const poolRateLimitConfirmed = (error: unknown): boolean => {
       if (!isRecord(error)) return false
-      // A plain 429 is the generic denial itself: no promotion on that status.
-      if (error.status === 429) return false
+      const hasOwn = (target: Record<string, unknown>, key: string): boolean =>
+        Object.prototype.hasOwnProperty.call(target, key)
+      // Every status this error states must be the pool-wide `429`; anything
+      // else is the generic denial itself and never promotes.
+      const statuses: number[] = []
+      if (hasOwn(error, 'status') && error.status !== undefined) {
+        if (typeof error.status !== 'number') return false
+        statuses.push(error.status)
+      }
       const response = error.response
       if (!isRecord(response)) return false
+      if (hasOwn(response, 'status') && response.status !== undefined) {
+        if (typeof response.status !== 'number') return false
+        statuses.push(response.status)
+      }
+      if (statuses.some((status) => status !== 429)) return false
       const body = response.body
       if (typeof body !== 'string') return false
       let parsed: unknown
@@ -5176,17 +5234,21 @@ export default Plugin.define({
       const codes: string[] = []
       let malformed = false
       const collect = (container: Record<string, unknown>): void => {
-        if (!Object.prototype.hasOwnProperty.call(container, 'code')) return
+        // An array of codes is never a confirmation, even next to no `code`.
+        if (hasOwn(container, 'codes') && Array.isArray(container.codes)) {
+          malformed = true
+        }
+        if (!hasOwn(container, 'code')) return
         const value = container.code
         if (typeof value === 'string') codes.push(value)
         else malformed = true
-        if (Array.isArray(container.codes)) malformed = true
       }
       collect(parsed)
-      if (Object.prototype.hasOwnProperty.call(parsed, 'error')) {
+      if (hasOwn(parsed, 'error')) {
         const nested = parsed.error
         if (Array.isArray(nested)) malformed = true
         else if (isRecord(nested)) collect(nested)
+        else malformed = true
       }
       if (malformed || codes.length === 0) return false
       return codes.every((code) => code === POOL_ALL_ACCOUNTS_RATE_LIMITED)
@@ -5421,6 +5483,79 @@ export default Plugin.define({
       }
 
       const seedBase: RecoverySeedBase = seedBaseFor(step)
+
+      // `ambiguous` is sticky for the lifetime of a session record, yet the
+      // reason for it can drain: once the competing step is gone and the one
+      // live step carries one live, bound request, the author of a quota
+      // failure is unique again. Only then — quota or workspace-quota only,
+      // and every check below mandatory — the flag is cleared so the ordinary
+      // quota path runs instead of the suppression below, and `detachStep`
+      // cannot turn the drained flag into a quarantine. A further live request
+      // that no step claims does not block this: the ownership is named by
+      // `step.request`, which is the only request that can be attributed, so
+      // one stray request cannot shadow the exact owner. A bound `pending`
+      // request clears the flag too, so the ordinary path can defer the quota
+      // (see `storeDeferredQuota`) until the credential of that exact request
+      // is observed. Every other classification and every imprecise live
+      // shape keeps the unchanged ambiguous path. This is a local patch: with
+      // the master switch off the sticky upstream suppression stays exactly
+      // as it was.
+      if (
+        patchesEnabled() &&
+        session.ambiguous &&
+        classification.decision === 'eligible' &&
+        (classification.cause === 'quota' ||
+          classification.cause === 'workspace-quota') &&
+        strongPreBinding &&
+        preSession === session &&
+        preStep === step &&
+        preRequest !== undefined &&
+        !duplicateEvent
+      ) {
+        const liveSteps = [...session.steps.values()].filter(
+          (item) => !item.terminal,
+        )
+        const liveRequests = session.requests.filter((item) => !item.terminal)
+        const boundRequest = step.request
+        if (
+          liveSteps.length === 1 &&
+          liveSteps[0] === step &&
+          boundRequest !== undefined &&
+          boundRequest === preRequest &&
+          !boundRequest.terminal &&
+          session.requests.includes(boundRequest) &&
+          boundRequest.stepID === assistantMessageID &&
+          sameCurrentEpoch(step, boundRequest) &&
+          typeof step.observedAt === 'number' &&
+          Number.isFinite(step.observedAt) &&
+          now >= step.observedAt &&
+          now - step.observedAt <= SNAPSHOT_TTL_MS &&
+          now - session.updatedAt < SNAPSHOT_TTL_MS
+        ) {
+          if (boundRequest.credentialState === 'ready') {
+            const observedID = acceptedOAuthID(
+              boundRequest.observedCredentialID,
+            )
+            const acceptedStepID =
+              step.credentialID === undefined
+                ? undefined
+                : acceptedOAuthID(step.credentialID)
+            if (
+              observedID !== undefined &&
+              (step.credentialID === undefined ||
+                acceptedStepID === observedID)
+            ) {
+              session.ambiguous = false
+            }
+          } else if (
+            boundRequest.credentialState === 'pending' &&
+            liveRequests.length === 1 &&
+            liveRequests[0] === boundRequest
+          ) {
+            session.ambiguous = false
+          }
+        }
+      }
 
       if (session.ambiguous) {
         releaseRequestGrant(preRequest ?? step.request)

@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import {
   CHAIN_TTL_MS,
+  CODEX_POOL_ID,
   EXCLUSION_MS,
   SNAPSHOT_TTL_MS,
   SWITCH_COOLDOWN_MS,
@@ -2311,6 +2312,7 @@ function createHost(
       sessionID: string,
       kind = "primary",
       providerID = "openai",
+      assistantMessageID?: string,
     ) {
       const hook = hooks.find((h) => h.name === "model.request");
       assert.ok(hook, "expected a model.request hook");
@@ -2320,6 +2322,11 @@ function createHost(
         model: { providerID, id: "gpt-5" },
         kind,
         headers: {},
+        // The production host names the assistant message it is about to run, so
+        // a repeated request for the same message can be recognised. The key is
+        // omitted unless a test sets it, which keeps every existing event shape
+        // exactly as before.
+        ...(assistantMessageID === undefined ? {} : { assistantMessageID }),
       });
     },
   });
@@ -10283,6 +10290,464 @@ describe("narrowed fallback rotation", () => {
     },
   );
 
+  // -------------------------------------------------------------------------
+  // Draining a session that once became ambiguous
+  //
+  // `ambiguous` is sticky on the session record, so one overload of two live
+  // steps used to suppress every later quota failure for as long as the record
+  // lived. The exception under test clears the flag only while the live state
+  // is provably unique again — exactly one live step, exactly one bound and
+  // ready request, an accepted and agreeing credential, a fresh step, a shared
+  // epoch and a fresh session — and only for quota and workspace-quota. Every
+  // other classification and every imprecise shape keeps the old suppression.
+  // -------------------------------------------------------------------------
+
+  // Only the reason is compared: the old ambiguous path logs `ambiguous`, the
+  // reopened path logs the quota outcome instead.
+  const loggedReasons = (reports: unknown[]) =>
+    reports
+      .map((event) => (event as { reason?: string }).reason)
+      .filter((reason): reason is string => typeof reason === "string");
+
+  const quotaOutcomes = (reports: unknown[]) =>
+    reports
+      .filter((event) => (event as { reason?: string }).reason === "quota")
+      .map(
+        (event) =>
+          (event as { result?: { outcome?: string } }).result?.outcome,
+      );
+
+  // The exception belongs to the ordinary quota path, not to the patch layer,
+  // so the fallback flag is explicitly unset here.
+  const QUOTA_ENV = {
+    ...PATCHED_ENV,
+    OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+  };
+
+  test(
+    "rotates a quota failure once an ambiguous session drains to one exact step",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await armHealthyRecovery(host);
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // The second step starts over the live one: the session is now
+          // ambiguous and the flag used to stay for the whole record.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          // Its end drains the extra shape, leaving one live step with the one
+          // request that is still bound to it.
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          const failure = stepFailed("s1", "m1", "provider.chatgpt-limit");
+          host.stream.push(failure);
+          await waitFor(() => host.activated.length > 0, "quota activation");
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(host.activeID, "b");
+          // The exception fired: the old suppression is absent and the quota
+          // path owns the outcome.
+          assert.equal(loggedReasons(reports).includes("ambiguous"), false);
+          assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          // The ordinary continuation still runs once for the interrupted turn.
+          await waitFor(() => host.prompts.length === 1, "recovery prompt");
+          await settle(50);
+          assert.equal(host.prompts.length, 1);
+          assert.deepEqual(host.prompts[0], expectedRecoveryAdmission());
+          // A redelivery of the same event neither rotates nor prompts again.
+          host.stream.push(failure);
+          await settle(120);
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(host.prompts.length, 1);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  // The drained-ambiguity exception is a local patch: with the master switch
+  // off the very same shape keeps the sticky upstream suppression.
+  test(
+    "keeps the drained ambiguous quota failure suppressed while the patches are off",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: undefined,
+          OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+          OPENAI_OAUTH_CODEX_POOL: undefined,
+          OPENAI_OAUTH_WIN32_STORAGE: undefined,
+          OPENAI_OAUTH_EXCLUDE_IDS: undefined,
+          // An absent variable would be filled from this machine's
+          // `rotation-flags.json` (which enables the patches). Point the data
+          // directory at an absent path so the unset case stays upstream.
+          LOCALAPPDATA: join(
+            dataDirectory(),
+            "test-absent-rotation-flags",
+            String(Math.random()),
+          ),
+        },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepStartedOn("s1", "m2", "a"));
+            await settle(10);
+            host.stream.push(stepEnded("s1", "m2"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+            await settle(120);
+            assert.deepEqual(host.activated, []);
+            assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+            assert.deepEqual(quotaOutcomes(reports), []);
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed while two live steps and requests remain",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // A second live request binds to a second live step, so the live
+          // shape stays ambiguous and the exception must not fire.
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed when the step names another credential",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          // The step announces `b` while the bound request observed `a`: an
+          // agreeing credential is mandatory, so the pair is refused instead
+          // of one side being preferred.
+          host.stream.push(stepStartedOn("s1", "m1", "b"));
+          await settle(10);
+          host.stream.push(stepStartedOn("s1", "m2", "b"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed when the bound request has no accepted credential",
+    { timeout: 3000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          // The host reports no active profile, so the observed credential of
+          // the request stays unknown and the attribution is not exact.
+          host.setActive("unknown");
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // Re-attributing a drained ambiguous session without a unique live request
+  //
+  // The drained exception above required exactly one live request. A stray
+  // request that no step claims — what a repeated `model.request` used to add —
+  // then kept the session suppressing a quota failure forever. The refined
+  // condition attributes through the bound `step.request` only, and a bound
+  // `pending` request is handed to the ordinary deferred quota path instead of
+  // being suppressed. Neither relaxation may leak outside the master switch.
+  // -------------------------------------------------------------------------
+
+  // The deferred-snapshot tests hold `integration.connection.active`, which
+  // keeps a freshly reserved request `pending` until the test releases it. This
+  // is the same mechanism, local to this describe.
+  const holdActiveRead = (host: Awaited<ReturnType<typeof setupAdapter>>) => {
+    const ctx = host.ctx as {
+      integration: {
+        connection: {
+          active: (integrationID: string) => Promise<unknown>;
+        };
+      };
+    };
+    const original = ctx.integration.connection.active;
+    let held = false;
+    let release!: (value: unknown) => void;
+    ctx.integration.connection.active = async (integrationID: string) => {
+      if (integrationID === "openai" && !held) {
+        held = true;
+        return await new Promise<unknown>((resolve) => {
+          release = resolve;
+        });
+      }
+      return await original(integrationID);
+    };
+    return {
+      started: () => held,
+      release: (value: unknown) => release(value),
+      restore: () => {
+        ctx.integration.connection.active = original;
+      },
+    };
+  };
+
+  test(
+    "rotates a drained ambiguous quota failure while a stray live request remains",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // A second step over the live one makes the session ambiguous.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          // Ending it drains that shape and leaves the sticky flag behind.
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          // A later request claims no step at all: two live requests remain and
+          // only one of them is bound, which the old condition refused.
+          await host.modelRequest("s1", "primary");
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await waitFor(() => host.activated.length > 0, "quota activation");
+          // Exactly one profile, attributed through the bound request.
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(host.activeID, "b");
+          assert.equal(loggedReasons(reports).includes("ambiguous"), false);
+          assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          // The stray request buys no second activation on redelivery.
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, ["b"]);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "defers a drained ambiguous quota failure on its bound pending request",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        const hold = holdActiveRead(host);
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          // The request stays `pending`: its credential snapshot is unresolved
+          // until the hold is released below.
+          const bound = host.modelRequest("s1", "primary");
+          await waitFor(() => hold.started(), "pending binding read");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          // Deferred, not dropped: nothing activates before the credential of
+          // the bound request is known.
+          await settle(40);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), false);
+          hold.release(connectionFor("a"));
+          await bound;
+          await waitFor(
+            () => host.activated.length === 1,
+            "deferred quota activation",
+          );
+          assert.deepEqual(host.activated, ["b"]);
+          assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+        } finally {
+          hold.restore();
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps the stray-request drained quota failure suppressed while the patches are off",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        {
+          OPENAI_OAUTH_PATCHES: undefined,
+          OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+          OPENAI_OAUTH_CODEX_POOL: undefined,
+          OPENAI_OAUTH_WIN32_STORAGE: undefined,
+          OPENAI_OAUTH_EXCLUDE_IDS: undefined,
+          // An absent variable would be filled from this machine's
+          // `rotation-flags.json`. Point the data directory at an absent path
+          // so the unset case stays the documented upstream one.
+          LOCALAPPDATA: join(
+            dataDirectory(),
+            "test-absent-rotation-flags",
+            String(Math.random()),
+          ),
+        },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepStartedOn("s1", "m2", "a"));
+            await settle(10);
+            host.stream.push(stepEnded("s1", "m2"));
+            await settle(10);
+            await host.modelRequest("s1", "primary");
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+            await settle(120);
+            assert.deepEqual(host.activated, []);
+            assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+            assert.deepEqual(quotaOutcomes(reports), []);
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "supersedes the bound request of a repeated model.request in an ambiguous session",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // One overloaded live step leaves a sticky ambiguous session with a
+          // single bound, ready request.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          // The host repeats `model.request` for the very same assistant
+          // message: the bound, ready request is superseded and the new one
+          // takes over the step. The hold keeps the new request pending.
+          const hold = holdActiveRead(host);
+          try {
+            const bound = host.modelRequest("s1", "primary", "openai", "m1");
+            await waitFor(() => hold.started(), "superseding binding read");
+            host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+            await settle(40);
+            // The first binding no longer attributes: were it still the owner,
+            // the quota would have activated here on its ready credential
+            // instead of waiting for the superseding request.
+            assert.deepEqual(host.activated, []);
+            hold.release(connectionFor("a"));
+            await bound;
+            await waitFor(
+              () => host.activated.length === 1,
+              "superseded quota activation",
+            );
+            assert.deepEqual(host.activated, ["b"]);
+            assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          } finally {
+            hold.restore();
+          }
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
   test(
     "keeps a stale old-profile sharing-limit rejection suppressed while the gate is quarantined",
     { timeout: 30000 },
@@ -10411,4 +10876,303 @@ describe("narrowed fallback rotation", () => {
       });
     },
   );
+
+  // -------------------------------------------------------------------------
+  // Pool-wide `all_accounts_rate_limited`
+  //
+  // The Codex pool answers a pool-wide exhaustion with a plain `429` whose
+  // parsed `response.body` carries the structured `all_accounts_rate_limited`
+  // code. On the merged synthetic pool profile that exact code is the only
+  // confirmation that may promote the generic rate-limit stop; a bare `429`,
+  // the same text without a code, another profile, the pool patch off, a
+  // contradictory status or code set and an unattributed event all keep
+  // stopping with no activation. Every case drives the real V2 event handler.
+  // -------------------------------------------------------------------------
+
+  const POOL_EXHAUSTED_MESSAGE =
+    "All 7 enabled account(s) are rate-limited or quota-exhausted upstream. Try again in 1h 32m 19s.";
+
+  const poolExhaustedBody = (): string =>
+    JSON.stringify({
+      error: {
+        code: "all_accounts_rate_limited",
+        message: POOL_EXHAUSTED_MESSAGE,
+      },
+    });
+
+  // The structured pool refusal as the pool plugin reports it: a generic
+  // `provider.rate-limit` with a `429` and the pool code in the parsed body.
+  const poolError = (
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    providerID: "openai",
+    type: "provider.rate-limit",
+    message: "AI.Error: 429 Too Many Requests",
+    status: 429,
+    response: { body: poolExhaustedBody() },
+    ...overrides,
+  });
+
+  const poolFailure = () => {
+    const event = stepFailed("s1", "m1", "provider.rate-limit");
+    event.data.error = poolError() as unknown as StepFailureEvent["data"]["error"];
+    return event;
+  };
+
+  test(
+    "rotates the merged pool row to the token-sharing profile on an explicit quota failure",
+    { timeout: 5000 },
+    async () => {
+      // Control for the promotion below: the pipeline that observes the
+      // synthetic pool profile, searches a successor and activates it works;
+      // only the generic-`429` gate is under test there.
+      await withEnv(POOL_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        try {
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await waitFor(() => host.activated.length > 0, "pool quota activation");
+          assert.deepEqual(host.activated, ["c"]);
+          assert.equal(host.activeID, "c");
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "promotes a structured pool-wide 429 to exactly one activation of the token-sharing profile",
+    { timeout: 8000 },
+    async () => {
+      // The premise: the primary classifier stops the generic rate limit, so
+      // the switch below can only come from the pool promotion layer.
+      assert.deepEqual(classifyFailure(poolError()), {
+        decision: "stop",
+        cause: "rate-limit",
+      });
+      await withEnv(POOL_ENV, async () => {
+        // `a` is the live member of the merged `a,b` pool row, so the observed
+        // profile is the synthetic pool; `c` stays an ordinary token-sharing
+        // profile behind it.
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        try {
+          await armHealthyRecovery(host);
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          const failure = poolFailure();
+          host.stream.push(failure);
+          await waitFor(() => host.activated.length > 0, "pool activation");
+          // Exactly one activation, on the token-sharing profile: the pool
+          // partner `b` belongs to the failed pool and is never handed to the
+          // host on its own.
+          assert.deepEqual(host.activated, ["c"]);
+          assert.equal(host.activated.includes("b"), false);
+          assert.equal(host.activeID, "c");
+
+          // The merged pool is excluded for the patched window, so `b` cannot
+          // return through a later candidate search either.
+          const gate = Reflect.get(globalThis, GATE_KEY) as Gate | undefined;
+          assert.ok(gate !== undefined, "expected the live rotation gate");
+          const poolUntil = gate.excludedUntil.get(CODEX_POOL_ID);
+          assert.ok(poolUntil !== undefined, "the failed pool must be excluded");
+          assert.ok(
+            poolUntil > Date.now(),
+            "the pool exclusion must still be open",
+          );
+
+          // The ordinary continuation fires once for the interrupted turn and
+          // targets the profile that was actually activated.
+          await waitFor(() => host.prompts.length === 1, "recovery prompt");
+          assert.deepEqual(
+            host.prompts[0],
+            buildRecoveryAdmission({
+              sessionID: "s1",
+              userMessageID: "u1",
+              assistantMessageID: "m1",
+              agent: "build",
+              model: { providerID: "openai", id: "gpt-5" },
+              targetConnectionID: "c",
+              deadline: 0,
+            }),
+          );
+
+          // Delivering the very same event again neither switches a second
+          // time nor queues a second recovery.
+          host.stream.push(failure);
+          await settle(120);
+          assert.deepEqual(host.activated, ["c"]);
+          assert.equal(host.prompts.length, 1);
+          assert.equal(host.activeID, "c");
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps the failed pool out of the successor search after the promoted switch",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(POOL_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+        try {
+          host.stream.push(poolFailure());
+          // The event is unattributed at this point, which must not switch.
+          await settle(60);
+          assert.deepEqual(host.activated, []);
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(poolFailure());
+          await waitFor(() => host.activated.length > 0, "pool activation");
+          assert.deepEqual(host.activated, ["c"]);
+
+          // A later quota failure of the new active profile has no successor:
+          // the pool is still excluded, so neither `a` nor `b` is activated.
+          await host.modelRequest("s2", "primary");
+          host.stream.push(stepStarted("s2", "m2"));
+          await settle(10);
+          host.stream.push(stepFailed("s2", "m2"));
+          await settle(120);
+          assert.deepEqual(host.activated, ["c"]);
+          assert.equal(host.activeID, "c");
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  const POOL_NEGATIVES: ReadonlyArray<{
+    name: string;
+    error: Record<string, unknown>;
+    decision: "stop" | "confirm-account" | "eligible";
+    cause: string;
+    env?: Readonly<Record<string, string | undefined>>;
+    observe?: boolean;
+  }> = [
+    {
+      name: "a bare 429 without any structured code",
+      error: {
+        providerID: "openai",
+        type: "provider.rate-limit",
+        message: "AI.Error: 429 Too Many Requests",
+        status: 429,
+      },
+      decision: "stop",
+      cause: "rate-limit",
+    },
+    {
+      name: "the pool message without a code",
+      error: poolError({
+        response: {
+          body: JSON.stringify({ error: { message: POOL_EXHAUSTED_MESSAGE } }),
+        },
+      }),
+      decision: "stop",
+      cause: "rate-limit",
+    },
+    {
+      name: "the structured code on an ordinary token-sharing profile",
+      env: { ...POOL_ENV, OPENAI_OAUTH_CODEX_POOL: "0" },
+      error: poolError(),
+      decision: "stop",
+      cause: "rate-limit",
+    },
+    {
+      name: "the structured code while the master switch is off",
+      env: {
+        OPENAI_OAUTH_PATCHES: undefined,
+        OPENAI_OAUTH_CODEX_POOL: undefined,
+        OPENAI_OAUTH_CODEX_POOL_IDS: undefined,
+        OPENAI_OAUTH_FALLBACK_ROTATION: undefined,
+        OPENAI_OAUTH_WIN32_STORAGE: undefined,
+        OPENAI_OAUTH_EXCLUDE_IDS: undefined,
+        // An absent variable would otherwise be filled from this machine's
+        // `rotation-flags.json`; point the data directory at an absent path.
+        LOCALAPPDATA: join(
+          dataDirectory(),
+          "test-absent-rotation-flags",
+          String(Math.random()),
+        ),
+      },
+      error: poolError(),
+      decision: "stop",
+      cause: "rate-limit",
+    },
+    {
+      name: "the structured code behind a 403 denial",
+      error: poolError({ status: 403 }),
+      decision: "stop",
+      cause: "forbidden",
+    },
+    {
+      name: "the structured code behind a country/region denial",
+      error: poolError({ type: "provider.region-restricted" }),
+      decision: "stop",
+      cause: "region-restricted",
+    },
+    {
+      name: "a status that disagrees with the response status",
+      error: poolError({ status: 429, response: { status: 403, body: poolExhaustedBody() } }),
+      decision: "stop",
+      cause: "invalid-error",
+    },
+    {
+      name: "conflicting codes in one body",
+      error: poolError({
+        response: {
+          body: JSON.stringify({
+            code: "all_accounts_rate_limited",
+            error: { code: "insufficient_quota" },
+          }),
+        },
+      }),
+      decision: "stop",
+      cause: "invalid-error",
+    },
+    {
+      name: "the structured code without any attribution",
+      error: poolError(),
+      observe: false,
+      decision: "stop",
+      cause: "rate-limit",
+    },
+  ];
+
+  for (const negative of POOL_NEGATIVES) {
+    test(
+      `does not promote ${negative.name}`,
+      { timeout: 5000 },
+      async () => {
+        assert.deepEqual(classifyFailure(negative.error), {
+          decision: negative.decision,
+          cause: negative.cause,
+        });
+        await withEnv(negative.env ?? POOL_ENV, async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+          try {
+            if (negative.observe !== false) {
+              await host.modelRequest("s1", "primary");
+              host.stream.push(stepStarted("s1", "m1"));
+              await settle(10);
+            }
+            const event = stepFailed("s1", "m1", "provider.rate-limit");
+            event.data.error = negative.error as unknown as StepFailureEvent["data"]["error"];
+            host.stream.push(event);
+            await settle(120);
+            assert.deepEqual(host.activated, []);
+            assert.equal(host.prompts.length, 0);
+          } finally {
+            await teardown(host);
+          }
+        });
+      },
+    );
+  }
 });
