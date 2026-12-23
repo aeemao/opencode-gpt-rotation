@@ -11280,6 +11280,217 @@ describe("narrowed fallback rotation", () => {
     },
   );
 
+  // Exclusions apply to the logical inventory after the pool members collapse.
+  // Filtering the raw host rows first would drop the member rows the synthetic
+  // pool is built from and hide `codex-pool` from rotation altogether.
+  test(
+    "excludes the synthetic pool when all member ids are excluded and rotates to the next token-sharing profile",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        { ...POOL_ENV, OPENAI_OAUTH_EXCLUDE_IDS: "a,b" },
+        async () => {
+          const host = await setupAdapter(
+            connectionsFor(["a", "b", "c", "d"]),
+            "c",
+          );
+          try {
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1"));
+            await waitFor(
+              () => host.activated.length > 0,
+              "token-sharing activation",
+            );
+            assert.deepEqual(host.activated, ["d"]);
+            assert.equal(host.activeID, "d");
+            assert.equal(host.activated.includes(CODEX_POOL_ID), false);
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "suppresses rotation with no token-sharing successor when the excluded member ids remove the pool",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        { ...POOL_ENV, OPENAI_OAUTH_EXCLUDE_IDS: "a,b" },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "c");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1"));
+            await waitFor(
+              () => quotaOutcomes(reports).length > 0,
+              "quota report",
+            );
+            await settle(30);
+            assert.deepEqual(host.activated, []);
+            assert.equal(host.activeID, "c");
+            assert.equal(quotaOutcomes(reports).at(-1), "unavailable");
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "selects the synthetic pool from a token-sharing quota failure when the pool is not excluded",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(POOL_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "c");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1"));
+          await waitFor(() => host.activated.length > 0, "pool activation");
+          // The synthetic row is selected, not a raw member: activation goes
+          // through the pool representative and the gate records the pool id.
+          assert.deepEqual(host.activated, ["a"]);
+          assert.equal(host.activeID, "a");
+          const gate = Reflect.get(globalThis, GATE_KEY) as Gate | undefined;
+          assert.ok(gate !== undefined, "expected the live rotation gate");
+          assert.equal(gate.lastActivatedID, CODEX_POOL_ID);
+          assert.equal(quotaOutcomes(reports).at(-1), "activated");
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "does not activate the synthetic pool when its member ids are excluded and the pool is active",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        { ...POOL_ENV, OPENAI_OAUTH_EXCLUDE_IDS: "a,b" },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "a");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1"));
+            await waitFor(
+              () => quotaOutcomes(reports).length > 0,
+              "quota report",
+            );
+            await settle(30);
+            assert.deepEqual(host.activated, []);
+            assert.equal(host.activeID, "a");
+            assert.equal(quotaOutcomes(reports).at(-1), "unavailable");
+            const quotaEvent = reports
+              .filter(
+                (event) => (event as { reason?: string }).reason === "quota",
+              )
+              .at(-1) as { result?: { why?: string } } | undefined;
+            assert.equal(quotaEvent?.result?.why, "unavailable-observed");
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "excludes the whole synthetic pool when any single member id is excluded",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        { ...POOL_ENV, OPENAI_OAUTH_EXCLUDE_IDS: "a" },
+        async () => {
+          const host = await setupAdapter(connectionsFor(["a", "b", "c"]), "c");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1"));
+            await waitFor(
+              () => quotaOutcomes(reports).length > 0,
+              "quota report",
+            );
+            await settle(30);
+            assert.deepEqual(host.activated, []);
+            assert.equal(host.activeID, "c");
+            assert.equal(quotaOutcomes(reports).at(-1), "unavailable");
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
+  test(
+    "excludes the whole synthetic pool when a single member label is excluded",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(
+        {
+          ...POOL_ENV,
+          OPENAI_OAUTH_CODEX_POOL_IDS: "alpha",
+          OPENAI_OAUTH_EXCLUDE_IDS: "Alpha",
+        },
+        async () => {
+          const connections = [
+            { type: "credential", id: "x", label: "Alpha", method: "oauth" },
+            connectionFor("c"),
+          ];
+          const host = await setupAdapter(connections, "c");
+          const reports: unknown[] = [];
+          try {
+            setReporterCollector((event) => {
+              reports.push(event);
+            });
+            await host.modelRequest("s1", "primary");
+            host.stream.push(stepStarted("s1", "m1"));
+            await settle(10);
+            host.stream.push(stepFailed("s1", "m1"));
+            await waitFor(
+              () => quotaOutcomes(reports).length > 0,
+              "quota report",
+            );
+            await settle(30);
+            assert.deepEqual(host.activated, []);
+            assert.equal(host.activeID, "c");
+            assert.equal(quotaOutcomes(reports).at(-1), "unavailable");
+          } finally {
+            await teardown(host);
+          }
+        },
+      );
+    },
+  );
+
   const POOL_NEGATIVES: ReadonlyArray<{
     name: string;
     error: Record<string, unknown>;

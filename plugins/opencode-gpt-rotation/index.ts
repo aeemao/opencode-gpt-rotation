@@ -1051,23 +1051,37 @@ export default Plugin.define({
      * All pool members collapse into exactly one synthetic `codex-pool` entry
      * in place of the first member row; every other row stays exactly as the
      * host returned it, in the host's order. The host array is never mutated.
+     *
+     * Membership is collapsed before exclusions are applied: filtering the raw
+     * host rows first would drop the member rows that the synthetic pool is
+     * built from. The logical inventory is then filtered: an ordinary row is
+     * dropped by its id or label, and the synthetic pool is dropped when
+     * `codex-pool` itself or any member id/label is excluded.
      */
     const buildPoolInventory = async (): Promise<readonly unknown[]> => {
-      const connections = withoutExcluded(await readIntegrationConnections())
-      if (codexPoolMembers().size === 0) return connections
+      const connections = await readIntegrationConnections()
+      if (codexPoolMembers().size === 0) return withoutExcluded(connections)
       const logical: unknown[] = []
       const found = new Set<string>()
+      const memberTokens = new Set<string>()
+      const pool = syntheticPoolProfile()
       let placed = false
       for (const connection of connections) {
         if (!poolMembershipFor(connection)) {
           logical.push(connection)
           continue
         }
+        if (isRecord(connection)) {
+          const memberID = text(connection.id).trim().toLowerCase()
+          if (memberID.length > 0) memberTokens.add(memberID)
+          const memberLabel = text(connection.label).trim().toLowerCase()
+          if (memberLabel.length > 0) memberTokens.add(memberLabel)
+        }
         const id = memberCredentialID(connection)
         if (id !== undefined) found.add(id)
         if (!placed) {
           placed = true
-          logical.push(syntheticPoolProfile())
+          logical.push(pool)
         }
       }
       codexCredentialIDs.clear()
@@ -1081,7 +1095,25 @@ export default Plugin.define({
           poolRepresentative = { id: first.value, at: Date.now() }
         }
       }
-      return logical
+      const excluded = rotationExcludeMembers()
+      if (excluded.size === 0) return logical
+      let poolExcluded = excluded.has(CODEX_POOL_ID.toLowerCase())
+      if (!poolExcluded) {
+        for (const token of memberTokens) {
+          if (excluded.has(token)) {
+            poolExcluded = true
+            break
+          }
+        }
+      }
+      return logical.filter((entry) => {
+        if (entry === pool) return !poolExcluded
+        if (!isRecord(entry)) return true
+        const id = text(entry.id).trim().toLowerCase()
+        if (id.length > 0 && excluded.has(id)) return false
+        const label = text(entry.label).trim().toLowerCase()
+        return !(label.length > 0 && excluded.has(label))
+      })
     }
 
     /** The real pool credential to activate, refreshing a stale choice. */
