@@ -1290,7 +1290,11 @@ describe("policy", () => {
         gate,
         () => lastAt,
       );
-      assert.deepEqual(exhausted, { outcome: "unavailable", from: 10 });
+      assert.deepEqual(exhausted, {
+        outcome: "unavailable",
+        from: 10,
+        why: "unavailable-candidates",
+      });
       assert.equal(activated.length, ids.length - 1);
       assert.equal(gate.lastActivatedID, "j");
     });
@@ -10738,6 +10742,234 @@ describe("narrowed fallback rotation", () => {
             );
             assert.deepEqual(host.activated, ["b"]);
             assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          } finally {
+            hold.restore();
+          }
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "re-attributes a quota failure across accumulated unbound requests sharing one credential",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          // The V2 `model.request` payload carries no `assistantMessageID`:
+          // retries accumulate three live, unbound requests with the same
+          // observed credential before the single step is tracked.
+          await host.modelRequest("s1", "primary");
+          await host.modelRequest("s1", "primary");
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await waitFor(() => host.activated.length > 0, "quota activation");
+          assert.deepEqual(host.activated, ["b"]);
+          assert.equal(host.activeID, "b");
+          assert.equal(loggedReasons(reports).includes("ambiguous"), false);
+          assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          // A redelivery buys no second activation.
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, ["b"]);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed when live unbound requests disagree on the credential",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          // The next live request observes another credential without an
+          // activation; two distinct accepted ids fail closed.
+          host.setActive("b");
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "supersedes the bound request of a repeated model.request without assistantMessageID",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // One overloaded live step leaves a sticky ambiguous session with a
+          // single bound, ready request.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          const hold = holdActiveRead(host);
+          try {
+            const bound = host.modelRequest("s1", "primary");
+            await waitFor(() => hold.started(), "superseding binding read");
+            host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+            await settle(40);
+            // The old ready request no longer owns the step: the quota waits
+            // for the superseding request instead of activating on it.
+            assert.deepEqual(host.activated, []);
+            hold.release(connectionFor("a"));
+            await bound;
+            await waitFor(
+              () => host.activated.length === 1,
+              "superseded quota activation",
+            );
+            assert.deepEqual(host.activated, ["b"]);
+            assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+          } finally {
+            hold.restore();
+          }
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed when a live unbound request has no accepted credential",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          // The second live request resolves no active profile, so it is
+          // ready but carries no accepted credential id.
+          host.setActive("unknown");
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "keeps a quota failure suppressed when one live unbound request is stale",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a", {
+          fakeClock: true,
+        });
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          // A first 100 s keeps the session alive; the second request refreshes
+          // it, then another 30 s moves only the first request outside the
+          // snapshot TTL while the second one, the step and the session stay
+          // fresh.
+          host.clock.advance(100_000);
+          await host.modelRequest("s1", "primary");
+          host.clock.advance(30_000);
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+          await settle(120);
+          assert.deepEqual(host.activated, []);
+          assert.equal(loggedReasons(reports).includes("ambiguous"), true);
+          assert.deepEqual(quotaOutcomes(reports), []);
+        } finally {
+          await teardown(host);
+        }
+      });
+    },
+  );
+
+  test(
+    "does not supersede the live bound request when assistantMessageID names a finished step",
+    { timeout: 5000 },
+    async () => {
+      await withEnv(QUOTA_ENV, async () => {
+        const host = await setupAdapter(connectionsFor(["a", "b"]), "a");
+        const reports: unknown[] = [];
+        try {
+          setReporterCollector((event) => {
+            reports.push(event);
+          });
+          await host.modelRequest("s1", "primary");
+          host.stream.push(stepStarted("s1", "m1"));
+          await settle(10);
+          // One overloaded live step leaves a sticky ambiguous session with a
+          // single bound, ready request on m1.
+          host.stream.push(stepStartedOn("s1", "m2", "a"));
+          await settle(10);
+          host.stream.push(stepEnded("s1", "m2"));
+          await settle(10);
+          const hold = holdActiveRead(host);
+          try {
+            // The supplied id names the finished m2, not the live m1: this
+            // must not fall back to the unique live step and supersede m1's
+            // bound request. The hold keeps the new request pending.
+            const repeated = host.modelRequest("s1", "primary", "openai", "m2");
+            await waitFor(() => hold.started(), "non-superseding binding read");
+            host.stream.push(stepFailed("s1", "m1", "provider.chatgpt-limit"));
+            await waitFor(
+              () => host.activated.length === 1,
+              "quota activation on the bound request",
+            );
+            // The old ready request still owns m1, so the quota activates even
+            // though the unrelated repeated request is pending.
+            assert.deepEqual(host.activated, ["b"]);
+            assert.deepEqual(quotaOutcomes(reports), ["activated"]);
+            hold.release(connectionFor("a"));
+            await repeated;
+            await settle(20);
+            assert.deepEqual(host.activated, ["b"]);
           } finally {
             hold.restore();
           }

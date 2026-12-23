@@ -1158,25 +1158,31 @@ async function rotateCore(
     if (gate.epoch !== failure.observedEpoch) return stale('epoch-locked')
 
     const active = await readActiveFor(port, stable)
-    if (active === undefined) return { outcome: 'unavailable' }
+    if (active === undefined) {
+      return { outcome: 'unavailable', why: 'unavailable-active' }
+    }
     if (active !== observedID) return stale('active-moved')
 
     const connections = await readConnections(port)
-    if (connections === undefined) return { outcome: 'unavailable' }
+    if (connections === undefined) {
+      return { outcome: 'unavailable', why: 'unavailable-connections' }
+    }
 
     // One validated, duplicate-free inventory drives every lookup below.
     const entries = stable
       ? stableInventory(connections)
       : legacyInventory(connections)
     if (entries === undefined || entries.length === 0) {
-      return { outcome: 'unavailable' }
+      return { outcome: 'unavailable', why: 'unavailable-entries' }
     }
     const profiles = entries.map((entry) => entry.profile)
 
     const currentIndex = profiles.findIndex(
       (profile) => profile.id === observedID,
     )
-    if (currentIndex < 0) return { outcome: 'unavailable' }
+    if (currentIndex < 0) {
+      return { outcome: 'unavailable', why: 'unavailable-observed' }
+    }
     const from = currentIndex + 1
 
     // The successor order is derived exactly once per rotation, immediately
@@ -1242,7 +1248,9 @@ async function rotateCore(
     }
     const preliminary = selectAt(preliminaryAt)
     if (preliminary.nextAt === undefined) {
-      if (!stable) return { outcome: 'unavailable', from }
+      if (!stable) {
+        return { outcome: 'unavailable', from, why: 'unavailable-candidates' }
+      }
       const recheckAt = now()
       if (!isFresh(failure, recheckAt)) return stale('recheck-fresh', { from })
       if (gate.epoch !== failure.observedEpoch) {
@@ -1252,7 +1260,9 @@ async function rotateCore(
         return { outcome: 'cooldown', from }
       }
       const activeAgain = await readActiveFor(port, true)
-      if (activeAgain === undefined) return { outcome: 'unavailable', from }
+      if (activeAgain === undefined) {
+        return { outcome: 'unavailable', from, why: 'unavailable-recheck-active' }
+      }
       if (activeAgain !== observedID) return stale('recheck-active', { from })
       const exhaustedAt = now()
       if (!isFresh(failure, exhaustedAt)) {
@@ -1274,7 +1284,13 @@ async function rotateCore(
         exhaustedAt,
       )
       if (proof !== undefined) {
-        if (!portAuthorized(port)) return { outcome: 'unavailable', from }
+        if (!portAuthorized(port)) {
+          return {
+            outcome: 'unavailable',
+            from,
+            why: 'unavailable-proof-unauthorized',
+          }
+        }
         if (proof.trail !== undefined) writeTrail(gate, proof.trail)
         if (proof.evidence !== undefined) {
           try {
@@ -1284,7 +1300,7 @@ async function rotateCore(
           }
         }
       }
-      return { outcome: 'unavailable', from }
+      return { outcome: 'unavailable', from, why: 'unavailable-candidates' }
     }
     const preliminaryTo = preliminary.nextAt + 1
 
@@ -1301,7 +1317,12 @@ async function rotateCore(
 
     const confirmed = await readActiveFor(port, stable)
     if (confirmed === undefined) {
-      return { outcome: 'unavailable', from, to: preliminaryTo }
+      return {
+        outcome: 'unavailable',
+        from,
+        to: preliminaryTo,
+        why: 'unavailable-confirm-active',
+      }
     }
     if (confirmed !== observedID) {
       return stale('confirm-active', { from, to: preliminaryTo })
@@ -1326,16 +1347,18 @@ async function rotateCore(
     if (preliminary.chained && !final.chained) {
       return stale('chain-dropped', { from, to: preliminaryTo })
     }
-    if (final.nextAt === undefined) return { outcome: 'unavailable', from }
+    if (final.nextAt === undefined) {
+      return { outcome: 'unavailable', from, why: 'unavailable-candidates' }
+    }
     const nextEntry = entries[final.nextAt]
     if (nextEntry === undefined || !nextEntry.activatable) {
-      return { outcome: 'unavailable', from }
+      return { outcome: 'unavailable', from, why: 'unavailable-entry' }
     }
     const next = nextEntry.profile
     const to = final.nextAt + 1
 
     if (!portAuthorized(port)) {
-      return { outcome: 'unavailable', from, to }
+      return { outcome: 'unavailable', from, to, why: 'unavailable-unauthorized' }
     }
 
     // Single commit on the final clock instant, immediately before activation:

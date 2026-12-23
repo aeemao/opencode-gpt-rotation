@@ -1289,15 +1289,22 @@ export default Plugin.define({
     // TEMPORARY diagnostics: name the check behind a stale quota suppression so
     // it can be attributed from `rotation.log` alone. Only a fixed allowlisted
     // code is reported, never a credential id or a raw reason string
-    // (Invariant 8).
+    // (Invariant 8). An `unavailable` verdict carries its own fixed code; a
+    // missing or unlisted code is not reported at all (fail closed).
     const emitStaleDetail = (result: {
       outcome: string
       why?: string
     }): void => {
-      if (result.outcome !== 'stale') return
+      if (result.outcome === 'stale') {
+        const raw: unknown = result.why
+        const why = isStaleReason(raw) ? raw : 'unknown'
+        emit({ reason: 'stale-detail', detail: `dispatch-stale:${why}` })
+        return
+      }
+      if (result.outcome !== 'unavailable') return
       const raw: unknown = result.why
-      const why = isStaleReason(raw) ? raw : 'unknown'
-      emit({ reason: 'stale-detail', detail: `dispatch-stale:${why}` })
+      if (!isStaleReason(raw)) return
+      emit({ reason: 'stale-detail', detail: `dispatch-stale:${raw}` })
     }
 
     const observeInventory = (
@@ -3667,31 +3674,58 @@ export default Plugin.define({
       // it becomes terminal, the step is detached and the new request takes
       // over that same step — so the live shape stays unique and a later
       // failure is attributed to the step's own request. A session made
-      // ambiguous by this very request, an empty `assistantMessageID`, an
-      // unknown or consumed step and a disagreeing agent, provider or model
-      // keep the plain path.
+      // ambiguous by this very request, an unknown or consumed step and a
+      // disagreeing agent, provider or model keep the plain path. When the
+      // host omits `assistantMessageID` (the V2 `model.request` payload has no
+      // such field) or the supplied id does not resolve, one uniquely live
+      // step with its own live bound request names the owner just as exactly.
+      const requestMatches = (
+        target: StepRecord,
+        candidate: RequestRecord,
+      ): boolean =>
+        candidate.sessionID === sessionID &&
+        candidate.agent === agent &&
+        candidate.providerID === OPENAI &&
+        candidate.modelID === modelID &&
+        candidate.observedEpoch === observedEpoch &&
+        candidate.stepID === target.assistantMessageID &&
+        !candidate.terminal &&
+        session.requests.includes(candidate) &&
+        sameCurrentEpoch(target, candidate)
       let supersededStep: StepRecord | undefined
-      if (wasAmbiguous && assistantMessageID.length > 0) {
-        const target = session.steps.get(assistantMessageID)
-        const superseded = target?.request
-        if (
-          target !== undefined &&
-          !target.terminal &&
-          !target.consumed &&
-          target.agent === agent &&
-          target.providerID === OPENAI &&
-          target.modelID === modelID &&
-          target.observedEpoch === observedEpoch &&
-          superseded !== undefined &&
-          !superseded.terminal &&
-          session.requests.includes(superseded)
-        ) {
+      if (wasAmbiguous) {
+        const trySupersede = (target: StepRecord | undefined): boolean => {
+          if (target === undefined) return false
+          const superseded = target.request
+          if (
+            target.terminal ||
+            target.consumed ||
+            target.agent !== agent ||
+            target.providerID !== OPENAI ||
+            target.modelID !== modelID ||
+            target.observedEpoch !== observedEpoch ||
+            superseded === undefined ||
+            !requestMatches(target, superseded)
+          ) {
+            return false
+          }
           superseded.terminal = true
           if (usage !== undefined) {
             retainRequestEvidence(cohortFor(session), superseded)
           }
           target.request = undefined
           supersededStep = target
+          return true
+        }
+        if (assistantMessageID.length > 0) {
+          trySupersede(session.steps.get(assistantMessageID))
+        } else {
+          const liveSteps = [...session.steps.values()].filter(
+            (item) => !item.terminal,
+          )
+          if (liveSteps.length === 1) {
+            trySupersede(liveSteps[0])
+          }
         }
       }
       const authorityControl = sharedRotationControl()
@@ -5500,16 +5534,24 @@ export default Plugin.define({
       // shape keeps the unchanged ambiguous path. This is a local patch: with
       // the master switch off the sticky upstream suppression stays exactly
       // as it was.
+      const preUnboundBinding =
+        preRequest === undefined &&
+        preSession !== undefined &&
+        preStep !== undefined &&
+        preSession === session &&
+        preStep === step &&
+        !preStep.terminal &&
+        preStep.providerID === OPENAI &&
+        preStep.observedEpoch === gate.epoch
       if (
         patchesEnabled() &&
         session.ambiguous &&
         classification.decision === 'eligible' &&
         (classification.cause === 'quota' ||
           classification.cause === 'workspace-quota') &&
-        strongPreBinding &&
+        (strongPreBinding || preUnboundBinding) &&
         preSession === session &&
         preStep === step &&
-        preRequest !== undefined &&
         !duplicateEvent
       ) {
         const liveSteps = [...session.steps.values()].filter(
@@ -5517,42 +5559,104 @@ export default Plugin.define({
         )
         const liveRequests = session.requests.filter((item) => !item.terminal)
         const boundRequest = step.request
-        if (
-          liveSteps.length === 1 &&
-          liveSteps[0] === step &&
-          boundRequest !== undefined &&
-          boundRequest === preRequest &&
-          !boundRequest.terminal &&
-          session.requests.includes(boundRequest) &&
-          boundRequest.stepID === assistantMessageID &&
-          sameCurrentEpoch(step, boundRequest) &&
+        const freshStep =
           typeof step.observedAt === 'number' &&
           Number.isFinite(step.observedAt) &&
           now >= step.observedAt &&
-          now - step.observedAt <= SNAPSHOT_TTL_MS &&
-          now - session.updatedAt < SNAPSHOT_TTL_MS
+          now - step.observedAt <= SNAPSHOT_TTL_MS
+        const freshSession = now - session.updatedAt < SNAPSHOT_TTL_MS
+        if (
+          liveSteps.length === 1 &&
+          liveSteps[0] === step &&
+          freshStep &&
+          freshSession
         ) {
-          if (boundRequest.credentialState === 'ready') {
-            const observedID = acceptedOAuthID(
-              boundRequest.observedCredentialID,
-            )
-            const acceptedStepID =
-              step.credentialID === undefined
-                ? undefined
-                : acceptedOAuthID(step.credentialID)
-            if (
-              observedID !== undefined &&
-              (step.credentialID === undefined ||
-                acceptedStepID === observedID)
+          if (
+            boundRequest !== undefined &&
+            boundRequest === preRequest &&
+            !boundRequest.terminal &&
+            session.requests.includes(boundRequest) &&
+            boundRequest.stepID === assistantMessageID &&
+            sameCurrentEpoch(step, boundRequest)
+          ) {
+            if (boundRequest.credentialState === 'ready') {
+              const observedID = acceptedOAuthID(
+                boundRequest.observedCredentialID,
+              )
+              const acceptedStepID =
+                step.credentialID === undefined
+                  ? undefined
+                  : acceptedOAuthID(step.credentialID)
+              if (
+                observedID !== undefined &&
+                (step.credentialID === undefined ||
+                  acceptedStepID === observedID)
+              ) {
+                session.ambiguous = false
+              }
+            } else if (
+              boundRequest.credentialState === 'pending' &&
+              liveRequests.length === 1 &&
+              liveRequests[0] === boundRequest
             ) {
               session.ambiguous = false
             }
-          } else if (
-            boundRequest.credentialState === 'pending' &&
-            liveRequests.length === 1 &&
-            liveRequests[0] === boundRequest
-          ) {
-            session.ambiguous = false
+          } else if (preRequest === undefined) {
+            // No request was bound to the step when it was observed: the host
+            // repeated `model.request` without `assistantMessageID` during
+            // retries and left several live requests behind. The step can be
+            // attributed only when EVERY live request of the session is a
+            // fresh, ready candidate matching the step and all of them agree
+            // on one accepted credential, so a pending, unknown, stale,
+            // foreign or conflicting live shape still fails closed.
+            if (liveRequests.length > 0) {
+              let commonID: string | undefined
+              let consistent = true
+              let chosen: RequestRecord | undefined
+              for (const candidate of liveRequests) {
+                const id = acceptedOAuthID(candidate.observedCredentialID)
+                if (
+                  id === undefined ||
+                  candidate.credentialState !== 'ready' ||
+                  (candidate.stepID !== undefined &&
+                    candidate.stepID !== assistantMessageID) ||
+                  candidate.sessionID !== sessionID ||
+                  candidate.agent !== step.agent ||
+                  candidate.providerID !== step.providerID ||
+                  candidate.modelID !== step.modelID ||
+                  !sameCurrentEpoch(step, candidate) ||
+                  typeof candidate.observedAt !== 'number' ||
+                  !Number.isFinite(candidate.observedAt) ||
+                  now < candidate.observedAt ||
+                  now - candidate.observedAt > SNAPSHOT_TTL_MS
+                ) {
+                  consistent = false
+                  break
+                }
+                if (commonID === undefined) {
+                  commonID = id
+                } else if (commonID !== id) {
+                  consistent = false
+                  break
+                }
+                chosen = candidate
+              }
+              const stepAccepted =
+                step.credentialID === undefined
+                  ? undefined
+                  : acceptedOAuthID(step.credentialID)
+              if (
+                consistent &&
+                commonID !== undefined &&
+                chosen !== undefined &&
+                (step.credentialID === undefined ||
+                  stepAccepted === commonID)
+              ) {
+                chosen.stepID = assistantMessageID
+                step.request = chosen
+                session.ambiguous = false
+              }
+            }
           }
         }
       }

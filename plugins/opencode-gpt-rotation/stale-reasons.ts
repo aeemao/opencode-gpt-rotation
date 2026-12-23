@@ -51,6 +51,17 @@ const STALE_REASON_NAMES: Readonly<Record<string, true>> = {
   'owner-unauthorized': true,
   'selection-invalid': true,
   'target-missing': true,
+  // policy.ts: rotateCore `unavailable` verdicts (TEMPORARY diagnostics).
+  'unavailable-active': true,
+  'unavailable-recheck-active': true,
+  'unavailable-connections': true,
+  'unavailable-entries': true,
+  'unavailable-observed': true,
+  'unavailable-candidates': true,
+  'unavailable-confirm-active': true,
+  'unavailable-entry': true,
+  'unavailable-unauthorized': true,
+  'unavailable-proof-unauthorized': true,
   // index.ts: traversal-grant checks.
   'no-grant': true,
   'not-ready': true,
